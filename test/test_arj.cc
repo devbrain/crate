@@ -5,7 +5,7 @@
 #include <crate/compression/arj_lz.hh>
 #include <crate/compression/lzh.hh>
 #include <crate/test_config.hh>
-#include "md5.h"
+#include "md5_update.hh"
 #include <array>
 #include <cstring>
 #include <fstream>
@@ -53,7 +53,7 @@ TEST_SUITE("ArjArchive - MD5") {
         auto md5 = [](const char* input, size_t len) {
             MD5_CTX ctx;
             MD5_Init(&ctx);
-            MD5_Update(&ctx, input, static_cast<unsigned long>(len));
+            md5_update(ctx, input, len);
             unsigned char digest[MD5_DIGEST_LENGTH];
             MD5_Final(digest, &ctx);
             char hex[33];
@@ -170,8 +170,7 @@ TEST_SUITE("ArjArchive - Corpus") {
     std::string compute_md5(const byte_vector& data) {
         MD5_CTX ctx;
         MD5_Init(&ctx);
-        unsigned long sz = data.size();
-        MD5_Update(&ctx, data.data(), sz);
+        md5_update(ctx, data.data(), data.size());
         unsigned char digest[MD5_DIGEST_LENGTH];
         MD5_Final(digest, &ctx);
         char hex[33];

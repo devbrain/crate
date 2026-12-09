@@ -2,7 +2,7 @@
 #include <crate/formats/rar.hh>
 #include <crate/compression/rar_ppm.hh>
 #include <crate/test_config.hh>
-#include "md5.h"
+#include "md5_update.hh"
 #include <filesystem>
 #include <fstream>
 #include <cstring>
@@ -158,8 +158,7 @@ std::string combined_md5(const std::map<std::string, byte_vector>& files) {
     MD5_CTX ctx;
     MD5_Init(&ctx);
     for (const auto& [name, data] : files) {
-        unsigned long sz = data.size();
-        MD5_Update(&ctx, data.data(), sz);
+        md5_update(ctx, data.data(), data.size());
     }
     unsigned char digest[MD5_DIGEST_LENGTH];
     MD5_Final(digest, &ctx);
