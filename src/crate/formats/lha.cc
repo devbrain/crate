@@ -734,7 +734,7 @@ namespace lha {
                 for (unsigned int j = 0; j < offset_fdist[i]; j++) {
                     // Fill lookup table entries for this offset
                     u8 mask = static_cast<u8>(iterbit - 1);
-                    for (unsigned int k = 0; (k & ~mask) == 0; k++) {
+                    for (unsigned int k = 0; (k & ~static_cast<unsigned int>(mask)) == 0; k++) {
                         offset_lookup_[code | k] = offset;
                     }
                     offset_lengths_[offset] = static_cast<u8>(len);
