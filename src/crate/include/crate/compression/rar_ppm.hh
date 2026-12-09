@@ -472,7 +472,6 @@ namespace crate::rar::ppm {
             see2_context dummy_see2_cont_;
 
             context* min_context_ = nullptr;
-            context* med_context_ = nullptr;
             context* max_context_ = nullptr;
             state* found_state_ = nullptr;
 

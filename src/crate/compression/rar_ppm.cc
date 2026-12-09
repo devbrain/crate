@@ -85,7 +85,7 @@ namespace crate::rar::ppm {
     void see2_context::update() {
         if (shift < PERIOD_BITS && --count == 0) {
             summ += summ;
-            count = 3 << shift++;
+            count = static_cast<u8>(3 << shift++);
         }
     }
     } // namespace crate::rar::ppm

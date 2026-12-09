@@ -23,8 +23,8 @@ namespace lha {
     // Compression method identifiers
     constexpr char METHOD_LH0[] = "-lh0-";  // Stored (no compression)
     constexpr char METHOD_LH1[] = "-lh1-";  // LZ77 + Huffman (4KB window)
-    constexpr char METHOD_LH2[] = "-lh2-";  // LZ77 + dynamic Huffman (8KB)
-    constexpr char METHOD_LH3[] = "-lh3-";  // LZ77 + static Huffman (8KB)
+    [[maybe_unused]] constexpr char METHOD_LH2[] = "-lh2-";  // LZ77 + dynamic Huffman (8KB)
+    [[maybe_unused]] constexpr char METHOD_LH3[] = "-lh3-";  // LZ77 + static Huffman (8KB)
     constexpr char METHOD_LH4[] = "-lh4-";  // LZ77 + Huffman (4KB window, newer)
     constexpr char METHOD_LH5[] = "-lh5-";  // LZ77 + Huffman (8KB window)
     constexpr char METHOD_LH6[] = "-lh6-";  // LZ77 + Huffman (32KB window)
@@ -34,7 +34,7 @@ namespace lha {
     constexpr char METHOD_LZ4[] = "-lz4-";  // LArc stored
     constexpr char METHOD_LZ5[] = "-lz5-";  // LArc (4KB window)
     constexpr char METHOD_PM0[] = "-pm0-";  // PMarc stored
-    constexpr char METHOD_PM2[] = "-pm2-";  // PMarc
+    [[maybe_unused]] constexpr char METHOD_PM2[] = "-pm2-";  // PMarc
 
     struct CRATE_EXPORT file_header {
         u8 header_level = 0;
@@ -1206,8 +1206,8 @@ struct lha_archive::impl {
     void parse_extended_headers(lha::file_header& header, size_t start, size_t end);
 
     [[nodiscard]] u16 read_u16(size_t pos) const {
-        return static_cast<u16>(data_[pos]) |
-               (static_cast<u16>(data_[pos + 1]) << 8);
+        return static_cast<u16>(static_cast<u16>(data_[pos]) |
+                                (static_cast<u16>(data_[pos + 1]) << 8));
     }
 
     [[nodiscard]] u32 read_u32(size_t pos) const {

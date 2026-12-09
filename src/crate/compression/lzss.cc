@@ -100,7 +100,7 @@ result_t<stream_result> szdd_lzss_decompressor::decompress_some(
                     goto exit_loop;
                 }
                 u8 hi = input[in_pos++];
-                match_pos_ = match_lo_ | ((hi & 0xF0) << 4);
+                match_pos_ = static_cast<u16>(match_lo_ | ((hi & 0xF0) << 4));
                 match_remaining_ = (hi & 0x0F) + MIN_MATCH;
                 state_ = state::COPY_MATCH;
                 break;

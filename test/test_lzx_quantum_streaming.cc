@@ -19,7 +19,7 @@ namespace {
 constexpr u8 CAB_SIGNATURE[] = {'M', 'S', 'C', 'F'};
 constexpr size_t CAB_HEADER_SIZE = 36;
 constexpr size_t CAB_FOLDER_SIZE = 8;
-constexpr size_t CAB_FILE_HEADER_SIZE = 16;
+[[maybe_unused]] constexpr size_t CAB_FILE_HEADER_SIZE = 16;
 constexpr size_t CAB_DATA_HEADER_SIZE = 8;
 
 enum cab_flags : u16 {

@@ -215,7 +215,7 @@ void hp_decompressor::markiere(u16 di, size_t& counter) {
 void hp_decompressor::clear_when_full() {
     if (teststrings_index_ != STR_IND_BUF_LEN) return;
 
-    std::fill(new_index_.begin(), new_index_.end(), 0);
+    std::fill(new_index_.begin(), new_index_.end(), u16(0));
     size_t count = 0;
     u16 di = static_cast<u16>(2 * STR_IND_BUF_LEN);
     while (di > 0) {
@@ -271,7 +271,7 @@ void hp_decompressor::set_vars() {
 }
 
 void hp_decompressor::init_huff_tables() {
-    std::fill(nfreqmax_.begin(), nfreqmax_.end(), 0);
+    std::fill(nfreqmax_.begin(), nfreqmax_.end(), u16(0));
 
     u16 di = char_offset_;
     u16 si = 0;
@@ -737,7 +737,7 @@ result_t<stream_result> hp_decompressor::decompress_some(
                 teststrings_index_ >>= 1;
 
                 // Update low_tsi
-                u16 block_end = teststrings_index_ << 1;
+                u16 block_end = static_cast<u16>(teststrings_index_ << 1);
                 if (block_end >= 2 * 255) {
                     if (low_tsi_ > block_end) {
                         low_tsi_ = 2 * 255;

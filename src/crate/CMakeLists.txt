@@ -236,6 +236,10 @@ target_include_directories(crate
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+# miniz is third-party code: its headers are a system include, outside crate's warnings
+target_include_directories(crate SYSTEM PRIVATE
         $<BUILD_INTERFACE:${miniz_SOURCE_DIR}>
 )
 

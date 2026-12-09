@@ -49,7 +49,7 @@ namespace crate {
                         auto decode_result = decode_data(output, original_size);
                         if (!decode_result) return crate::make_unexpected(decode_result.error());
 
-                        u16 block_end = teststrings_index_ << 1;
+                        u16 block_end = static_cast <u16>(teststrings_index_ << 1);
                         if (block_end >= 2 * 255) {
                             if (low_tsi_ > block_end) {
                                 low_tsi_ = 2 * 255;
@@ -206,7 +206,7 @@ namespace crate {
                 void clear_when_full() {
                     if (teststrings_index_ != STR_IND_BUF_LEN) return;
 
-                    std::fill(new_index_.begin(), new_index_.end(), 0);
+                    std::fill(new_index_.begin(), new_index_.end(), u16(0));
                     size_t count = 0;
                     u16 di = static_cast <u16>(2 * STR_IND_BUF_LEN);
                     while (di > 0) {
@@ -262,7 +262,7 @@ namespace crate {
                 }
 
                 void init_huff_tables() {
-                    std::fill(nfreqmax_.begin(), nfreqmax_.end(), 0);
+                    std::fill(nfreqmax_.begin(), nfreqmax_.end(), u16(0));
 
                     u16 di = char_offset_;
                     u16 si = 0;
@@ -547,7 +547,7 @@ namespace crate {
 
                 void_result_t decode_data(byte_vector& output, size_t target_len) const {
                     u16 si = low_tsi_;
-                    u16 tsi_bytes = teststrings_index_ << 1;
+                    u16 tsi_bytes = static_cast <u16>(teststrings_index_ << 1);
                     std::vector <u16> stack;
                     stack.reserve(64);
 

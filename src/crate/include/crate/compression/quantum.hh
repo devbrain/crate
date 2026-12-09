@@ -311,7 +311,7 @@ private:
     void init_state() {
         clear_expected_output_size();
         window_pos_ = 0;
-        std::fill(window_.begin(), window_.end(), 0);
+        std::fill(window_.begin(), window_.end(), u8(0));
 
         model0_.init(0, 64);
         model1_.init(64, 64);

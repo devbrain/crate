@@ -18,10 +18,10 @@ TEST_SUITE("HuffmanDecoder") {
 
         // Build fixed literal/length table (RFC 1951)
         std::array<u8, 288> lengths{};
-        std::fill(lengths.begin(), lengths.begin() + 144, 8);
-        std::fill(lengths.begin() + 144, lengths.begin() + 256, 9);
-        std::fill(lengths.begin() + 256, lengths.begin() + 280, 7);
-        std::fill(lengths.begin() + 280, lengths.end(), 8);
+        std::fill(lengths.begin(), lengths.begin() + 144, u8(8));
+        std::fill(lengths.begin() + 144, lengths.begin() + 256, u8(9));
+        std::fill(lengths.begin() + 256, lengths.begin() + 280, u8(7));
+        std::fill(lengths.begin() + 280, lengths.end(), u8(8));
 
         auto result = decoder.build(lengths);
         CHECK(result.has_value());

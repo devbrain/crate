@@ -47,15 +47,15 @@ u8 mszip_decompressor::get_history(size_t distance) const {
 void mszip_decompressor::build_fixed_tables() {
     // Fixed literal/length code lengths (RFC 1951)
     std::array<u8, 288> lit_lengths{};
-    std::fill(lit_lengths.begin(), lit_lengths.begin() + 144, 8);
-    std::fill(lit_lengths.begin() + 144, lit_lengths.begin() + 256, 9);
-    std::fill(lit_lengths.begin() + 256, lit_lengths.begin() + 280, 7);
-    std::fill(lit_lengths.begin() + 280, lit_lengths.end(), 8);
+    std::fill(lit_lengths.begin(), lit_lengths.begin() + 144, u8(8));
+    std::fill(lit_lengths.begin() + 144, lit_lengths.begin() + 256, u8(9));
+    std::fill(lit_lengths.begin() + 256, lit_lengths.begin() + 280, u8(7));
+    std::fill(lit_lengths.begin() + 280, lit_lengths.end(), u8(8));
     literal_decoder_.build(lit_lengths);
 
     // Fixed distance code lengths
     std::array<u8, 32> dist_lengths{};
-    std::fill(dist_lengths.begin(), dist_lengths.end(), 5);
+    std::fill(dist_lengths.begin(), dist_lengths.end(), u8(5));
     distance_decoder_.build(dist_lengths);
 }
 
@@ -239,7 +239,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 if (!try_read_byte(in_ptr, in_end, byte_val)) {
                     goto need_input;
                 }
-                u16 nlen = stored_remaining_ | (static_cast<u16>(byte_val) << 8);
+                u16 nlen = static_cast<u16>(stored_remaining_ | (static_cast<u16>(byte_val) << 8));
                 if ((stored_len_ ^ nlen) != 0xFFFF) {
                     return crate::make_unexpected(error{error_code::CorruptData,
                         "Invalid stored block length"});
@@ -320,7 +320,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                     return crate::make_unexpected(result.error());
                 }
                 all_lengths_.resize(hlit_ + hdist_);
-                std::fill(all_lengths_.begin(), all_lengths_.end(), 0);
+                std::fill(all_lengths_.begin(), all_lengths_.end(), u8(0));
                 length_decode_idx_ = 0;
                 last_length_ = 0;
                 repeat_count_ = 0;

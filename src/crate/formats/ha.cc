@@ -21,7 +21,7 @@ namespace crate {
                     : data_(data), pos_(0) {
                     // Bootstrap: read initial 16-bit code value (big-endian)
                     if (data_.size() >= 2) {
-                        code_ = (static_cast <u16>(data_[0]) << 8) | data_[1];
+                        code_ = static_cast <u16>((static_cast <u16>(data_[0]) << 8) | data_[1]);
                         pos_ = 2;
                     }
                 }
@@ -74,14 +74,14 @@ namespace crate {
 
                 void shift_out_msb() {
                     low_ <<= 1;
-                    high_ = (high_ << 1) | 1;
-                    code_ = (code_ << 1) | read_bit();
+                    high_ = static_cast <u16>((high_ << 1) | 1);
+                    code_ = static_cast <u16>((code_ << 1) | read_bit());
                 }
 
                 void handle_underflow() {
                     low_ = (low_ << 1) & 0x7FFF;
-                    high_ = (high_ << 1) | 0x8001;
-                    code_ = ((code_ << 1) ^ MSB_MASK) | read_bit();
+                    high_ = static_cast <u16>((high_ << 1) | 0x8001);
+                    code_ = static_cast <u16>(((code_ << 1) ^ MSB_MASK) | read_bit());
                 }
 
                 byte_span data_;
@@ -361,7 +361,7 @@ namespace crate {
 
                     u16 position;
                     if (code > 1) {
-                        u16 base = 1u << (code - 1);
+                        u16 base = static_cast <u16>(1u << (code - 1));
                         u16 range = (base == (pos_max_value_ >> 1))
                                         ? bytes_emitted_ - (pos_max_value_ >> 1)
                                         : base;

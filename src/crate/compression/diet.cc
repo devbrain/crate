@@ -88,7 +88,7 @@ namespace crate {
             counter_ = 0;
             bit_idx_ = 0;
             extended_path_ = false;
-            std::fill(history_.begin(), history_.end(), 0);
+            std::fill(history_.begin(), history_.end(), u8(0));
             history_pos_ = 0;
             total_output_ = 0;
         }

@@ -103,9 +103,8 @@ int lha_new_decompressor::huffman_tree::read(Reader& reader) {
 }
 
 lha_new_decompressor::lha_new_decompressor(unsigned window_bits, unsigned offset_bits)
-    : window_bits_(window_bits),
-      offset_bits_(offset_bits),
-      window_size_(1u << window_bits),
+    : offset_bits_(offset_bits),
+      window_size_(size_t{1} << window_bits),
       max_offset_codes_((1u << offset_bits) - 1) {
     init_state();
 }

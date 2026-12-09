@@ -8,10 +8,8 @@ result_t<std::unique_ptr<lzx_decompressor>> lzx_decompressor::create(unsigned wi
     }
     return std::make_unique<lzx_decompressor>(window_bits, mode);
 }
-lzx_decompressor::lzx_decompressor(unsigned window_bits, lzx_mode mode)
-    : mode_(mode),
-      window_bits_(window_bits),
-      window_size_(1u << window_bits),
+lzx_decompressor::lzx_decompressor(unsigned window_bits, lzx_mode /*mode*/)
+    : window_size_(1u << window_bits),
       window_(window_size_, 0),
       num_position_slots_(calculate_position_slots(window_bits)) {
     init_state();
@@ -562,9 +560,9 @@ void lzx_decompressor::init_state() {
     R1_ = 1;
     R2_ = 1;
     window_pos_ = 0;
-    std::fill(window_.begin(), window_.end(), 0);
-    std::fill(main_lengths_.begin(), main_lengths_.end(), 0);
-    std::fill(length_lengths_.begin(), length_lengths_.end(), 0);
+    std::fill(window_.begin(), window_.end(), u8(0));
+    std::fill(main_lengths_.begin(), main_lengths_.end(), u8(0));
+    std::fill(length_lengths_.begin(), length_lengths_.end(), u8(0));
     bit_buffer_ = 0;
     bits_left_ = 0;
     e8_filesize_ = 0;
@@ -578,10 +576,10 @@ void lzx_decompressor::init_state() {
     block_remaining_ = 0;
     use_aligned_ = false;
     aligned_len_idx_ = 0;
-    std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), 0);
+    std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), u8(0));
     tree_state_ = tree_state::READ_PRETREE_LENGTHS;
     run_state_ = run_state::NONE;
-    std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), 0);
+    std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), u8(0));
     pretree_len_idx_ = 0;
     lengths_ptr_ = nullptr;
     lengths_idx_ = 0;
@@ -859,8 +857,8 @@ void lzx_decompressor::reset_at_interval() {
     R0_ = 1;
     R1_ = 1;
     R2_ = 1;
-    std::fill(main_lengths_.begin(), main_lengths_.end(), 0);
-    std::fill(length_lengths_.begin(), length_lengths_.end(), 0);
+    std::fill(main_lengths_.begin(), main_lengths_.end(), u8(0));
+    std::fill(length_lengths_.begin(), length_lengths_.end(), u8(0));
     // LZX always re-reads E8 header after a reset (both CAB and CHM)
     state_ = state::READ_CAB_HEADER;
     cab_header_read_ = false;
@@ -872,10 +870,10 @@ void lzx_decompressor::reset_at_interval() {
     block_remaining_ = 0;
     use_aligned_ = false;
     aligned_len_idx_ = 0;
-    std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), 0);
+    std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), u8(0));
     tree_state_ = tree_state::READ_PRETREE_LENGTHS;
     run_state_ = run_state::NONE;
-    std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), 0);
+    std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), u8(0));
     pretree_len_idx_ = 0;
     lengths_ptr_ = nullptr;
     lengths_idx_ = 0;

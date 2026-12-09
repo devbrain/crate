@@ -66,7 +66,7 @@ public:
 
     /// Constructor (prefer using create() for validation)
     /// @param window_bits Window size in bits (15-21, unchecked)
-    /// @param mode LXZ variant (cab or chm)
+    /// @param mode LZX variant (cab or chm); both decode the same way
     explicit lzx_decompressor(unsigned window_bits, lzx_mode mode = lzx_mode::cab);
 
     /// Reset decoder state at a CHM reset interval
@@ -139,8 +139,6 @@ private:
     void start_tree_reader(u8* lengths, size_t start, size_t end);
     result_t <bool> advance_tree_reader(const byte*& ptr, const byte* end);
 
-    lzx_mode mode_ = lzx_mode::cab;
-    unsigned window_bits_ = 0;
     u32 window_size_ = 0;
     byte_vector window_;
     u32 window_pos_ = 0;

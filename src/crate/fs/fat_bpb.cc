@@ -5,7 +5,7 @@ namespace crate::fs {
 // BPB structure offsets (from start of boot sector)
 namespace offsets {
     constexpr size_t JUMP_BOOT = 0;         // 3 bytes
-    constexpr size_t OEM_NAME = 3;          // 8 bytes
+    [[maybe_unused]] constexpr size_t OEM_NAME = 3;          // 8 bytes
     constexpr size_t BYTES_PER_SEC = 11;    // 2 bytes
     constexpr size_t SEC_PER_CLUS = 13;     // 1 byte
     constexpr size_t RSVD_SEC_CNT = 14;     // 2 bytes
@@ -14,9 +14,9 @@ namespace offsets {
     constexpr size_t TOT_SEC_16 = 19;       // 2 bytes
     constexpr size_t MEDIA = 21;            // 1 byte
     constexpr size_t FAT_SZ_16 = 22;        // 2 bytes
-    constexpr size_t SEC_PER_TRK = 24;      // 2 bytes
-    constexpr size_t NUM_HEADS = 26;        // 2 bytes
-    constexpr size_t HIDD_SEC = 28;         // 4 bytes
+    [[maybe_unused]] constexpr size_t SEC_PER_TRK = 24;      // 2 bytes
+    [[maybe_unused]] constexpr size_t NUM_HEADS = 26;        // 2 bytes
+    [[maybe_unused]] constexpr size_t HIDD_SEC = 28;         // 4 bytes
     constexpr size_t TOT_SEC_32 = 32;       // 4 bytes
 }
 

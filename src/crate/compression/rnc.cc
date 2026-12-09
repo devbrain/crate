@@ -168,7 +168,7 @@ struct rnc_decompressor::impl {
         m1_data_ = nullptr;
         m1_byte_pos_ = 0;
         m1_data_size_ = 0;
-        std::fill(window_.begin(), window_.end(), 0);
+        std::fill(window_.begin(), window_.end(), u8(0));
         window_pos_ = 0;
         total_output_ = 0;
         subchunk_count_ = 0;

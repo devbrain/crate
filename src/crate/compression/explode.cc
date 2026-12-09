@@ -13,7 +13,6 @@ namespace crate {
         constexpr int CMP_ASCII = 1;
 
         // Buffer sizes
-        constexpr size_t IN_BUFF_SIZE = 0x800;
         constexpr size_t OUT_BUFF_SIZE = 0x2204;
 
         // Lookup table sizes

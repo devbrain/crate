@@ -203,7 +203,7 @@ namespace crate {
                     t.max_width = max_width;
                     t.widths.assign(widths.begin(), widths.end());
 
-                    size_t max_codes = 1u << max_width;
+                    size_t max_codes = size_t{1} << max_width;
                     t.codes.reserve(max_codes);
 
                     for (int i = used - 1; i >= 0; i--) {
@@ -212,7 +212,7 @@ namespace crate {
                         if (wdt > max_width) {
                             return crate::make_unexpected(error{error_code::CorruptData, "Huffman: width > max_width"});
                         }
-                        size_t repeat = 1u << (max_width - wdt);
+                        size_t repeat = size_t{1} << (max_width - wdt);
                         for (size_t j = 0; j < repeat; j++) {
                             t.codes.push_back(static_cast <u16>(sym));
                         }
@@ -545,11 +545,11 @@ namespace crate {
         constexpr u16 FLAG_COMMENT = 0x0002; // Comment present (main) / passwd (file)
 
         // Main header flags
-        constexpr u16 FLAG_SFX = 0x0200; // Self-extracting archive
-        constexpr u16 FLAG_MULTIVOLUME = 0x0800; // Multi-volume archive
+        [[maybe_unused]] constexpr u16 FLAG_SFX = 0x0200; // Self-extracting archive
+        [[maybe_unused]] constexpr u16 FLAG_MULTIVOLUME = 0x0800; // Multi-volume archive
         constexpr u16 FLAG_AV_STRING = 0x1000; // AV string present
-        constexpr u16 FLAG_RECOVERY = 0x2000; // Recovery record present
-        constexpr u16 FLAG_LOCKED = 0x4000; // Archive is locked
+        [[maybe_unused]] constexpr u16 FLAG_RECOVERY = 0x2000; // Recovery record present
+        [[maybe_unused]] constexpr u16 FLAG_LOCKED = 0x4000; // Archive is locked
         constexpr u16 FLAG_SOLID = 0x8000; // Solid archive
 
         // File header flags
@@ -700,7 +700,7 @@ namespace crate {
                 ace_lz_decompressor decompressor;
                 if (member.params > 0) {
                     size_t dic_bits = 10 + member.params;
-                    decompressor.set_dictionary_size(1u << dic_bits);
+                    decompressor.set_dictionary_size(size_t{1} << dic_bits);
                 }
                 decompressor.set_expected_output_size(member.orig_size);
                 memory_input_stream input(compressed);

@@ -9,11 +9,11 @@ namespace entry_off {
     constexpr size_t NAME = 0;          // 11 bytes (8.3 format)
     constexpr size_t ATTR = 11;         // 1 byte
     constexpr size_t NT_RES = 12;       // 1 byte (lowercase flags)
-    constexpr size_t CRT_TIME_TENTH = 13;
-    constexpr size_t CRT_TIME = 14;     // 2 bytes
-    constexpr size_t CRT_DATE = 16;     // 2 bytes
-    constexpr size_t LST_ACC_DATE = 18; // 2 bytes
-    constexpr size_t FstClusHI = 20;    // 2 bytes (always 0 for FAT12/16)
+    [[maybe_unused]] constexpr size_t CRT_TIME_TENTH = 13;
+    [[maybe_unused]] constexpr size_t CRT_TIME = 14;     // 2 bytes
+    [[maybe_unused]] constexpr size_t CRT_DATE = 16;     // 2 bytes
+    [[maybe_unused]] constexpr size_t LST_ACC_DATE = 18; // 2 bytes
+    [[maybe_unused]] constexpr size_t FstClusHI = 20;    // 2 bytes (always 0 for FAT12/16)
     constexpr size_t WRT_TIME = 22;     // 2 bytes
     constexpr size_t WRT_DATE = 24;     // 2 bytes
     constexpr size_t FstClusLO = 26;    // 2 bytes
@@ -24,11 +24,11 @@ namespace entry_off {
 namespace lfn_off {
     constexpr size_t ORD = 0;           // 1 byte (sequence)
     constexpr size_t NAME1 = 1;         // 10 bytes (chars 1-5)
-    constexpr size_t ATTR = 11;         // 1 byte (always 0x0F)
-    constexpr size_t TYPE = 12;         // 1 byte (always 0)
-    constexpr size_t CHKSUM = 13;       // 1 byte
+    [[maybe_unused]] constexpr size_t ATTR = 11;         // 1 byte (always 0x0F)
+    [[maybe_unused]] constexpr size_t TYPE = 12;         // 1 byte (always 0)
+    [[maybe_unused]] constexpr size_t CHKSUM = 13;       // 1 byte
     constexpr size_t NAME2 = 14;        // 12 bytes (chars 6-11)
-    constexpr size_t FstClusLO = 26;    // 2 bytes (always 0)
+    [[maybe_unused]] constexpr size_t FstClusLO = 26;    // 2 bytes (always 0)
     constexpr size_t NAME3 = 28;        // 4 bytes (chars 12-13)
 }
 

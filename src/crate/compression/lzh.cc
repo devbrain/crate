@@ -87,7 +87,7 @@ void lzh_huffman_tree::build_lookup_table() {
     }
 }
 
-lzh_decompressor::lzh_decompressor(lzh_format format) : format_(format) {
+lzh_decompressor::lzh_decompressor(lzh_format format) {
     switch (format) {
         case lzh_format::LH5:
             window_size_ = 8192;
@@ -109,8 +109,7 @@ lzh_decompressor::lzh_decompressor(lzh_format format) : format_(format) {
 }
 
 lzh_decompressor::lzh_decompressor(size_t window_size, unsigned offset_bits, unsigned max_offset_codes)
-    : format_(lzh_format::LH5),  // Default, not actually used
-      window_size_(window_size),
+    : window_size_(window_size),
       offsets_bits_(offset_bits),
       max_offset_codes_(max_offset_codes) {
     init_state();

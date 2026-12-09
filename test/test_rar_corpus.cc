@@ -773,7 +773,6 @@ TEST_SUITE("RarArchive - Corpus Summary") {
             "11", "12", "13", "14", "20", "28", "33", "34", "35"
         };
 
-        int passed = 0;
         int failed = 0;
         std::vector<std::string> failures;
 
@@ -800,9 +799,7 @@ TEST_SUITE("RarArchive - Corpus Summary") {
             auto extracted = extract_with_crate(**archive);
             std::string md5 = combined_md5(extracted);
 
-            if (extracted.size() == ref.file_count && md5 == ref.combined_md5) {
-                passed++;
-            } else {
+            if (extracted.size() != ref.file_count || md5 != ref.combined_md5) {
                 failures.push_back("Test " + test_id + ": MD5 mismatch or file count mismatch");
                 failed++;
             }

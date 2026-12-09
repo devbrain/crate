@@ -191,7 +191,7 @@ result_t<bool> ace_lz_decompressor::build_huffman_tree(
     tree.max_width = max_width;
     tree.widths.assign(widths.begin(), widths.end());
 
-    size_t max_codes = 1u << max_width;
+    size_t max_codes = size_t{1} << max_width;
     tree.codes.clear();
     tree.codes.reserve(max_codes);
 
@@ -202,7 +202,7 @@ result_t<bool> ace_lz_decompressor::build_huffman_tree(
         if (wdt > max_width) {
             return crate::make_unexpected(error{error_code::CorruptData, "Huffman: width > max_width"});
         }
-        size_t repeat = 1u << (max_width - wdt);
+        size_t repeat = size_t{1} << (max_width - wdt);
         for (size_t j = 0; j < repeat; j++) {
             tree.codes.push_back(static_cast<u16>(sym));
         }

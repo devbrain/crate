@@ -351,7 +351,6 @@ namespace crate {
         constexpr int LZW_INIT_BITS = 9;
         constexpr int LZW_FIRST = 257; // First free entry
         constexpr int LZW_CLEAR = 256; // Table clear code
-        constexpr size_t LZW_HSIZE = 18013; // Hash table size for 14 bits
 
         class lzw_decoder {
             public:

@@ -70,7 +70,7 @@ namespace crate {
     // These are safe alternatives to reinterpret_cast that work on any alignment
 
     inline constexpr u16 read_u16_le(const u8* p) noexcept {
-        return static_cast <u16>(p[0]) | (static_cast <u16>(p[1]) << 8);
+        return static_cast <u16>(static_cast <u16>(p[0]) | (static_cast <u16>(p[1]) << 8));
     }
 
     inline constexpr u32 read_u32_le(const u8* p) noexcept {
@@ -88,7 +88,7 @@ namespace crate {
     // Big-endian byte reading utilities
 
     inline constexpr u16 read_u16_be(const u8* p) noexcept {
-        return (static_cast <u16>(p[0]) << 8) | static_cast <u16>(p[1]);
+        return static_cast <u16>((static_cast <u16>(p[0]) << 8) | static_cast <u16>(p[1]));
     }
 
     inline constexpr u32 read_u32_be(const u8* p) noexcept {

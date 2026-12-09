@@ -85,7 +85,7 @@ namespace crate {
             void update(u8 value) {
                 value_ += value;
                 // Rotate left by 1 bit
-                value_ = ((value_ & 0x7FFF) << 1) | ((value_ & 0x8000) >> 15);
+                value_ = static_cast<u16>(((value_ & 0x7FFF) << 1) | ((value_ & 0x8000) >> 15));
             }
 
             void update(byte_span data) {

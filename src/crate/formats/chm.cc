@@ -7,7 +7,7 @@ namespace crate {
         constexpr u8 ITSF_SIGNATURE[] = {'I', 'T', 'S', 'F'};
         constexpr u8 ITSP_SIGNATURE[] = {'I', 'T', 'S', 'P'};
         constexpr u8 PMGL_SIGNATURE[] = {'P', 'M', 'G', 'L'};
-        constexpr u8 PMGI_SIGNATURE[] = {'P', 'M', 'G', 'I'};
+        [[maybe_unused]] constexpr u8 PMGI_SIGNATURE[] = {'P', 'M', 'G', 'I'};
 
         struct itsf_header {
             u32 version = 0;

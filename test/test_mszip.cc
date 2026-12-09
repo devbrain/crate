@@ -115,7 +115,6 @@ TEST_SUITE("MszipDecompressor") {
 
         mszip_decompressor decompressor;
         std::vector<u8> output(16);
-        size_t total_in = 0;
         size_t total_out = 0;
 
         // Feed one byte at a time
@@ -127,7 +126,6 @@ TEST_SUITE("MszipDecompressor") {
             auto result = decompressor.decompress_some(input_chunk, output_chunk, is_last);
             REQUIRE(result.has_value());
 
-            total_in += result->bytes_read;
             total_out += result->bytes_written;
 
             if (result->finished()) {

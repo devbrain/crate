@@ -90,7 +90,7 @@ private:
 
     void init_state() {
         window_pos_ = 0;
-        std::fill(window_.begin(), window_.end(), 0);
+        std::fill(window_.begin(), window_.end(), u8(0));
         state_ = state::READ_FLAG;
         bit_buffer_ = 0;
         bits_left_ = 0;

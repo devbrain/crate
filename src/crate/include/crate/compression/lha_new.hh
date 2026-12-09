@@ -97,7 +97,6 @@ private:
     };
 
     // Format parameters
-    unsigned window_bits_ = 14;
     unsigned offset_bits_ = 4;
     size_t window_size_ = 0;
     size_t max_offset_codes_ = 0;

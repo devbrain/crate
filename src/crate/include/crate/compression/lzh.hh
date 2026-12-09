@@ -190,7 +190,6 @@ private:
     };
 
     // Format parameters
-    lzh_format format_ = lzh_format::LH5;
     size_t window_size_ = 0;
     unsigned offsets_bits_ = 0;
     unsigned max_offset_codes_ = 0;

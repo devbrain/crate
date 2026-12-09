@@ -12,7 +12,7 @@ void arj_method4_decompressor::reset() {
 
 void arj_method4_decompressor::init_state() {
     window_pos_ = 0;
-    std::fill(window_.begin(), window_.end(), 0);
+    std::fill(window_.begin(), window_.end(), u8(0));
 
     bit_buffer_ = 0;
     bits_left_ = 0;

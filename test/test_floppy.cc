@@ -125,14 +125,12 @@ TEST_SUITE("FloppyImage - Turbo Pascal Disks") {
         auto image = floppy_image::open(image_path);
         REQUIRE(image.has_value());
 
-        size_t extracted = 0;
         size_t failed = 0;
 
         for (const auto& f : (*image)->files()) {
             auto content = (*image)->extract(f);
             if (content.has_value()) {
                 CHECK(content->size() == f.uncompressed_size);
-                extracted++;
             } else {
                 failed++;
             }

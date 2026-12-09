@@ -43,24 +43,24 @@ bool ha_arithmetic_decoder::renormalize(const byte*& ptr, const byte* end, bool 
             if ((low_ & UNDERFLOW_MASK) && !(high_ & UNDERFLOW_MASK)) {
                 // E3 underflow: low = 01..., high = 10...
                 low_ = (low_ << 1) & 0x7FFF;
-                high_ = (high_ << 1) | 0x8001;
+                high_ = static_cast<u16>((high_ << 1) | 0x8001);
                 u16 bit = 0;
                 if (!read_bit(ptr, end, bit, end_of_stream)) {
                     return false;
                 }
-                code_ = ((code_ << 1) ^ MSB_MASK) | bit;
+                code_ = static_cast<u16>(((code_ << 1) ^ MSB_MASK) | bit);
             } else {
                 break;
             }
         } else {
             // MSBs match - shift out
             low_ <<= 1;
-            high_ = (high_ << 1) | 1;
+            high_ = static_cast<u16>((high_ << 1) | 1);
             u16 bit = 0;
             if (!read_bit(ptr, end, bit, end_of_stream)) {
                 return false;
             }
-            code_ = (code_ << 1) | bit;
+            code_ = static_cast<u16>((code_ << 1) | bit);
         }
     }
     return true;
@@ -73,7 +73,7 @@ bool ha_arithmetic_decoder::try_threshold_val(const byte*& ptr, const byte* end,
             if (end_of_stream) {
                 // Pad with zeros if at end of stream
                 if (ptr + 1 == end) {
-                    code_ = static_cast<u16>(ptr[0]) << 8;
+                    code_ = static_cast<u16>(static_cast<u16>(ptr[0]) << 8);
                     ptr++;
                 } else {
                     code_ = 0;
@@ -83,7 +83,7 @@ bool ha_arithmetic_decoder::try_threshold_val(const byte*& ptr, const byte* end,
                 return false;
             }
         } else {
-            code_ = (static_cast<u16>(ptr[0]) << 8) | ptr[1];
+            code_ = static_cast<u16>((static_cast<u16>(ptr[0]) << 8) | ptr[1]);
             ptr += 2;
             bootstrapped_ = true;
         }
@@ -521,7 +521,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
 
             case state::DECODE_POS_EXTRA: {
                 // Decode extra bits for position
-                u16 base = 1u << (code_value_ - 1);
+                u16 base = static_cast<u16>(1u << (code_value_ - 1));
                 u16 range = (base == (pos_max_value_ >> 1))
                                 ? bytes_emitted_ - (pos_max_value_ >> 1)
                                 : base;
@@ -1204,7 +1204,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                         }
                     }
 
-                    u16 scaled_total = (!has_exclusions && scale_ > 0) ? (total_ << scale_) : total_;
+                    u16 scaled_total = (!has_exclusions && scale_ > 0) ? static_cast<u16>(total_ << scale_) : total_;
                     if (!coder_.try_threshold_val(in_ptr, in_end, scaled_total + escape_, threshold_, input_finished)) {
                         if (input_finished) {
                             state_ = state::DONE;
@@ -1250,7 +1250,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                 }
 
                 if (phase_ == decode_phase::UPDATE) {
-                    u16 scaled_total = (scale_ > 0 && !has_exclusions) ? (total_ << scale_) : total_;
+                    u16 scaled_total = (scale_ > 0 && !has_exclusions) ? static_cast<u16>(total_ << scale_) : total_;
 
                     if (block_ != NULL_PTR) {
                         // Found symbol
