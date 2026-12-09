@@ -227,11 +227,6 @@ generate_export_header(crate
         EXPORT_FILE_NAME ${PROJECT_BINARY_DIR}/include/crate/crate_export.h
 )
 
-# Mark tl::expected includes as SYSTEM to suppress warnings from third-party code
-get_target_property(_expected_inc tl::expected INTERFACE_INCLUDE_DIRECTORIES)
-if(_expected_inc)
-    target_include_directories(crate SYSTEM PUBLIC ${_expected_inc})
-endif()
 target_link_libraries(crate PUBLIC neutrino::failsafe)
 
 target_include_directories(crate
