@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "crate",
+  "project_id": "c1e75dbe-a081-4d53-aa56-acb11f68d1e7"
+}
