@@ -1,3 +1,4 @@
+#include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/chm.hh>
 #include <crate/test_config.hh>
@@ -620,5 +621,59 @@ TEST_SUITE("ChmArchive - Content Validation") {
             }
         }
         FAIL("Did not find index.html file");
+    }
+}
+
+TEST_CASE("ITSF section fields must be complete") {
+    byte_vector data{'I','T','S','F'};
+    for (size_t size = 56; size < 88; ++size) {
+        data.resize(size);
+        auto archive = chm_archive::open(data);
+        REQUIRE_FALSE(archive.has_value());
+        CHECK(archive.error().code() == error_code::TruncatedArchive);
+    }
+}
+
+TEST_CASE("PMGL entries stop before the quick reference area") {
+    constexpr size_t dir = 88, chunk = dir + 84, entries = chunk + 20;
+    byte_vector data(chunk + 128 + 80);
+    test::put_le(data, 0, 0x46535449);
+    test::put_le(data, 72, dir);
+    test::put_le(data, 80, 84 + 128);
+    test::put_le(data, dir, 0x50535449);
+    test::put_le(data, dir + 8, 84);
+    test::put_le(data, dir + 16, 128);
+    test::put_le(data, dir + 44, 1);
+    test::put_le(data, chunk, 0x4c474d50);
+    test::put_le(data, chunk + 16, 0xffffffff);
+    size_t pos = entries;
+    auto add = [&](std::string_view name, u8 section, u8 offset, u8 length) {
+        data[pos++] = static_cast<u8>(name.size());
+        for (char c : name) data[pos++] = static_cast<u8>(c);
+        data[pos++] = section;
+        data[pos++] = offset;
+        data[pos++] = length;
+    };
+    add("/x", 1, 0, 3);
+    add("ControlData", 0, 0, 23);
+    add("ResetTable", 0, 24, 47);
+    test::put_le(data, chunk + 128 + 24 + 4, 1);
+    test::put_le(data, chunk + 128 + 24 + 8, 8);
+    test::put_le(data, chunk + 128 + 24 + 12, 40);
+    test::put_le(data, chunk + 4, chunk + 128 - pos);
+    SUBCASE("Incomplete final encoded length") {
+        data[pos - 1] = 0x80;
+        CHECK(chm_archive::open(data).error().code() == error_code::TruncatedArchive);
+    }
+    SUBCASE("Short chunk") {
+        data.resize(chunk + 127);
+        CHECK(chm_archive::open(data).error().code() == error_code::TruncatedArchive);
+    }
+    SUBCASE("Short optional controls and partial reset entry") {
+        auto archive = chm_archive::open(data);
+        REQUIRE(archive.has_value());
+        REQUIRE((*archive)->files().size() == 1);
+        CHECK((*archive)->files()[0].name == "x");
+        CHECK((*archive)->extract((*archive)->files()[0]).error().code() == error_code::UnsupportedCompression);
     }
 }

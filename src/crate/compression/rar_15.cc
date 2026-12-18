@@ -1,4 +1,5 @@
 #include <crate/compression/rar_15.hh>
+#include <algorithm>
 
 namespace crate {
 
@@ -15,8 +16,7 @@ void rar_15_decompressor::init_state() {
     last_dist_ = 0;
     last_length_ = 0;
 
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
 
     state_ = state::READ_FLAG_BYTE;
 
@@ -50,24 +50,12 @@ void rar_15_decompressor::init_huff() {
         ch_set_b_[i] = static_cast<u16>(i << 8);
     }
 
-    // Initialize place tables
-    for (unsigned i = 0; i < 256; i++) {
-        place_[i] = place_b_[i] = place_c_[i] = 0;
-    }
-
-    // Initialize position counters
-    for (unsigned i = 0; i < 16; i++) {
-        ntopl_[i] = 0;
-        ntopl_b_[i] = 0;
-        ntopl_c_[i] = 0;
-    }
-
-    // Set up initial decode tables
-    corr_huff(ch_set_, ntopl_);
-    corr_huff(ch_set_b_, ntopl_b_);
+    place_.fill(0);
+    corr_huff(ch_set_);
+    corr_huff(ch_set_b_);
 }
 
-void rar_15_decompressor::corr_huff(u16* ch_set, unsigned* ntopl) {
+void rar_15_decompressor::corr_huff(u16* ch_set) {
     // Reinitialize character set with priority distribution
     for (unsigned i = 7; i > 0; i--) {
         for (unsigned j = 0; j < 32; j++) {
@@ -78,41 +66,7 @@ void rar_15_decompressor::corr_huff(u16* ch_set, unsigned* ntopl) {
             }
         }
     }
-    // Clear position counters
-    for (unsigned i = 0; i < 16; i++) {
-        ntopl[i] = 0;
-    }
-}
-
-bool rar_15_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (n == 0) {
-        out = 0;
-        return true;
-    }
-
-    // Fill bit buffer with bytes (MSB first)
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ = (bit_buffer_ << 8) | *ptr++;
-        bits_left_ += 8;
-    }
-
-    out = static_cast<u32>((bit_buffer_ >> (bits_left_ - n)) & ((1ULL << n) - 1));
-    return true;
-}
-
-bool rar_15_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (!try_peek_bits(ptr, end, n, out)) {
-        return false;
-    }
-    remove_bits(n);
-    return true;
-}
-
-void rar_15_decompressor::remove_bits(unsigned n) {
-    bits_left_ -= n;
+    ntopl_.fill(0);
 }
 
 void rar_15_decompressor::insert_old_dist(unsigned distance) {
@@ -144,11 +98,12 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
     };
 
     while (state_ != state::DONE) {
+        if (out_ptr == out_end) return stream_result::need_output(bytes_read(), bytes_written());
         switch (state_) {
             case state::READ_FLAG_BYTE: {
                 if (flags_cnt_ == 0) {
                     u32 bits = 0;
-                    if (!try_read_bits(in_ptr, in_end, 8, bits)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 8, bits)) {
                         if (input_finished) {
                             if (bytes_written() > 0) {
                                 state_ = state::DONE;
@@ -182,7 +137,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 // May need to read more flag bits
                 if (flags_cnt_ == 0) {
                     u32 bits = 0;
-                    if (!try_read_bits(in_ptr, in_end, 8, bits)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 8, bits)) {
                         if (input_finished) {
                             state_ = state::DONE;
                             return stream_result::done(bytes_read(), bytes_written());
@@ -207,7 +162,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::HUFF_DECODE: {
                 // Peek bits for Huffman decode
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         state_ = state::DONE;
                         return stream_result::done(bytes_read(), bytes_written());
@@ -225,7 +180,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 }
 
                 unsigned hf_bits = cur_hf_idx_ < 2 ? 1 : (cur_hf_idx_ < 4 ? 2 : (cur_hf_idx_ < 6 ? 3 : 4));
-                remove_bits(hf_bits);
+                reader_.remove_bits(hf_bits);
 
                 cur_pos_ = hf_pos_[cur_hf_idx_ + 1];
                 if (cur_hf_idx_ >= 2) {
@@ -236,7 +191,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
                     // Update character set frequency
                     if (++ntopl_[place_[byte_val]] >= 0x80) {
-                        corr_huff(ch_set_, ntopl_);
+                        corr_huff(ch_set_);
                     } else {
                         if (place_[byte_val] < 255) {
                             place_[byte_val]++;
@@ -247,7 +202,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                     if (stmode_) {
                         if (byte_val == 0 && num_huf_++ >= 16) {
                             u32 check_bits = 0;
-                            if (try_peek_bits(in_ptr, in_end, 16, check_bits)) {
+                            if (reader_.try_peek_bits(in_ptr, in_end, 16, check_bits)) {
                                 if (check_bits > 0xFFF0) {
                                     state_ = state::DONE;
                                     return stream_result::done(bytes_read(), bytes_written());
@@ -274,7 +229,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::HUFF_READ_EXTRA: {
                 unsigned extra_bits = cur_hf_idx_ / 2;
                 u32 extra = 0;
-                if (!try_read_bits(in_ptr, in_end, extra_bits, extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -287,7 +242,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
                 // Update character set frequency
                 if (++ntopl_[place_[byte_val]] >= 0x80) {
-                    corr_huff(ch_set_, ntopl_);
+                    corr_huff(ch_set_);
                 } else {
                     if (place_[byte_val] < 255) {
                         place_[byte_val]++;
@@ -298,7 +253,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 if (stmode_) {
                     if (byte_val == 0 && num_huf_++ >= 16) {
                         u32 check_bits = 0;
-                        if (try_peek_bits(in_ptr, in_end, 16, check_bits)) {
+                        if (reader_.try_peek_bits(in_ptr, in_end, 16, check_bits)) {
                             if (check_bits > 0xFFF0) {
                                 state_ = state::DONE;
                                 return stream_result::done(bytes_read(), bytes_written());
@@ -337,7 +292,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_LENGTH: {
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -348,15 +303,15 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                     lcount_ = 0;
                     if (avr_ln1_ < 37) {
                         cur_length_ = (bits >> 12) + 2;
-                        remove_bits(4);
+                        reader_.remove_bits(4);
                     } else {
                         cur_length_ = (bits >> 11) + 2;
-                        remove_bits(5);
+                        reader_.remove_bits(5);
                     }
                     avr_ln1_ = (avr_ln1_ * 3 + cur_length_) / 4;
                     state_ = state::SHORT_LZ_READ_DIST;
                 } else {
-                    remove_bits(1);
+                    reader_.remove_bits(1);
                     state_ = state::SHORT_LZ_READ_LENGTH2;
                 }
                 break;
@@ -364,7 +319,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_LENGTH2: {
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -380,7 +335,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 } else {
                     cur_length_ = 5;
                 }
-                remove_bits(2);
+                reader_.remove_bits(2);
                 lcount_ = cur_length_ == 5 ? 2 : 0;
                 avr_ln1_ = (avr_ln1_ * 3 + cur_length_) / 4;
                 state_ = state::SHORT_LZ_READ_DIST;
@@ -389,7 +344,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_DIST: {
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -405,7 +360,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 }
 
                 unsigned dist_bits = cur_slot_ < 2 ? 1 : (cur_slot_ < 4 ? 2 : (cur_slot_ < 6 ? 3 : 4));
-                remove_bits(dist_bits);
+                reader_.remove_bits(dist_bits);
 
                 if (cur_slot_ < 2) {
                     cur_distance_ = cur_slot_ + 1;
@@ -423,7 +378,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::SHORT_LZ_READ_EXTRA: {
                 unsigned extra_bits = cur_slot_ / 2;
                 u32 extra = 0;
-                if (!try_read_bits(in_ptr, in_end, extra_bits, extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -441,7 +396,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::LONG_LZ_READ_LENGTH: {
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -451,26 +406,26 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 if (avr_ln2_ < 122) {
                     if (bits < 0x8000) {
                         cur_length_ = (bits >> 12) + 3;
-                        remove_bits(4);
+                        reader_.remove_bits(4);
                     } else {
                         cur_length_ = 3;
-                        remove_bits(1);
+                        reader_.remove_bits(1);
                     }
                 } else if (avr_ln2_ < 64) {
                     if (bits < 0x4000) {
                         cur_length_ = (bits >> 10) + 3;
-                        remove_bits(6);
+                        reader_.remove_bits(6);
                     } else {
                         cur_length_ = 3;
-                        remove_bits(2);
+                        reader_.remove_bits(2);
                     }
                 } else {
                     if (bits < 0x1000) {
                         cur_length_ = (bits >> 8) + 3;
-                        remove_bits(8);
+                        reader_.remove_bits(8);
                     } else {
                         cur_length_ = (bits >> 12) + 3;
-                        remove_bits(4);
+                        reader_.remove_bits(4);
                     }
                 }
 
@@ -480,7 +435,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::LONG_LZ_READ_PLACE: {
                 u32 bits = 0;
-                if (!try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -496,7 +451,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 }
 
                 unsigned place_bits = cur_slot_ < 2 ? 1 : (cur_slot_ < 4 ? 2 : (cur_slot_ < 6 ? 3 : 4));
-                remove_bits(place_bits);
+                reader_.remove_bits(place_bits);
 
                 cur_pos_ = long_pos_[cur_slot_ + 1];
                 if (cur_slot_ >= 2) {
@@ -534,7 +489,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::LONG_LZ_READ_PLACE_EXTRA: {
                 unsigned extra_bits = cur_slot_ / 2;
                 u32 extra = 0;
-                if (!try_read_bits(in_ptr, in_end, extra_bits, extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -572,7 +527,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::LONG_LZ_READ_LOW: {
                 // Read new distance (high bits from ChSetB, low 8 bits from stream)
                 u32 low = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, low)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 8, low)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }

@@ -2,6 +2,7 @@
 #include <crate/compression/inflate.hh>
 #include <crate/core/crc.hh>
 #include <crate/core/path.hh>
+#include <bstream/span_reader.hh>
 #include <cstring>
 #include <fstream>
 
@@ -46,24 +47,7 @@ namespace zip {
         UTF8_NAMES = 0x0800
     };
 
-    struct local_file_header {
-        u16 version_needed = 0;
-        u16 flags = 0;
-        u16 compression = 0;
-        u16 mod_time = 0;
-        u16 mod_date = 0;
-        u32 crc32 = 0;
-        u64 compressed_size = 0;
-        u64 uncompressed_size = 0;
-        u16 filename_len = 0;
-        u16 extra_len = 0;
-        std::string filename;
-        size_t data_offset = 0;
-    };
-
     struct central_dir_entry {
-        u16 version_made_by = 0;
-        u16 version_needed = 0;
         u16 flags = 0;
         u16 compression = 0;
         u16 mod_time = 0;
@@ -71,32 +55,17 @@ namespace zip {
         u32 crc32 = 0;
         u64 compressed_size = 0;
         u64 uncompressed_size = 0;
-        u16 filename_len = 0;
-        u16 extra_len = 0;
-        u16 comment_len = 0;
-        u32 disk_start = 0;
-        u16 internal_attr = 0;
-        u32 external_attr = 0;
         u64 local_header_offset = 0;
         std::string filename;
     };
 
-    struct end_of_central_dir {
-        u16 disk_num = 0;
-        u16 central_dir_disk = 0;
-        u64 entries_on_disk = 0;
-        u64 total_entries = 0;
-        u64 central_dir_size = 0;
-        u64 central_dir_offset = 0;
-        std::string comment;
-    };
 }
 
 struct zip_archive::impl {
     byte_vector data_;
     std::vector<zip::central_dir_entry> entries_;
     std::vector<file_entry> files_;
-    zip::end_of_central_dir eocd_;
+    size_t directory_offset_ = 0;
 };
 
 zip_archive::zip_archive()
@@ -143,7 +112,7 @@ const std::vector<file_entry>& zip_archive::files() const {
     return pimpl_->files_;
 }
 
-void_result_t zip_archive::parse() {
+void_result_t zip_archive::parse() try {
     const auto& data = pimpl_->data_;
 
     if (data.size() < 22) {
@@ -170,111 +139,77 @@ void_result_t zip_archive::parse() {
         return crate::make_unexpected(error{error_code::InvalidSignature, "ZIP EOCD signature not found"});
     }
 
-    // Parse EOCD
-    size_t pos = eocd_offset + 4;
-    pimpl_->eocd_.disk_num = read_u16_le(data.data() + pos); pos += 2;
-    pimpl_->eocd_.central_dir_disk = read_u16_le(data.data() + pos); pos += 2;
-    pimpl_->eocd_.entries_on_disk = read_u16_le(data.data() + pos); pos += 2;
-    pimpl_->eocd_.total_entries = read_u16_le(data.data() + pos); pos += 2;
-    pimpl_->eocd_.central_dir_size = read_u32_le(data.data() + pos); pos += 4;
-    pimpl_->eocd_.central_dir_offset = read_u32_le(data.data() + pos); pos += 4;
-    u16 comment_len = read_u16_le(data.data() + pos); pos += 2;
-
-    if (pos + comment_len > data.size()) {
+    bstream::span_reader reader(data, bstream::endian::little);
+    reader.seek(eocd_offset + 10); // Signature, disk numbers and count on this disk
+    u64 count = reader.read<u16>();
+    u64 size = reader.read<u32>();
+    u64 offset = reader.read<u32>();
+    const auto comment_size = reader.read<u16>();
+    if (comment_size > reader.remaining()) {
         return crate::make_unexpected(error{error_code::TruncatedArchive, "ZIP comment truncated"});
     }
 
-    // Check for ZIP64
-    if (pimpl_->eocd_.central_dir_offset == 0xFFFFFFFF ||
-        pimpl_->eocd_.total_entries == 0xFFFF) {
-        // Look for ZIP64 EOCD locator
+    size_t directory_end = eocd_offset;
+    if (offset == 0xFFFFFFFF || count == 0xFFFF || size == 0xFFFFFFFF) {
+        // A 16-bit entry count of exactly 65535 is also legal in a plain ZIP.
         if (eocd_offset >= 20) {
-            size_t locator_pos = eocd_offset - 20;
-            if (read_u32_le(data.data() + locator_pos) == zip::ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE) {
-                // Parse ZIP64 locator
-                u64 zip64_eocd_offset = read_u64_le(data.data() + locator_pos + 8);
-
-                if (zip64_eocd_offset + 56 <= data.size() &&
-                    read_u32_le(data.data() + zip64_eocd_offset) == zip::ZIP64_END_OF_CENTRAL_DIR_SIGNATURE) {
-                    // Parse ZIP64 EOCD
-                    pos = zip64_eocd_offset + 24;
-                    pimpl_->eocd_.entries_on_disk = read_u64_le(data.data() + pos); pos += 8;
-                    pimpl_->eocd_.total_entries = read_u64_le(data.data() + pos); pos += 8;
-                    pimpl_->eocd_.central_dir_size = read_u64_le(data.data() + pos); pos += 8;
-                    pimpl_->eocd_.central_dir_offset = read_u64_le(data.data() + pos);
+            reader.seek(eocd_offset - 20);
+            if (reader.read<u32>() == zip::ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE) {
+                reader.skip(4);
+                const auto record = reader.read<u64>();
+                if (record > eocd_offset - 20 || eocd_offset - 20 - record < 56) {
+                    return crate::make_unexpected(error{error_code::TruncatedArchive, "ZIP64 end record truncated"});
                 }
+                directory_end = static_cast<size_t>(record);
+                reader.seek(directory_end);
+                if (reader.read<u32>() != zip::ZIP64_END_OF_CENTRAL_DIR_SIGNATURE) {
+                    return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid ZIP64 end record"});
+                }
+                const auto length = reader.read<u64>();
+                if (length < 44 || length > eocd_offset - 20 - directory_end - 12) {
+                    return crate::make_unexpected(error{error_code::TruncatedArchive, "ZIP64 end record truncated"});
+                }
+                reader.skip(20);
+                reader >> count >> size >> offset;
             }
         }
     }
 
-    // Parse Central Directory
-    pos = static_cast<size_t>(pimpl_->eocd_.central_dir_offset);
-
-    for (u64 i = 0; i < pimpl_->eocd_.total_entries; ++i) {
-        if (pos + 46 > data.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive, "Central directory truncated"});
-        }
-
-        if (read_u32_le(data.data() + pos) != zip::CENTRAL_DIR_SIGNATURE) {
+    if (offset > directory_end || size > directory_end - offset) {
+        return crate::make_unexpected(error{error_code::TruncatedArchive, "Central directory truncated"});
+    }
+    pimpl_->directory_offset_ = static_cast<size_t>(offset);
+    reader.seek(pimpl_->directory_offset_);
+    auto directory = reader.subreader(static_cast<size_t>(size));
+    for (u64 i = 0; i < count; ++i) {
+        if (directory.read<u32>() != zip::CENTRAL_DIR_SIGNATURE) {
             return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid central directory entry"});
         }
-
         zip::central_dir_entry entry;
-        pos += 4;
-        entry.version_made_by = read_u16_le(data.data() + pos); pos += 2;
-        entry.version_needed = read_u16_le(data.data() + pos); pos += 2;
-        entry.flags = read_u16_le(data.data() + pos); pos += 2;
-        entry.compression = read_u16_le(data.data() + pos); pos += 2;
-        entry.mod_time = read_u16_le(data.data() + pos); pos += 2;
-        entry.mod_date = read_u16_le(data.data() + pos); pos += 2;
-        entry.crc32 = read_u32_le(data.data() + pos); pos += 4;
-        entry.compressed_size = read_u32_le(data.data() + pos); pos += 4;
-        entry.uncompressed_size = read_u32_le(data.data() + pos); pos += 4;
-        entry.filename_len = read_u16_le(data.data() + pos); pos += 2;
-        entry.extra_len = read_u16_le(data.data() + pos); pos += 2;
-        entry.comment_len = read_u16_le(data.data() + pos); pos += 2;
-        entry.disk_start = read_u16_le(data.data() + pos); pos += 2;
-        entry.internal_attr = read_u16_le(data.data() + pos); pos += 2;
-        entry.external_attr = read_u32_le(data.data() + pos); pos += 4;
-        entry.local_header_offset = read_u32_le(data.data() + pos); pos += 4;
+        directory.skip(4); // Versions
+        directory >> entry.flags >> entry.compression >> entry.mod_time >> entry.mod_date >> entry.crc32;
+        entry.compressed_size = directory.read<u32>();
+        entry.uncompressed_size = directory.read<u32>();
+        const auto name_len = directory.read<u16>();
+        const auto extra_len = directory.read<u16>();
+        const auto comment_len = directory.read<u16>();
+        directory.skip(8); // Disk and attributes
+        entry.local_header_offset = directory.read<u32>();
+        entry.filename = directory.read_fixed_string(name_len, false);
+        auto extra = directory.subreader(extra_len);
+        directory.skip(comment_len);
 
-        if (pos + entry.filename_len + entry.extra_len + entry.comment_len > data.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive, "Central directory entry truncated"});
-        }
-
-        entry.filename.assign(reinterpret_cast<const char*>(data.data() + pos), entry.filename_len);
-        pos += entry.filename_len;
-
-        // Parse extra field for ZIP64 sizes
-        size_t extra_end = pos + entry.extra_len;
-        while (pos + 4 <= extra_end) {
-            u16 header_id = read_u16_le(data.data() + pos);
-            u16 data_size = read_u16_le(data.data() + pos + 2);
-            pos += 4;
-
-            // Bounds check: ensure data_size doesn't exceed remaining extra field
-            if (pos + data_size > extra_end) {
-                break;
+        while (extra.remaining() >= 4) {
+            const auto id = extra.read<u16>();
+            const auto length = extra.read<u16>();
+            if (length > extra.remaining()) break;
+            auto field = extra.subreader(length);
+            if (id != 1) continue;
+            // ZIP64 stores only the fields with sentinel values, in this order.
+            for (auto* value : {&entry.uncompressed_size, &entry.compressed_size, &entry.local_header_offset}) {
+                if (*value == 0xFFFFFFFF && field.remaining() >= 8) field >> *value;
             }
-
-            if (header_id == 0x0001) {
-                // ZIP64 extended information
-                size_t field_pos = pos;
-                if (entry.uncompressed_size == 0xFFFFFFFF && field_pos + 8 <= pos + data_size) {
-                    entry.uncompressed_size = read_u64_le(data.data() + field_pos);
-                    field_pos += 8;
-                }
-                if (entry.compressed_size == 0xFFFFFFFF && field_pos + 8 <= pos + data_size) {
-                    entry.compressed_size = read_u64_le(data.data() + field_pos);
-                    field_pos += 8;
-                }
-                if (entry.local_header_offset == 0xFFFFFFFF && field_pos + 8 <= pos + data_size) {
-                    entry.local_header_offset = read_u64_le(data.data() + field_pos);
-                }
-            }
-            pos += data_size;
         }
-        pos = extra_end + entry.comment_len;
 
         // Create file_entry
         file_entry fe;
@@ -296,6 +231,8 @@ void_result_t zip_archive::parse() {
     }
 
     return {};
+} catch (const bstream::eof_error&) {
+    return crate::make_unexpected(error{error_code::TruncatedArchive, "Central directory entry truncated"});
 }
 
 result_t<byte_vector> zip_archive::extract(const file_entry& entry) {
@@ -310,37 +247,30 @@ result_t<byte_vector> zip_archive::extract(const file_entry& entry) {
         return crate::make_unexpected(error{error_code::EncryptionError, "Encrypted ZIP not supported"});
     }
 
-    // Read local file header to get actual data offset
-    size_t pos = static_cast<size_t>(cd_entry.local_header_offset);
-
-    if (pos + 30 > data.size()) {
+    // A local record cannot borrow bytes from the central directory.
+    bstream::span_reader reader(byte_span(data).first(pimpl_->directory_offset_), bstream::endian::little);
+    if (cd_entry.local_header_offset > reader.remaining() || reader.remaining() - cd_entry.local_header_offset < 30) {
         return crate::make_unexpected(error{error_code::TruncatedArchive, "Local header truncated"});
     }
-
-    if (read_u32_le(data.data() + pos) != zip::LOCAL_FILE_SIGNATURE) {
+    reader.seek(static_cast<size_t>(cd_entry.local_header_offset));
+    if (reader.read<u32>() != zip::LOCAL_FILE_SIGNATURE) {
         return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid local file header"});
     }
-
-    pos += 26;
-    u16 local_filename_len = read_u16_le(data.data() + pos); pos += 2;
-    u16 local_extra_len = read_u16_le(data.data() + pos); pos += 2;
-    pos += local_filename_len + local_extra_len;
-
-    size_t data_offset = pos;
-    size_t compressed_size = static_cast<size_t>(cd_entry.compressed_size);
-    size_t uncompressed_size = static_cast<size_t>(cd_entry.uncompressed_size);
-
-    if (data_offset + compressed_size > data.size()) {
+    reader.skip(22);
+    const auto name_len = reader.read<u16>();
+    const auto extra_len = reader.read<u16>();
+    const size_t skip = name_len + extra_len;
+    if (skip > reader.remaining() || cd_entry.compressed_size > reader.remaining() - skip) {
         return crate::make_unexpected(error{error_code::TruncatedArchive, "File data truncated"});
     }
-
-    // Guard against zip bombs - reject unreasonably large allocations
-    if (uncompressed_size > MAX_EXTRACTION_SIZE) {
+    if (cd_entry.uncompressed_size > MAX_EXTRACTION_SIZE) {
         return crate::make_unexpected(error{error_code::AllocationLimitExceeded,
-            "Uncompressed size exceeds maximum allowed (" + std::to_string(uncompressed_size) + " bytes)"});
+            "Uncompressed size exceeds maximum allowed (" + std::to_string(cd_entry.uncompressed_size) + " bytes)"});
     }
-
-    byte_span compressed(data.data() + data_offset, compressed_size);
+    reader.skip(skip);
+    const auto compressed_size = static_cast<size_t>(cd_entry.compressed_size);
+    const auto uncompressed_size = static_cast<size_t>(cd_entry.uncompressed_size);
+    const auto compressed = reader.read_span(compressed_size);
     byte_vector output(uncompressed_size);
 
     switch (cd_entry.compression) {
@@ -348,7 +278,7 @@ result_t<byte_vector> zip_archive::extract(const file_entry& entry) {
             if (compressed_size != uncompressed_size) {
                 return crate::make_unexpected(error{error_code::CorruptData, "Size mismatch for stored file"});
             }
-            std::memcpy(output.data(), compressed.data(), compressed_size);
+            if (compressed_size) std::memcpy(output.data(), compressed.data(), compressed_size);
             break;
 
         case zip::DEFLATED: {

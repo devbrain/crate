@@ -82,7 +82,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::READ_CAB_HEADER: {
                 // CAB LZX: read 1 bit for E8 translation flag
                 u32 e8_flag = 0;
-                if (!try_read_bits(in_ptr, in_end, 1, e8_flag)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 1, e8_flag)) {
                     goto need_input;
                 }
                 if (e8_flag) {
@@ -97,9 +97,8 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::READ_CAB_FILESIZE: {
                 // CAB LZX: E8 file size is 32 bits
-                // The bit buffer is 64 bits, so we can read 32 bits at once
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 32, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 32, value)) {
                     goto need_input;
                 }
                 e8_filesize_ = value;
@@ -112,11 +111,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 // Frame alignment: after every 32K of output, realign bitstream
                 // to 16-bit word boundary (per LZX spec)
                 while (frame_output_ >= LZX_FRAME_SIZE) {
-                    unsigned discard = bits_left_ & 15;
-                    if (discard > 0) {
-                        bit_buffer_ <<= discard;
-                        bits_left_ -= discard;
-                    }
+                    reader_.align_to_word();
                     frame_output_ -= LZX_FRAME_SIZE;
                 }
 
@@ -128,7 +123,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 }
 
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 3, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 3, value)) {
                     goto need_input;
                 }
                 block_type_ = static_cast <u8>(value);
@@ -140,7 +135,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 // LZX block size is 24 bits: first 16 bits, then 8 bits
                 // Final size = (16-bit value << 8) | 8-bit value
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 16, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 16, value)) {
                     goto need_input;
                 }
                 block_size_ = static_cast <size_t>(value) << 8;
@@ -150,7 +145,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::READ_BLOCK_SIZE_LO: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 8, value)) {
                     goto need_input;
                 }
                 block_size_ |= static_cast <size_t>(value);
@@ -178,7 +173,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::READ_ALIGNED_TREE: {
                 while (aligned_len_idx_ < lzx::NUM_ALIGNED_SYMBOLS) {
                     u32 len = 0;
-                    if (!try_read_bits(in_ptr, in_end, 3, len)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
                         goto need_input;
                     }
                     aligned_lengths_[aligned_len_idx_++] = static_cast <u8>(len);
@@ -244,11 +239,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::DECODE_MAIN_SYMBOL: {
                 // Frame alignment: after every 32K of output, realign bitstream
                 while (frame_output_ >= LZX_FRAME_SIZE) {
-                    unsigned discard = bits_left_ & 15;
-                    if (discard > 0) {
-                        bit_buffer_ <<= discard;
-                        bits_left_ -= discard;
-                    }
+                    reader_.align_to_word();
                     frame_output_ -= LZX_FRAME_SIZE;
                 }
 
@@ -377,7 +368,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::READ_OFFSET_VERBATIM: {
                 if (verbatim_bits_needed_ > 0) {
                     u32 bits = 0;
-                    if (!try_read_bits(in_ptr, in_end, verbatim_bits_needed_, bits)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, verbatim_bits_needed_, bits)) {
                         goto need_input;
                     }
                     verbatim_bits_ = bits;
@@ -441,28 +432,33 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             }
 
             case state::UNCOMPRESSED_ALIGN:
-                align_to_byte();
-                uncompressed_value_ = 0;
-                uncompressed_bytes_read_ = 0;
+                // Raw data begins after 1..16 padding bits. Offsets and
+                // payload are in byte order, outside the MSB word stream.
+                if (!reader_.bits_in_buffer()) {
+                    u32 padding = 0;
+                    if (!reader_.try_read_bits(in_ptr, in_end, 16, padding)) goto need_input;
+                } else {
+                    reader_.align_to_word();
+                }
                 state_ = state::UNCOMPRESSED_R0;
                 break;
 
             case state::UNCOMPRESSED_R0:
-                if (!try_read_u32_le(in_ptr, in_end, R0_)) {
+                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R0_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_R1;
                 break;
 
             case state::UNCOMPRESSED_R1:
-                if (!try_read_u32_le(in_ptr, in_end, R1_)) {
+                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R1_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_R2;
                 break;
 
             case state::UNCOMPRESSED_R2:
-                if (!try_read_u32_le(in_ptr, in_end, R2_)) {
+                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R2_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_COPY;
@@ -473,10 +469,8 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                     if (out_ptr >= out_end) {
                         goto need_output;
                     }
-                    u8 value = 0;
-                    if (!try_read_byte(in_ptr, in_end, value)) {
-                        goto need_input;
-                    }
+                    if (in_ptr == in_end) goto need_input;
+                    const u8 value = *in_ptr++;
                     *out_ptr++ = value;
                     window_[window_pos_++ & (window_size_ - 1)] = value;
                     block_remaining_--;
@@ -493,10 +487,8 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 break;
 
             case state::UNCOMPRESSED_PAD: {
-                u8 pad = 0;
-                if (!try_read_byte(in_ptr, in_end, pad)) {
-                    goto need_input;
-                }
+                if (in_ptr == in_end) goto need_input;
+                ++in_ptr;
                 state_ = state::READ_BLOCK_TYPE;
                 break;
             }
@@ -529,8 +521,7 @@ void lzx_decompressor::set_expected_output_size(size_t size) {
     // (but keep window contents, R0/R1/R2, and CAB header state for cross-block continuity)
     // After first block, CAB header is already read, so go straight to READ_BLOCK_TYPE
     state_ = cab_header_read_ ? state::READ_BLOCK_TYPE : state::READ_CAB_HEADER;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     frame_output_ = 0;
     block_type_ = 0;
     block_size_ = 0;
@@ -551,8 +542,7 @@ void lzx_decompressor::set_expected_output_size(size_t size) {
     verbatim_bits_needed_ = 0;
     verbatim_bits_ = 0;
     aligned_bits_ = 0;
-    uncompressed_value_ = 0;
-    uncompressed_bytes_read_ = 0;
+    offsets_.reset();
 }
 void lzx_decompressor::init_state() {
     clear_expected_output_size();
@@ -563,8 +553,7 @@ void lzx_decompressor::init_state() {
     std::fill(window_.begin(), window_.end(), u8(0));
     std::fill(main_lengths_.begin(), main_lengths_.end(), u8(0));
     std::fill(length_lengths_.begin(), length_lengths_.end(), u8(0));
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     e8_filesize_ = 0;
     // LZX always starts with E8 translation header (1-bit flag + optional 32-bit size)
     // This applies to both CAB and CHM modes
@@ -599,8 +588,7 @@ void lzx_decompressor::init_state() {
     verbatim_bits_needed_ = 0;
     verbatim_bits_ = 0;
     aligned_bits_ = 0;
-    uncompressed_value_ = 0;
-    uncompressed_bytes_read_ = 0;
+    offsets_.reset();
 }
 unsigned lzx_decompressor::calculate_position_slots(unsigned window_bits) {
     // Position slots lookup table from libmspack
@@ -612,94 +600,6 @@ unsigned lzx_decompressor::calculate_position_slots(unsigned window_bits) {
         return 30;  // fallback to minimum
     return position_slots_table[window_bits - 15];
 }
-bool lzx_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (n == 0) {
-        out = 0;
-        return true;
-    }
-
-    // LZX reads 16-bit little-endian words, then extracts bits MSB-first
-    // Bits are extracted from the MSB of the buffer, and new words are added
-    // such that i_ptr[1] (high byte of LE word) goes to the most significant position
-    while (bits_left_ < n) {
-        // Need at least 2 bytes for a 16-bit word
-        if (ptr + 1 >= end) {
-            // Handle odd byte at end of input
-            if (ptr < end) {
-                // Single byte available - read it as low byte, put in high position
-                u64 byte_val = static_cast<u64>(*ptr++);
-                bit_buffer_ |= byte_val << (64 - 16 - bits_left_);
-                bits_left_ += 8;
-            } else {
-                return false;
-            }
-        } else {
-            // Read 16-bit little-endian word and place bytes according to mspack:
-            // i_ptr[0] (low byte) goes to bits (32-16-bits_left) to (32-8-bits_left-1)
-            // i_ptr[1] (high byte) goes to bits (32-8-bits_left) to (32-bits_left-1)
-            // This effectively puts the word's MSB first in the output stream
-            u64 lo = static_cast<u64>(ptr[0]);
-            u64 hi = static_cast<u64>(ptr[1]);
-            ptr += 2;
-            // Place high byte in more significant position, low byte in less significant
-            bit_buffer_ |= hi << (64 - 8 - bits_left_);
-            bit_buffer_ |= lo << (64 - 16 - bits_left_);
-            bits_left_ += 16;
-        }
-    }
-
-    // Extract n bits from the MSB of the buffer
-    out = static_cast <u32>((bit_buffer_ >> (64 - n)) & ((1ULL << n) - 1));
-    return true;
-}
-
-void lzx_decompressor::remove_bits(unsigned n) {
-    bit_buffer_ <<= n;
-    bits_left_ -= n;
-    total_bits_consumed_ += n;
-}
-
-bool lzx_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    u32 value = 0;
-    if (!try_peek_bits(ptr, end, n, value)) {
-        return false;
-    }
-    remove_bits(n);
-    out = value;
-    return true;
-}
-
-bool lzx_decompressor::try_read_byte(const byte*& ptr, const byte* end, u8& out) {
-    u32 value = 0;
-    if (!try_read_bits(ptr, end, 8, value)) {
-        return false;
-    }
-    out = static_cast <u8>(value);
-    return true;
-}
-
-bool lzx_decompressor::try_read_u32_le(const byte*& ptr, const byte* end, u32& out) {
-    while (uncompressed_bytes_read_ < 4) {
-        u8 next_byte = 0;
-        if (!try_read_byte(ptr, end, next_byte)) {
-            return false;
-        }
-        uncompressed_value_ |= static_cast <u32>(next_byte) << (8 * uncompressed_bytes_read_);
-        uncompressed_bytes_read_++;
-    }
-
-    out = uncompressed_value_;
-    uncompressed_value_ = 0;
-    uncompressed_bytes_read_ = 0;
-    return true;
-}
-
-void lzx_decompressor::align_to_byte() {
-    unsigned discard = bits_left_ % 8;
-    bit_buffer_ <<= discard;
-    bits_left_ -= discard;
-}
-
 template<size_t N, unsigned TableBits>
 result_t <bool> lzx_decompressor::try_decode(
     huffman_decoder<N, TableBits>& decoder,
@@ -707,21 +607,7 @@ result_t <bool> lzx_decompressor::try_decode(
     const byte*& ptr,
     const byte* end
 ) {
-    struct msb_reader {
-        lzx_decompressor& owner;
-        const byte*& ptr;
-        const byte* end;
-
-        bool try_peek_bits(unsigned n, u32& out) {
-            return owner.try_peek_bits(ptr, end, n, out);
-        }
-
-        void remove_bits(unsigned n) {
-            owner.remove_bits(n);
-        }
-    };
-
-    msb_reader reader{*this, ptr, end};
+    bit_lookahead reader{reader_, ptr, end};
     return decoder.try_decode_msb(reader, out);
 }
 
@@ -741,7 +627,7 @@ result_t <bool> lzx_decompressor::advance_tree_reader(const byte*& ptr, const by
             case tree_state::READ_PRETREE_LENGTHS: {
                 while (pretree_len_idx_ < pretree_lengths_.size()) {
                     u32 len = 0;
-                    if (!try_read_bits(ptr, end, 4, len)) {
+                    if (!reader_.try_read_bits(ptr, end, 4, len)) {
                         return false;
                     }
                     pretree_lengths_[pretree_len_idx_++] = static_cast <u8>(len);
@@ -774,7 +660,7 @@ result_t <bool> lzx_decompressor::advance_tree_reader(const byte*& ptr, const by
 
                     if (run_state_ == run_state::READ_RUN_BITS) {
                         u32 extra = 0;
-                        if (!try_read_bits(ptr, end, run_bits_, extra)) {
+                        if (!reader_.try_read_bits(ptr, end, run_bits_, extra)) {
                             return false;
                         }
                         run_remaining_ = run_base_ + extra;
@@ -862,8 +748,7 @@ void lzx_decompressor::reset_at_interval() {
     // LZX always re-reads E8 header after a reset (both CAB and CHM)
     state_ = state::READ_CAB_HEADER;
     cab_header_read_ = false;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     frame_output_ = 0;
     block_type_ = 0;
     block_size_ = 0;
@@ -893,8 +778,7 @@ void lzx_decompressor::reset_at_interval() {
     verbatim_bits_needed_ = 0;
     verbatim_bits_ = 0;
     aligned_bits_ = 0;
-    uncompressed_value_ = 0;
-    uncompressed_bytes_read_ = 0;
+    offsets_.reset();
 }
 
 }  // namespace crate

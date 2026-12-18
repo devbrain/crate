@@ -1,3 +1,4 @@
+#include "test_streaming.hh"
 #include <doctest/doctest.h>
 #include <crate/compression/mszip.hh>
 #include <array>
@@ -177,4 +178,17 @@ TEST_SUITE("MszipDecompressor") {
         std::string text(full_output.begin(), full_output.end());
         CHECK(text == "Hello");
     }
+}
+
+TEST_CASE("MSZIP preserves symbols and dynamic repeats at every split") {
+    mszip_decompressor decoder;
+    crate::test::check_splits(decoder, byte_vector{'C','K',1,3,0,0xfc,0xff,'H','i','!'}, {'H','i','!'});
+    // Independent raw DEFLATE streams produced by zlib at level 6.
+    const byte_vector fixed{'C','K',0xf3,0xc8,0x54,0x04,0x00};
+    crate::test::check_splits(decoder, fixed, {'H','i','!'});
+    const byte_vector dynamic{'C','K',0xed,0xc4,0x39,0x01,0x00,0x00,0x08,0x04,0xa0,0xac,
+        0xe7,0xd3,0xbf,0x82,0x29,0xdc,0x60,0x20,0xd5,0xb3,0x91,0x24,0x49,0x92,0x24,0x49,0x92,0xf4,0xd9,0x01};
+    byte_vector expected;
+    for (int i = 0; i < 1000; ++i) expected.insert(expected.end(), {'a','b','c','d','e'});
+    crate::test::check_splits(decoder, dynamic, expected);
 }

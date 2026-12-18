@@ -75,11 +75,13 @@ private:
         READ_CODE_LENGTHS,      // Read code length code lengths
         BUILD_CODE_LEN_TABLE,   // Build code length decoder
         DECODE_LENGTH_CODES,    // Decode literal/length and distance lengths
+        READ_REPEAT,
         BUILD_TABLES,           // Build literal and distance tables
 
         // Common decompression states
         BUILD_FIXED_TABLES,
         DECODE_SYMBOL,          // Decode literal/length symbol
+        OUTPUT_LITERAL,
         READ_LENGTH_EXTRA,
         DECODE_DISTANCE,
         READ_DISTANCE_EXTRA,
@@ -93,21 +95,13 @@ private:
     u8 get_history(size_t distance) const;
     void build_fixed_tables();
 
-    // Try to read bits from input, returns false if not enough data
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
     bool try_read_byte(const byte*& ptr, const byte* end, u8& out);
-
-    // Try to decode a Huffman symbol, returns false if not enough data
-    template<size_t N>
-    bool try_decode(const byte*& ptr, const byte* end,
-                    huffman_decoder<N>& decoder, u16& out);
 
     // Persistent state
     state state_ = state::READ_SIGNATURE_0;
 
     // Bit buffer (persists across calls)
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    lsb_reader reader_;
 
     // Block state
     bool final_block_ = false;
@@ -127,8 +121,6 @@ private:
     std::vector<u8> all_lengths_;
     size_t length_decode_idx_ = 0;
     u8 last_length_ = 0;
-    u16 repeat_count_ = 0;
-    u8 repeat_value_ = 0;
 
     // Decompression state
     u16 current_symbol_ = 0;

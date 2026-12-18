@@ -252,7 +252,6 @@ TEST_SUITE("LzxDecompressor - CAB Streaming") {
         unsigned window_bits = cab_lzx_window_bits(folder->comp_type);
 
         // One-shot decompression: decompress each block separately (like cab.cc does)
-        // NOTE: LZX decompression is currently incomplete - test verifies structure but may skip
         byte_vector expected;
         expected.reserve(payload.total_uncompressed_size);
         {
@@ -268,6 +267,29 @@ TEST_SUITE("LzxDecompressor - CAB Streaming") {
             }
         }
         REQUIRE(expected.size() == payload.total_uncompressed_size);
+
+        REQUIRE(payload.blocks.size() == 1);
+        const auto& compressed = payload.blocks.front().compressed;
+        REQUIRE(compressed.size() == 114);
+        const auto line = std::string(65, '-') + "\n";
+        const auto text = line + "If you can read this, the LZX decompressor is working!\n" + line;
+        REQUIRE(expected == byte_vector(text.begin(), text.end()));
+        lzx_decompressor decoder(window_bits);
+        check_splits(decoder, compressed, expected);
+        decoder.reset();
+        decoder.set_expected_output_size(expected.size());
+        byte_vector buffer(expected.size());
+        auto half = decoder.decompress_some(byte_span(compressed).first(1), buffer, false);
+        REQUIRE(half.has_value());
+        CHECK(half->bytes_read == 1);
+        CHECK(half->status == decode_status::needs_more_input);
+        auto retry = decoder.decompress_some({}, buffer, false);
+        REQUIRE(retry.has_value());
+        CHECK(retry->bytes_read == 0);
+        CHECK(retry->status == decode_status::needs_more_input);
+        auto truncated = decoder.decompress_some({}, buffer, true);
+        REQUIRE_FALSE(truncated.has_value());
+        CHECK(truncated.error().code() == error_code::InputBufferUnderflow);
 
         // Streaming decompression: decompress each block separately
         {
@@ -343,47 +365,58 @@ TEST_SUITE("QuantumDecompressor - CAB Streaming") {
             CHECK(streaming_output == expected);
         }
 
-        // Test Quantum streaming with chunked input (the original bug scenario)
-        SUBCASE("Chunked streaming") {
-            for (size_t chunk_size : {size_t{1}, size_t{2}, size_t{3}, size_t{5}, size_t{7}, size_t{11}, size_t{13}, size_t{17}}) {
-                CAPTURE(chunk_size);
-                byte_vector chunked_output;
-                chunked_output.reserve(payload.total_uncompressed_size);
-                quantum_decompressor decompressor(window_bits);
-
-                for (const auto& block : payload.blocks) {
-                    decompressor.set_expected_output_size(block.uncompressed_size);
-                    byte_vector block_output(block.uncompressed_size);
-                    size_t in_pos = 0;
-                    size_t out_pos = 0;
-
-                    while (out_pos < block.uncompressed_size) {
-                        size_t remaining = block.compressed.size() - in_pos;
-                        size_t this_chunk = std::min(chunk_size, remaining);
-                        bool is_last = (in_pos + this_chunk >= block.compressed.size());
-
-                        byte_span in_chunk{block.compressed.data() + in_pos, this_chunk};
-                        mutable_byte_span out_chunk{block_output.data() + out_pos, block.uncompressed_size - out_pos};
-
-                        auto result = decompressor.decompress_some(in_chunk, out_chunk, is_last);
-                        REQUIRE(result.has_value());
-
-                        in_pos += result->bytes_read;
-                        out_pos += result->bytes_written;
-
-                        if (result->finished()) {
-                            break;
-                        }
-                    }
-
-                    chunked_output.insert(chunked_output.end(), block_output.begin(),
-                        block_output.begin() + static_cast<std::ptrdiff_t>(out_pos));
-                }
-
-                CHECK(chunked_output.size() == expected.size());
-                CHECK(chunked_output == expected);
-            }
-        }
-
+        REQUIRE(payload.blocks.size() == 1);
+        quantum_decompressor decoder(window_bits);
+        decoder.set_expected_output_size(expected.size());
+        byte_vector output(expected.size());
+        const auto retry = decoder.decompress_some({}, output, false);
+        REQUIRE(retry.has_value());
+        CHECK(retry->status == decode_status::needs_more_input);
+        CHECK(retry->bytes_read == 0);
+        // The bounded Quantum stream ends before eight trailing CAB bytes.
+        REQUIRE(payload.blocks.front().compressed.size() == 48);
+        check_splits(decoder, payload.blocks.front().compressed, expected, 8);
     }
+}
+
+TEST_CASE("Chunk harness stops on stalls and retries output") {
+    struct probe final : decompressor {
+        bool stall = true;
+        void reset() override {}
+        result_t<stream_result> decompress_some(byte_span input, mutable_byte_span out, bool) override {
+            if (stall || input.empty()) return stream_result::need_input(0, 0);
+            out[0] = input.front();
+            return input.size() == 1 ? stream_result::done(1, 1) : stream_result::need_output(1, 1);
+        }
+    } decoder;
+    const byte_vector input{1,2};
+    CHECK_THROWS_AS(decompress_chunked(decoder, input, 2, 1), std::runtime_error);
+    CHECK_THROWS_AS(decompress_chunked(decoder, input, 1, 1), std::runtime_error);
+    decoder.stall = false;
+    CHECK(decompress_chunked(decoder, input, 2, 1) == input);
+}
+
+TEST_CASE("Raw LZX blocks keep byte order, odd padding and frame boundaries") {
+    auto raw = [](u32 length, bool first, u8 fill) {
+        // Type 3 followed by a 24-bit length, MSB-first in little-endian words.
+        const u32 bits = ((3u << 24) | length) << (first ? 4 : 5);
+        byte_vector data{static_cast<u8>(bits >> 16), static_cast<u8>(bits >> 24),
+                         static_cast<u8>(bits), static_cast<u8>(bits >> 8),
+                         1,0,0,0, 2,0,0,0, 3,0,0,0};
+        for (u32 i = 0; i < length; ++i) data.push_back(static_cast<u8>(fill + (i % 3)));
+        if (length & 1) data.push_back(0);
+        return data;
+    };
+    auto first = raw(3, true, 'a');
+    auto second = raw(2, false, 'd');
+    first.insert(first.end(), second.begin(), second.end());
+    lzx_decompressor decoder(15);
+    check_splits(decoder, first, {'a','b','c','d','e'});
+    decoder.reset();
+    decoder.set_expected_output_size(32768);
+    auto frame = decompress_chunked(decoder, raw(32768, true, 'a'), 1, 1);
+    REQUIRE(frame.size() == 32768);
+    for (size_t i = 0; i < frame.size(); ++i) REQUIRE(frame[i] == 'a' + (i % 3));
+    decoder.set_expected_output_size(2);
+    CHECK(decompress_chunked(decoder, second, 1, 1) == byte_vector{'d','e'});
 }

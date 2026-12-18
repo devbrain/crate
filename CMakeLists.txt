@@ -60,6 +60,13 @@ endif()
 include(${NEUTRINO_CMAKE_DIR}/deps/failsafe.cmake)
 neutrino_fetch_failsafe()
 
+# Older Neutrino checkouts lack the bstream recipe.
+include("${NEUTRINO_CMAKE_DIR}/deps/bstream.cmake" OPTIONAL)
+if(NOT COMMAND neutrino_fetch_bstream)
+    include(cmake/bstream.cmake)
+endif()
+neutrino_fetch_bstream()
+
 # Fetch miniz sources (not as a library, we embed it directly)
 # SOURCE_SUBDIR points to non-existent directory to prevent add_subdirectory
 FetchContent_Declare(miniz

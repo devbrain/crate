@@ -8,8 +8,7 @@ mszip_decompressor::mszip_decompressor() {
 
 void mszip_decompressor::init_state() {
     state_ = state::READ_SIGNATURE_0;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     final_block_ = false;
     block_type_ = 0;
     stored_len_ = 0;
@@ -22,8 +21,6 @@ void mszip_decompressor::init_state() {
     all_lengths_.clear();
     length_decode_idx_ = 0;
     last_length_ = 0;
-    repeat_count_ = 0;
-    repeat_value_ = 0;
     current_symbol_ = 0;
     match_length_ = 0;
     match_distance_ = 0;
@@ -59,87 +56,10 @@ void mszip_decompressor::build_fixed_tables() {
     distance_decoder_.build(dist_lengths);
 }
 
-bool mszip_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    // Fill bit buffer until we have enough bits
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;  // Need more input
-        }
-        bit_buffer_ |= static_cast<u64>(*ptr++) << bits_left_;
-        bits_left_ += 8;
-    }
-
-    // Extract bits (LSB first)
-    out = static_cast<u32>(bit_buffer_ & ((1ULL << n) - 1));
-    bit_buffer_ >>= n;
-    bits_left_ -= n;
-    return true;
-}
-
 bool mszip_decompressor::try_read_byte(const byte*& ptr, const byte* end, u8& out) {
-    // If we have bits in the buffer, use them
-    if (bits_left_ >= 8) {
-        out = static_cast<u8>(bit_buffer_ & 0xFF);
-        bit_buffer_ >>= 8;
-        bits_left_ -= 8;
-        return true;
-    }
-
-    // Otherwise read directly
-    if (ptr >= end) {
-        return false;
-    }
-    out = *ptr++;
-    return true;
-}
-
-template<size_t N>
-bool mszip_decompressor::try_decode(const byte*& ptr, const byte* end,
-                                     huffman_decoder<N>& decoder, u16& out) {
-    // We need to peek enough bits to decode
-    // First ensure we have at least 15 bits (max Huffman code length)
-    constexpr unsigned MAX_BITS = 15;
-
-    while (bits_left_ < MAX_BITS && ptr < end) {
-        bit_buffer_ |= static_cast<u64>(*ptr++) << bits_left_;
-        bits_left_ += 8;
-    }
-
-    if (bits_left_ == 0) {
-        return false;
-    }
-
-    // Create a small buffer from our bits for the decoder
-    std::array<byte, 8> temp_buf{};
-    u64 temp_bits = bit_buffer_;
-    for (size_t i = 0; i < 8 && i * 8 < bits_left_; i++) {
-        temp_buf[i] = static_cast<byte>(temp_bits & 0xFF);
-        temp_bits >>= 8;
-    }
-
-    size_t temp_size = (bits_left_ + 7) / 8;
-    lsb_bitstream bs(byte_span(temp_buf.data(), temp_size));
-
-    auto result = decoder.decode(bs);
-    if (!result) {
-        // Need more input or error
-        return false;
-    }
-
-    // Remove the consumed bits
-    unsigned consumed = static_cast<unsigned>(bs.byte_position() * 8) - (8 - (bs.remaining_bits() % 8)) % 8;
-    // Actually, calculate how many bits were consumed
-    size_t original_bits = temp_size * 8;
-    size_t remaining = bs.remaining_bits();
-    consumed = static_cast<unsigned>(original_bits - remaining);
-
-    if (consumed > bits_left_) {
-        return false;  // Something went wrong
-    }
-
-    bit_buffer_ >>= consumed;
-    bits_left_ -= consumed;
-    out = *result;
+    u32 value = 0;
+    if (!reader_.try_read_bits(ptr, end, 8, value)) return false;
+    out = static_cast<u8>(value);
     return true;
 }
 
@@ -154,7 +74,8 @@ result_t<stream_result> mszip_decompressor::decompress_some(
 
     u32 bits;
     u8 byte_val;
-    u16 symbol;
+    u16 symbol = 0;
+    bit_lookahead reader{reader_, in_ptr, in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
@@ -181,7 +102,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 break;
 
             case state::READ_BLOCK_HEADER:
-                if (!try_read_bits(in_ptr, in_end, 3, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 3, bits)) {
                     goto need_input;
                 }
                 final_block_ = (bits & 1) != 0;
@@ -206,8 +127,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
             // ===== Stored block handling =====
             case state::ALIGN_STORED:
                 // Discard bits to align to byte boundary
-                bits_left_ = 0;
-                bit_buffer_ = 0;
+                reader_.align_to_byte();
                 state_ = state::READ_STORED_LEN_LO;
                 break;
 
@@ -223,7 +143,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 if (!try_read_byte(in_ptr, in_end, byte_val)) {
                     goto need_input;
                 }
-                stored_len_ |= static_cast<u16>(byte_val) << 8;
+                stored_len_ = static_cast<u16>(stored_len_ | (byte_val << 8));
                 state_ = state::READ_STORED_NLEN_LO;
                 break;
 
@@ -277,7 +197,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
 
             // ===== Dynamic Huffman table reading =====
             case state::READ_HLIT:
-                if (!try_read_bits(in_ptr, in_end, 5, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, bits)) {
                     goto need_input;
                 }
                 hlit_ = static_cast<u16>(bits + 257);
@@ -285,7 +205,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 break;
 
             case state::READ_HDIST:
-                if (!try_read_bits(in_ptr, in_end, 5, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, bits)) {
                     goto need_input;
                 }
                 hdist_ = static_cast<u16>(bits + 1);
@@ -293,7 +213,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 break;
 
             case state::READ_HCLEN:
-                if (!try_read_bits(in_ptr, in_end, 4, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 4, bits)) {
                     goto need_input;
                 }
                 hclen_ = static_cast<u16>(bits + 4);
@@ -304,7 +224,7 @@ result_t<stream_result> mszip_decompressor::decompress_some(
 
             case state::READ_CODE_LENGTHS:
                 while (code_len_idx_ < hclen_) {
-                    if (!try_read_bits(in_ptr, in_end, 3, bits)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 3, bits)) {
                         goto need_input;
                     }
                     code_len_lengths_[deflate::code_length_order[code_len_idx_]] =
@@ -323,52 +243,40 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 std::fill(all_lengths_.begin(), all_lengths_.end(), u8(0));
                 length_decode_idx_ = 0;
                 last_length_ = 0;
-                repeat_count_ = 0;
                 state_ = state::DECODE_LENGTH_CODES;
                 break;
             }
 
-            case state::DECODE_LENGTH_CODES:
-                while (length_decode_idx_ < all_lengths_.size()) {
-                    // Handle pending repeats first
-                    while (repeat_count_ > 0 && length_decode_idx_ < all_lengths_.size()) {
-                        all_lengths_[length_decode_idx_++] = repeat_value_;
-                        repeat_count_--;
-                    }
-
-                    if (length_decode_idx_ >= all_lengths_.size()) {
-                        break;
-                    }
-
-                    if (!try_decode(in_ptr, in_end, code_len_decoder_, symbol)) {
-                        goto need_input;
-                    }
-
-                    if (symbol < 16) {
-                        all_lengths_[length_decode_idx_++] = static_cast<u8>(symbol);
-                        last_length_ = static_cast<u8>(symbol);
-                    } else if (symbol == 16) {
-                        if (!try_read_bits(in_ptr, in_end, 2, bits)) {
-                            goto need_input;
-                        }
-                        repeat_count_ = static_cast<u16>(bits + 3);
-                        repeat_value_ = last_length_;
-                    } else if (symbol == 17) {
-                        if (!try_read_bits(in_ptr, in_end, 3, bits)) {
-                            goto need_input;
-                        }
-                        repeat_count_ = static_cast<u16>(bits + 3);
-                        repeat_value_ = 0;
-                    } else {  // symbol == 18
-                        if (!try_read_bits(in_ptr, in_end, 7, bits)) {
-                            goto need_input;
-                        }
-                        repeat_count_ = static_cast<u16>(bits + 11);
-                        repeat_value_ = 0;
-                    }
+            case state::DECODE_LENGTH_CODES: {
+                if (length_decode_idx_ == all_lengths_.size()) {
+                    state_ = state::BUILD_TABLES;
+                    break;
                 }
-                state_ = state::BUILD_TABLES;
+                auto decoded = code_len_decoder_.try_decode_lsb(reader, current_symbol_);
+                if (!decoded) return crate::make_unexpected(decoded.error());
+                if (!*decoded) goto need_input;
+                if (current_symbol_ < 16) {
+                    last_length_ = static_cast<u8>(current_symbol_);
+                    all_lengths_[length_decode_idx_++] = last_length_;
+                } else {
+                    state_ = state::READ_REPEAT;
+                }
                 break;
+            }
+
+            case state::READ_REPEAT: {
+                const unsigned width = current_symbol_ == 16 ? 2 : current_symbol_ == 17 ? 3 : 7;
+                if (!reader_.try_read_bits(in_ptr, in_end, width, bits)) goto need_input;
+                const size_t count = bits + (current_symbol_ == 18 ? 11 : 3);
+                if ((current_symbol_ == 16 && !length_decode_idx_) || count > all_lengths_.size() - length_decode_idx_) {
+                    return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Invalid length repeat"});
+                }
+                if (current_symbol_ != 16) last_length_ = 0;
+                std::fill_n(all_lengths_.data() + length_decode_idx_, count, last_length_);
+                length_decode_idx_ += count;
+                state_ = state::DECODE_LENGTH_CODES;
+                break;
+            }
 
             case state::BUILD_TABLES: {
                 auto lit_result = literal_decoder_.build(
@@ -386,21 +294,14 @@ result_t<stream_result> mszip_decompressor::decompress_some(
             }
 
             // ===== Huffman decompression =====
-            case state::DECODE_SYMBOL:
-                if (!try_decode(in_ptr, in_end, literal_decoder_, symbol)) {
-                    goto need_input;
-                }
+            case state::DECODE_SYMBOL: {
+                auto decoded = literal_decoder_.try_decode_lsb(reader, symbol);
+                if (!decoded) return crate::make_unexpected(decoded.error());
+                if (!*decoded) goto need_input;
                 current_symbol_ = symbol;
 
                 if (symbol < 256) {
-                    // Literal byte
-                    if (out_pos >= output.size()) {
-                        // Need to output this byte next time
-                        goto need_output;
-                    }
-                    output[out_pos++] = static_cast<u8>(symbol);
-                    update_history(static_cast<u8>(symbol));
-                    // Stay in DECODE_SYMBOL state
+                    state_ = state::OUTPUT_LITERAL;
                 } else if (symbol == 256) {
                     // End of block
                     if (final_block_) {
@@ -424,11 +325,19 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                     }
                 }
                 break;
+            }
+
+            case state::OUTPUT_LITERAL:
+                if (out_pos >= output.size()) goto need_output;
+                output[out_pos++] = static_cast<u8>(current_symbol_);
+                update_history(static_cast<u8>(current_symbol_));
+                state_ = state::DECODE_SYMBOL;
+                break;
 
             case state::READ_LENGTH_EXTRA: {
                 unsigned len_idx = current_symbol_ - 257;
                 unsigned extra = deflate::length_extra_bits[len_idx];
-                if (!try_read_bits(in_ptr, in_end, extra, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra, bits)) {
                     goto need_input;
                 }
                 match_length_ = static_cast<u16>(deflate::length_base[len_idx] + bits);
@@ -436,10 +345,10 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                 break;
             }
 
-            case state::DECODE_DISTANCE:
-                if (!try_decode(in_ptr, in_end, distance_decoder_, symbol)) {
-                    goto need_input;
-                }
+            case state::DECODE_DISTANCE: {
+                auto decoded = distance_decoder_.try_decode_lsb(reader, symbol);
+                if (!decoded) return crate::make_unexpected(decoded.error());
+                if (!*decoded) goto need_input;
                 if (symbol >= deflate::distance_base.size()) {
                     return crate::make_unexpected(error{error_code::InvalidMatchDistance});
                 }
@@ -453,10 +362,11 @@ result_t<stream_result> mszip_decompressor::decompress_some(
                     state_ = state::COPY_MATCH;
                 }
                 break;
+            }
 
             case state::READ_DISTANCE_EXTRA: {
                 unsigned extra = deflate::distance_extra_bits[current_symbol_];
-                if (!try_read_bits(in_ptr, in_end, extra, bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra, bits)) {
                     goto need_input;
                 }
                 match_distance_ = static_cast<u16>(
@@ -514,12 +424,4 @@ need_input:
     }
 }
 
-// Explicit template instantiation
-template bool mszip_decompressor::try_decode<288>(
-    const byte*& ptr, const byte* end, huffman_decoder<288>& decoder, u16& out);
-template bool mszip_decompressor::try_decode<32>(
-    const byte*& ptr, const byte* end, huffman_decoder<32>& decoder, u16& out);
-template bool mszip_decompressor::try_decode<19>(
-    const byte*& ptr, const byte* end, huffman_decoder<19>& decoder, u16& out);
-
-}  // namespace crate
+} // namespace crate

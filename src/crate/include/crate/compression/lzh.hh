@@ -1,9 +1,10 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
+
 #include <algorithm>
 #include <array>
 #include <crate/core/decompressor.hh>
-#include <crate/core/bitstream.hh>
 #include <crate/core/types.hh>
 #include <vector>
 
@@ -59,61 +60,16 @@ public:
             }
         }
 
-        // Slow path: bit-by-bit decoding (also handles end-of-stream with < 8 bits)
-        // Read one bit at a time to handle end-of-stream gracefully
-        unsigned code = 0;
-        for (unsigned len = 1; len <= max_length_; len++) {
-            u32 bit = 0;
-            if (!reader.try_peek_bits(1, bit)) {
-                return false;  // Need more input (just 1 bit)
-            }
-            reader.remove_bits(1);
-            code = (code << 1) | (bit & 1);
-
+        // A failed lookahead must leave the whole prefix for the retry.
+        for (unsigned len = 1; len <= max_length_; ++len) {
+            u32 code = 0;
+            if (!reader.try_peek_bits(len, code)) return false;
             // Search for matching code
             for (unsigned i = 0; i < codes_.size(); i++) {
                 if (lengths_[i] == len && codes_[i] == code) {
+                    reader.remove_bits(len);
                     out = static_cast<u16>(i);
                     return true;
-                }
-            }
-        }
-
-        return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Failed to decode Huffman symbol"});
-    }
-
-    // Legacy decode for non-streaming use
-    template<typename Bitstream>
-    result_t<unsigned> decode(Bitstream& bs) {
-        if (is_single_) {
-            return single_value_;
-        }
-
-        // Try lookup table first (8 bits)
-        auto peek = bs.peek_bits(8);
-        if (!peek)
-            return crate::make_unexpected(peek.error());
-
-        u16 entry = lookup_[*peek];
-        if (entry != 0xFFFF) {
-            unsigned len = entry >> 12;
-            unsigned value = entry & 0x0FFF;
-            bs.remove_bits(len);
-            return value;
-        }
-
-        // Slow path: bit-by-bit decoding
-        unsigned code = 0;
-        for (unsigned len = 1; len <= max_length_; len++) {
-            auto bit = bs.read_bit();
-            if (!bit)
-                return crate::make_unexpected(bit.error());
-            code = (code << 1) | (*bit ? 1 : 0);
-
-            // Search for matching code
-            for (unsigned i = 0; i < codes_.size(); i++) {
-                if (lengths_[i] == len && codes_[i] == code) {
-                    return i;
                 }
             }
         }
@@ -158,11 +114,6 @@ public:
 private:
     void init_state();
 
-    // Streaming bit reader interface
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
-
     // State machine states
     enum class state : u8 {
         READ_BLOCK_SIZE,         // Read 16-bit code count
@@ -204,8 +155,7 @@ private:
     lzh_huffman_tree offsets_tree_;
 
     // Bit buffer for streaming
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
 
     // State machine
     state state_ = state::READ_BLOCK_SIZE;

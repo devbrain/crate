@@ -1,4 +1,5 @@
 #pragma once
+#include <crate/core/bit_reader.hh>
 
 #include <crate/core/decompressor.hh>
 #include <array>
@@ -55,16 +56,10 @@ private:
 
     enum class state : u8 {
         // Tree reading states
-        READ_MAIN_TREE_HEADER,
-        READ_MAIN_TREE_WIDTH_WIDTHS,
-        BUILD_MAIN_WIDTH_TREE,
-        READ_MAIN_TREE_WIDTHS,
-        BUILD_MAIN_TREE,
-        READ_LEN_TREE_HEADER,
-        READ_LEN_TREE_WIDTH_WIDTHS,
-        BUILD_LEN_WIDTH_TREE,
-        READ_LEN_TREE_WIDTHS,
-        BUILD_LEN_TREE,
+        READ_TREE_HEADER,
+        READ_WIDTH_WIDTHS,
+        READ_TREE_WIDTHS,
+        READ_ZERO_RUN,
         READ_SYMS_COUNT,
 
         // Decompression states
@@ -83,22 +78,16 @@ private:
 
     void init_state();
 
-    // Streaming bit reader
-    bool try_peek_bits(const byte*& ptr, const byte* end, int n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, int n, u32& out);
-    void remove_bits(int n);
-
     // Huffman helpers
     bool try_read_huffman_symbol(const byte*& ptr, const byte* end,
                                   const huffman_tree& tree, u16& symbol);
     result_t<bool> build_huffman_tree(std::vector<u8>& widths, int max_width, huffman_tree& tree);
 
     // State machine
-    state state_ = state::READ_MAIN_TREE_HEADER;
+    state state_ = state::READ_TREE_HEADER;
 
     // Bit buffer
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    bstream::incremental_bit_reader<32, bstream::endian::little, bstream::bit_order::msb_first> reader_;
 
     // Dictionary size
     size_t dic_size_ = MINDICSIZE;
@@ -112,7 +101,7 @@ private:
     int tree_num_widths_ = 0;
     int tree_lower_width_ = 0;
     int tree_upper_width_ = 0;
-    int tree_width_index_ = 0;
+    bool length_tree_ = false;
     std::vector<u8> tree_width_widths_;
     std::vector<u8> tree_widths_;
 

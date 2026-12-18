@@ -14,6 +14,11 @@ cmake -B build
 cmake --build build
 ```
 
+Crate fetches the header-only [lib_bstream](https://github.com/devbrain/lib_bstream)
+through Neutrino CMake. It stays private to the build. See the
+[CMake guide](docs/BSTREAM.md#neutrino-cmake-integration) for parent projects and local checkouts,
+and [Binary I/O in Crate](docs/BSTREAM.md) for parser and decoder examples.
+
 ## Testing
 
 ```bash

@@ -189,6 +189,12 @@ result_t<stream_result> rar5_decompressor::decompress_some(
         return static_cast<size_t>(out_ptr - output.data());
     };
 
+    // A block header is byte-aligned. The compressed payload's zero
+    // extension must never supply a missing header byte.
+    const auto read_header_byte = [&](u32& value) {
+        return (bits_left_ >= 8 || in_ptr != in_end) && try_read_bits(in_ptr, in_end, 8, value);
+    };
+
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_BLOCK_HEADER_ALIGN: {
@@ -203,7 +209,7 @@ result_t<stream_result> rar5_decompressor::decompress_some(
 
             case state::READ_BLOCK_HEADER_FLAGS: {
                 u32 flags = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, flags)) {
+                if (!read_header_byte(flags)) {
                     if (input_finished) {
                         if (bytes_written() > 0) {
                             state_ = state::DONE;
@@ -231,7 +237,7 @@ result_t<stream_result> rar5_decompressor::decompress_some(
 
             case state::READ_BLOCK_HEADER_CHECKSUM: {
                 u32 checksum = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, checksum)) {
+                if (!read_header_byte(checksum)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -248,7 +254,7 @@ result_t<stream_result> rar5_decompressor::decompress_some(
             case state::READ_BLOCK_HEADER_SIZE: {
                 while (header_bytes_read_ < header_byte_count_) {
                     u32 byte_val = 0;
-                    if (!try_read_bits(in_ptr, in_end, 8, byte_val)) {
+                    if (!read_header_byte(byte_val)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }

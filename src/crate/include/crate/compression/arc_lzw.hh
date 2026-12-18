@@ -1,5 +1,7 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
+
 #include <crate/core/decompressor.hh>
 #include <array>
 #include <vector>
@@ -63,8 +65,7 @@ private:
     state state_ = state::SKIP_HEADER;
 
     // Bit buffer for streaming
-    u32 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    lsb_reader reader_;
 
     // LZW parameters
     int max_bits_ = 12;  // 12 for crunched, 13 for squashed

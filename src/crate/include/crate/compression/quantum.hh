@@ -1,5 +1,7 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
+
 #include <array>
 #include <crate/core/decompressor.hh>
 #include <crate/core/types.hh>
@@ -276,8 +278,7 @@ public:
         state_ = state::READ_INIT;
         init_word_ = 0;
         init_bytes_read_ = 0;
-        bit_buffer_ = 0;
-        bits_left_ = 0;
+        reader_.reset();
         pending_symbol_ = false;
         pending_symbol_value_ = 0;
         selector_ = 0;
@@ -326,8 +327,7 @@ private:
         state_ = state::READ_INIT;
         init_word_ = 0;
         init_bytes_read_ = 0;
-        bit_buffer_ = 0;
-        bits_left_ = 0;
+        reader_.reset();
         pending_symbol_ = false;
         pending_symbol_value_ = 0;
         selector_ = 0;
@@ -347,20 +347,10 @@ private:
     }
 
     bool try_read_bit(const byte*& ptr, const byte* end, bool input_finished, u8& out) {
-        if (bits_left_ == 0) {
-            if (ptr >= end) {
-                if (!input_finished) {
-                    return false;
-                }
-                out = 0;
-                return true;
-            }
-            bit_buffer_ = *ptr++;
-            bits_left_ = 8;
-        }
-
-        out = static_cast <u8>((bit_buffer_ >> (bits_left_ - 1)) & 1);
-        bits_left_--;
+        // Only the arithmetic coder may extend a final input with zeros.
+        u32 bit = 0;
+        if (!reader_.try_read_bits(ptr, end, 1, bit) && !input_finished) return false;
+        out = static_cast<u8>(bit);
         return true;
     }
 
@@ -444,8 +434,7 @@ private:
     state state_ = state::READ_INIT;
     u16 init_word_ = 0;
     unsigned init_bytes_read_ = 0;
-    u8 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
     bool pending_symbol_ = false;
     u16 pending_symbol_value_ = 0;
 

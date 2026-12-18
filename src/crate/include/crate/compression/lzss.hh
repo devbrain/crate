@@ -1,5 +1,6 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
 #include <crate/core/types.hh>
 
@@ -76,8 +77,6 @@ public:
     void reset() override { init_state(); }
 
 private:
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-
     enum class state : u8 {
         READ_FLAG,
         READ_LITERAL,
@@ -92,8 +91,7 @@ private:
         window_pos_ = 0;
         std::fill(window_.begin(), window_.end(), u8(0));
         state_ = state::READ_FLAG;
-        bit_buffer_ = 0;
-        bits_left_ = 0;
+        reader_.reset();
         pending_literal_ = 0;
         match_length_ = 0;
         match_offset_ = 0;
@@ -103,8 +101,7 @@ private:
     std::array <u8, WINDOW_SIZE> window_{};
     u32 window_pos_ = 0;
     state state_ = state::READ_FLAG;
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    lsb_reader reader_;
     u8 pending_literal_ = 0;
     u8 match_length_ = 0;
     u16 match_offset_ = 0;

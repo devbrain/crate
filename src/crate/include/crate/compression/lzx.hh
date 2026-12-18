@@ -1,7 +1,6 @@
 #pragma once
-
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
-#include <crate/core/bitstream.hh>
 #include <crate/core/huffman.hh>
 #include <array>
 #include <cstring>
@@ -126,13 +125,6 @@ private:
     void init_state();
     static unsigned calculate_position_slots(unsigned window_bits);
 
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_byte(const byte*& ptr, const byte* end, u8& out);
-    bool try_read_u32_le(const byte*& ptr, const byte* end, u32& out);
-    void remove_bits(unsigned n);
-    void align_to_byte();
-
     template<size_t N, unsigned TableBits = HUFFMAN_TABLE_BITS>
     result_t <bool> try_decode(huffman_decoder<N, TableBits>& decoder, u16& out, const byte*& ptr, const byte* end);
 
@@ -155,9 +147,7 @@ private:
 
     state state_ = state::READ_CAB_HEADER;
 
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
-    size_t total_bits_consumed_ = 0;  // Debug counter
+    bstream::incremental_bit_reader<16, bstream::endian::little, bstream::bit_order::msb_first> reader_;
 
     // CAB-specific header state
     bool cab_header_read_ = false;
@@ -196,8 +186,7 @@ private:
     u32 verbatim_bits_ = 0;
     u32 aligned_bits_ = 0;
 
-    u32 uncompressed_value_ = 0;
-    unsigned uncompressed_bytes_read_ = 0;
+    bstream::incremental_bit_reader<32> offsets_;
 
     // Frame boundary tracking (LZX aligns bitstream every 32K output bytes)
     static constexpr u32 LZX_FRAME_SIZE = 32768;

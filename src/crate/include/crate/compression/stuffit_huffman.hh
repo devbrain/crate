@@ -1,5 +1,6 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
 #include <vector>
 
@@ -30,10 +31,6 @@ private:
         size_t one_child = 0;    // Internal: index of right child
     };
 
-    // Try to read and consume bits from the bit buffer
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
-
     // Build tree recursively from bitstream
     // Returns: true if complete, false if needs more input, error on invalid
     result_t<bool> try_parse_node(const byte*& ptr, const byte* end);
@@ -47,8 +44,7 @@ private:
     state state_ = state::BUILD_TREE;
 
     // Bit buffer (MSB-first for StuffIt Huffman)
-    u32 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
 
     // Tree
     std::vector<tree_node> tree_;

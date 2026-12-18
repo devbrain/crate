@@ -140,8 +140,16 @@ TEST_SUITE("CabArchive - File Tests (test-mspack)") {
 
         auto archive = cab_archive::open(path);
         REQUIRE(archive.has_value());
-        // File actually contains 4 files across 2 folders
-        CHECK((*archive)->files().size() == 4);
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == 4);
+        // The LZX folder consists of a raw block. Its text is stored in byte
+        // order even though the block header uses little-endian 16-bit words.
+        for (size_t i = 2; i < 4; ++i) {
+            auto bytes = (*archive)->extract(files[i]);
+            REQUIRE(bytes.has_value());
+            const auto text = std::string(bytes->begin(), bytes->end());
+            CHECK(text == (i == 2 ? "This is LZX compressed\n" : "This is also LZX compressed\n"));
+        }
     }
 
     TEST_CASE("255 character filename") {
@@ -233,7 +241,10 @@ TEST_SUITE("CabArchive - Partial/Truncated Files") {
 
         auto archive = cab_archive::open(path);
         REQUIRE(archive.has_value());
-        // Extraction would fail, but opening succeeds
+        REQUIRE_FALSE((*archive)->files().empty());
+        auto data = (*archive)->extract((*archive)->files().front());
+        REQUIRE_FALSE(data.has_value());
+        CHECK(data.error().code() == error_code::TruncatedArchive);
     }
 
     TEST_CASE("Partial - short folder - should fail") {
@@ -265,7 +276,8 @@ TEST_SUITE("CabArchive - Partial/Truncated Files") {
         REQUIRE(std::filesystem::exists(path));
 
         auto archive = cab_archive::open(path);
-        CHECK_FALSE(archive.has_value());
+        REQUIRE_FALSE(archive.has_value());
+        CHECK(archive.error().code() == error_code::TruncatedArchive);
     }
 }
 
@@ -668,19 +680,13 @@ TEST_SUITE("CabArchive - Partial Strings") {
         CHECK_FALSE(archive.has_value());
     }
 
-    TEST_CASE("Partial string - shortfname - handle safely") {
-        // Ground truth: libmspack fails
+    TEST_CASE("Partial string - unterminated filename") {
         auto path = test::mspack_test_dir() / "partial_str_shortfname.cab";
         REQUIRE(std::filesystem::exists(path));
         auto archive = cab_archive::open(path);
-        if (archive.has_value()) {
-            for (const auto& entry : (*archive)->files()) {
-                auto data = (*archive)->extract(entry);
-                if (data.has_value()) {
-                    CHECK(data->size() == entry.uncompressed_size);
-                }
-            }
-        }
+        REQUIRE_FALSE(archive.has_value());
+        CHECK(archive.error().code() == error_code::TruncatedArchive);
+        CHECK(archive.error().message() == "Truncated filename in file entry");
     }
 
     TEST_CASE("Partial string - shortninfo - should fail") {

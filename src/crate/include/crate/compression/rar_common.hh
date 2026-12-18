@@ -2,7 +2,7 @@
 
 #include <crate/core/types.hh>
 #include <array>
-#include <cstring>
+#include <algorithm>
 
 namespace crate {
 
@@ -48,96 +48,6 @@ namespace rar {
     // Low distance repeat count
     constexpr unsigned LOW_DIST_REP_COUNT = 16;
 }
-
-// RAR bitstream input (MSB-first, big-endian style)
-class CRATE_EXPORT rar_bit_input {
-public:
-    static constexpr size_t MAX_SIZE = 0x8000; // 32KB buffer
-
-    rar_bit_input() = default;
-
-    void init(byte_span data) {
-        data_ = data;
-        in_addr_ = 0;
-        in_bit_ = 0;
-    }
-
-    void init_bit_input() {
-        in_addr_ = 0;
-        in_bit_ = 0;
-    }
-
-    // Advance by 'bits' bits
-    void add_bits(unsigned bits) {
-        bits += in_bit_;
-        in_addr_ += bits >> 3;
-        in_bit_ = bits & 7;
-    }
-
-    // Return 16 bits from current position (MSB-first)
-    [[nodiscard]] unsigned get_bits() const {
-        if (in_addr_ >= data_.size()) {
-            return 0; // True EOF
-        }
-        // Build bit field from available bytes, padding with 0
-        unsigned bit_field = static_cast<unsigned>(data_[in_addr_]) << 16;
-        if (in_addr_ + 1 < data_.size()) {
-            bit_field |= static_cast<unsigned>(data_[in_addr_ + 1]) << 8;
-        }
-        if (in_addr_ + 2 < data_.size()) {
-            bit_field |= static_cast<unsigned>(data_[in_addr_ + 2]);
-        }
-        bit_field >>= (8 - in_bit_);
-        return bit_field & 0xFFFF;
-    }
-
-    // Return 32 bits from current position
-    [[nodiscard]] u32 get_bits32() const {
-        if (in_addr_ >= data_.size()) {
-            return 0; // True EOF
-        }
-        // Build bit field from available bytes, padding with 0
-        u32 bit_field = static_cast<u32>(data_[in_addr_]) << 24;
-        if (in_addr_ + 1 < data_.size()) {
-            bit_field |= static_cast<u32>(data_[in_addr_ + 1]) << 16;
-        }
-        if (in_addr_ + 2 < data_.size()) {
-            bit_field |= static_cast<u32>(data_[in_addr_ + 2]) << 8;
-        }
-        if (in_addr_ + 3 < data_.size()) {
-            bit_field |= static_cast<u32>(data_[in_addr_ + 3]);
-        }
-        bit_field <<= in_bit_;
-        if (in_addr_ + 4 < data_.size()) {
-            bit_field |= static_cast<u32>(data_[in_addr_ + 4]) >> (8 - in_bit_);
-        }
-        return bit_field;
-    }
-
-    // Get single byte
-    u8 get_byte() {
-        if (in_addr_ >= data_.size()) {
-            return 0;
-        }
-        return data_[in_addr_++];
-    }
-
-    [[nodiscard]] bool overflow(unsigned inc_ptr) const {
-        return in_addr_ + inc_ptr >= data_.size();
-    }
-
-    [[nodiscard]] bool at_end() const {
-        return in_addr_ >= data_.size();
-    }
-
-    [[nodiscard]] size_t position() const { return in_addr_; }
-    [[nodiscard]] unsigned bit_position() const { return in_bit_; }
-
-private:
-    byte_span data_{};
-    size_t in_addr_ = 0;
-    unsigned in_bit_ = 0;
-};
 
 // Huffman decode table structure
 struct CRATE_EXPORT rar_decode_table {
@@ -236,58 +146,6 @@ inline void make_decode_tables(const u8* length_table, rar_decode_table& dec, un
             dec.quick_num[code] = 0;
         }
     }
-}
-
-// Decode a Huffman symbol
-inline unsigned decode_number(rar_bit_input& inp, const rar_decode_table& dec) {
-    unsigned bit_field = inp.get_bits() & 0xFFFE;
-
-    // Quick decode path
-    if (bit_field < dec.decode_len[dec.quick_bits]) {
-        unsigned code = bit_field >> (16 - dec.quick_bits);
-        inp.add_bits(dec.quick_len[code]);
-        return dec.quick_num[code];
-    }
-
-    // Slow path: find actual bit length
-    unsigned bits = 15;
-    for (unsigned i = dec.quick_bits + 1; i < 15; i++) {
-        if (bit_field < dec.decode_len[i]) {
-            bits = i;
-            break;
-        }
-    }
-
-    inp.add_bits(bits);
-
-    // Calculate distance from start code
-    unsigned dist = bit_field - dec.decode_len[bits - 1];
-    dist >>= (16 - bits);
-
-    unsigned pos = dec.decode_pos[bits] + dist;
-    if (pos >= dec.max_num) {
-        pos = 0; // Safety for corrupt data
-    }
-
-    return dec.decode_num[pos];
-}
-
-// Convert slot to length (RAR 5.x)
-inline unsigned slot_to_length(rar_bit_input& inp, unsigned slot) {
-    unsigned lbits, length = 2;
-    if (slot < 8) {
-        lbits = 0;
-        length += slot;
-    } else {
-        lbits = slot / 4 - 1;
-        length += (4 | (slot & 3)) << lbits;
-    }
-
-    if (lbits > 0) {
-        length += inp.get_bits() >> (16 - lbits);
-        inp.add_bits(lbits);
-    }
-    return length;
 }
 
 // RAR 2.9/3.x block tables

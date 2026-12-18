@@ -1,3 +1,7 @@
+#include <crate/core/crc.hh>
+#include "test_streaming.hh"
+#include <crate/compression/stuffit_huffman.hh>
+#include <crate/compression/stuffit_method13.hh>
 #include <doctest/doctest.h>
 #include <crate/formats/stuffit.hh>
 #include <crate/test_config.hh>
@@ -37,7 +41,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Open old format archive") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -51,7 +55,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Open v5 format archive") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -87,7 +91,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract uncompressed file from old format") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -111,7 +115,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract method 13 (LZ+Huffman) compressed file") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -135,7 +139,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract method 13 with dynamic tables (code_type 0)") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -159,7 +163,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract method 15 (Arsenic) compressed file from v5 format") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -184,7 +188,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract all files from v5 format") {
-        auto data = read_file(test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile.stuffit651_dlx.mac9.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -206,7 +210,7 @@ TEST_SUITE("StuffItArchive") {
     }
 
     TEST_CASE("Extract method 2 (LZW) compressed files from old format") {
-        auto data = read_file(test::stuffit_dir() / "testfile_lzw.sit");
+        auto data = read_file(::test::stuffit_dir() / "testfile_lzw.sit");
         REQUIRE(!data.empty());
 
         auto result = stuffit_archive::open(data);
@@ -271,7 +275,7 @@ TEST_SUITE("StuffItArchive") {
         // These are MacBinary-unwrapped samples from sembiance.com
 
         SUBCASE("sample_addres.sit - LZW compression") {
-            auto data = read_file(test::stuffit_dir() / "sample_addres.sit");
+            auto data = read_file(::test::stuffit_dir() / "sample_addres.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -292,7 +296,7 @@ TEST_SUITE("StuffItArchive") {
         }
 
         SUBCASE("sample_fixer.sit - LZW compression with source code") {
-            auto data = read_file(test::stuffit_dir() / "sample_fixer.sit");
+            auto data = read_file(::test::stuffit_dir() / "sample_fixer.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -320,7 +324,7 @@ TEST_SUITE("StuffItArchive") {
         }
 
         SUBCASE("sample_clrmg131.sit - mixed compression") {
-            auto data = read_file(test::stuffit_dir() / "sample_clrmg131.sit");
+            auto data = read_file(::test::stuffit_dir() / "sample_clrmg131.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -345,7 +349,7 @@ TEST_SUITE("StuffItArchive") {
         // Test fixtures from stuffit-rs project
 
         SUBCASE("test_m0.sit - method 0 (stored)") {
-            auto data = read_file(test::stuffit_dir() / "test_m0.sit");
+            auto data = read_file(::test::stuffit_dir() / "test_m0.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -367,7 +371,7 @@ TEST_SUITE("StuffItArchive") {
         }
 
         SUBCASE("test_m13.sit - method 13 (LZ+Huffman)") {
-            auto data = read_file(test::stuffit_dir() / "test_m13.sit");
+            auto data = read_file(::test::stuffit_dir() / "test_m13.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -389,7 +393,7 @@ TEST_SUITE("StuffItArchive") {
         }
 
         SUBCASE("test_deflate.sit - method 14 (Deflate)") {
-            auto data = read_file(test::stuffit_dir() / "test_deflate.sit");
+            auto data = read_file(::test::stuffit_dir() / "test_deflate.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -412,7 +416,7 @@ TEST_SUITE("StuffItArchive") {
         }
 
         SUBCASE("test_complex.sit - complex archive with folders") {
-            auto data = read_file(test::stuffit_dir() / "test_complex.sit");
+            auto data = read_file(::test::stuffit_dir() / "test_complex.sit");
             REQUIRE(!data.empty());
 
             auto result = stuffit_archive::open(data);
@@ -439,4 +443,98 @@ TEST_SUITE("StuffItArchive") {
             CHECK(dir_count >= 2);   // At least Documents, Images
         }
     }
+}
+
+TEST_CASE("Classic StuffIt decodes big-endian fork sizes") {
+    byte_vector data(22 + 112);
+    std::memcpy(data.data(), "SIT!", 4);
+    data[5] = 1;
+    data[24] = 1;
+    data[25] = 'a';
+    data[22 + 90] = 1;
+    data[22 + 91] = 2;
+    data[22 + 99] = 3;
+    auto arc = stuffit_archive::open(data);
+    REQUIRE(arc.has_value());
+    REQUIRE((*arc)->files().size() == 1);
+    const auto& file = (*arc)->files()[0];
+    CHECK(file.uncompressed_size == 258);
+    CHECK(file.compressed_size == 3);
+    CHECK_FALSE((*arc)->extract(file).has_value());
+    data.pop_back();
+    auto cut = stuffit_archive::open(data);
+    REQUIRE(cut.has_value());
+    CHECK((*cut)->files().empty());
+}
+
+TEST_CASE("StuffIt v5 variable fields stay inside their blocks") {
+    byte_vector data(100 + 49 + 32);
+    std::memcpy(data.data(), "StuffIt ", 8);
+    data[93] = 1;
+    data[97] = 100;
+    std::memset(data.data() + 100, 0xa5, 4);
+    data[107] = 49;
+    data[131] = 1;
+    data[148] = 'a';
+    SUBCASE("Short name") { data[131] = 2; }
+    SUBCASE("Incomplete resource metadata") { data[150] = 1; }
+    SUBCASE("Short final fork") {
+        data[137] = data[141] = 1;
+        auto arc = stuffit_archive::open(data);
+        REQUIRE(arc.has_value());
+        REQUIRE((*arc)->files().size() == 1);
+        CHECK_FALSE((*arc)->extract((*arc)->files().front()).has_value());
+        return;
+    }
+    auto arc = stuffit_archive::open(data);
+    REQUIRE_FALSE(arc.has_value());
+    CHECK(arc.error().code() == error_code::InputBufferUnderflow);
+}
+
+TEST_CASE("StuffIt method 3 resumes within nested leaf values") {
+    // Tree A=(0), B=(10), C=(11), followed by 0 10 11 0 10 0 10.
+    const byte_vector data{0x50,0x54,0x2a,0x1a,0xd2};
+    stuffit_huffman_decompressor decoder;
+    crate::test::check_splits(decoder, data, {'A','B','C','A','B','A','B'});
+    decoder.reset();
+    byte_vector buffer(8);
+    auto cut = decoder.decompress_some(byte_span(data).first(1), buffer, true);
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(cut.error().code() == error_code::CorruptData);
+}
+
+TEST_CASE("StuffIt method 13 resumes fixed and dynamic codes at every split") {
+    const auto data = read_file(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+    auto arc = stuffit_archive::open(data);
+    REQUIRE(arc.has_value());
+    size_t checked = 0;
+    for (const auto& entry : (*arc)->files()) {
+        if (entry.name != "testfile.jpg" && entry.name != "testfile.PICT") continue;
+        CAPTURE(entry.name);
+        const auto expected = (*arc)->extract(entry);
+        REQUIRE(expected.has_value());
+        const auto offset = entry.name == "testfile.jpg" ? 687u : 1869u;
+        REQUIRE(offset + entry.compressed_size <= data.size());
+        const auto payload = byte_span(data).subspan(offset, entry.compressed_size);
+        stuffit_method13_decompressor decoder;
+        const bool pict = entry.name == "testfile.PICT";
+        if (pict) CHECK(eval_crc16_ibm(*expected) == 0x32a9);
+        // The PICT end marker precedes three bytes of fork padding.
+        crate::test::check_splits(decoder, payload, *expected, pict ? 3u : 0u);
+        ++checked;
+    }
+    CHECK(checked == 2);
+}
+
+TEST_CASE("StuffIt stream data survives until extraction") {
+    std::ifstream input(::test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit", std::ios::binary);
+    auto arc = stuffit_archive::open(input);
+    REQUIRE(arc.has_value());
+    input.close();
+    const auto& files = (*arc)->files();
+    const auto it = std::find_if(files.begin(), files.end(), [](const auto& file) { return file.name == "testfile.PICT"; });
+    REQUIRE(it != files.end());
+    const auto bytes = (*arc)->extract(*it);
+    REQUIRE(bytes.has_value());
+    CHECK(eval_crc16_ibm(*bytes) == 0x32a9);
 }

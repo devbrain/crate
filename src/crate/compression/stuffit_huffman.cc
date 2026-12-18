@@ -4,29 +4,10 @@ namespace crate {
 
 void stuffit_huffman_decompressor::reset() {
     state_ = state::BUILD_TREE;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     tree_.clear();
     build_stack_.clear();
     decode_node_ = 0;
-}
-
-bool stuffit_huffman_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    // MSB-first bit reading for StuffIt Huffman
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ = (bit_buffer_ << 8) | *ptr++;
-        bits_left_ += 8;
-    }
-    out = (bit_buffer_ >> (bits_left_ - n)) & ((1u << n) - 1);
-    return true;
-}
-
-void stuffit_huffman_decompressor::remove_bits(unsigned n) {
-    bits_left_ -= n;
-    bit_buffer_ &= (1u << bits_left_) - 1;
 }
 
 result_t<bool> stuffit_huffman_decompressor::try_parse_node(const byte*& ptr, const byte* end) {
@@ -42,23 +23,22 @@ result_t<bool> stuffit_huffman_decompressor::try_parse_node(const byte*& ptr, co
         if (frame.phase == 0) {
             // Read bit to determine if leaf or internal
             u32 bit = 0;
-            if (!try_peek_bits(ptr, end, 1, bit)) {
+            if (!reader_.try_peek_bits(ptr, end, 1, bit)) {
                 return false;  // Need more input
             }
-            remove_bits(1);
-
             if (bit == 1) {
                 // Leaf node - read 8-bit value
                 u32 value = 0;
-                if (!try_peek_bits(ptr, end, 8, value)) {
+                if (!reader_.try_read_bits(ptr, end, 9, value)) {
                     return false;
                 }
-                remove_bits(8);
+
 
                 tree_[frame.node_idx].is_leaf = true;
-                tree_[frame.node_idx].value = static_cast<int>(value);
+                tree_[frame.node_idx].value = static_cast<int>(value & 0xff);
                 build_stack_.pop_back();
             } else {
+                reader_.remove_bits(1);
                 // Internal node - need to parse children
                 frame.phase = 1;  // Next: zero child
             }
@@ -120,14 +100,13 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
         // Traverse tree until we hit a leaf
         while (decode_node_ < tree_.size() && !tree_[decode_node_].is_leaf) {
             u32 bit = 0;
-            if (!try_peek_bits(in_ptr, in_end, 1, bit)) {
+            if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
                 if (input_finished) {
                     // End of input during decode - done
                     return stream_result::done(bytes_read(), bytes_written());
                 }
                 return stream_result::need_input(bytes_read(), bytes_written());
             }
-            remove_bits(1);
 
             if (bit == 0) {
                 decode_node_ = tree_[decode_node_].zero_child;

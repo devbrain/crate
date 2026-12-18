@@ -131,174 +131,67 @@ namespace crate {
             }
 
         public:
-            // Decode one symbol from LSB-first bitstream
-            result_t <u16> decode(lsb_bitstream& bs) {
-                auto peek_result = bs.peek_bits(std::min <unsigned>(max_length_, TableBits));
-                if (!peek_result) return crate::make_unexpected(peek_result.error());
-
-                u32 bits = *peek_result;
-
-                // Fast path: lookup in main table
-                const auto& entry = table_[bits & (TABLE_SIZE - 1)];
-
-                if (entry.length > 0 && entry.length <= TableBits) {
-                    bs.remove_bits(entry.length);
-                    return entry.symbol;
-                }
-
-                // Slow path: search overflow table
-                for (size_t i = 0; i < overflow_count_; i++) {
-                    const auto& ov = overflow_[i];
-                    auto read_result = bs.peek_bits(ov.length);
-                    if (!read_result) continue;
-
-                    u32 code = reverse_bits(*read_result, ov.length);
-                    if (code == ov.code) {
-                        bs.remove_bits(ov.length);
-                        return ov.symbol;
-                    }
-                }
-
-                return crate::make_unexpected(error{
-                    error_code::InvalidHuffmanTable,
-                    "Failed to decode symbol"
-                });
+            template<bit_order Order>
+            result_t<u16> decode(bitstream_reader<Order>& reader) {
+                u16 symbol = 0;
+                const auto result = try_decode<Order == bit_order::MSB>(reader, symbol);
+                if (!result) return crate::make_unexpected(result.error());
+                if (!*result) return crate::make_unexpected(error{error_code::InputBufferUnderflow});
+                return symbol;
             }
 
-            // Decode one symbol from MSB-first bitstream
-            result_t <u16> decode(msb_bitstream& bs) {
-                unsigned peek_len = std::min <unsigned>(max_length_, TableBits);
-                auto peek_result = bs.peek_bits(peek_len);
-                if (!peek_result) return crate::make_unexpected(peek_result.error());
-
-                u32 bits = *peek_result;
-                if (peek_len < TableBits) {
-                    bits <<= (TableBits - peek_len);
-                }
-
-                // For MSB, reverse bits for table lookup
-                u32 idx = reverse_bits(bits, TableBits);
-                const auto& entry = table_[idx & (TABLE_SIZE - 1)];
-
-                if (entry.length > 0 && entry.length <= TableBits) {
-                    bs.remove_bits(entry.length);
-                    return entry.symbol;
-                }
-
-                // Slow path
-                for (size_t i = 0; i < overflow_count_; i++) {
-                    const auto& ov = overflow_[i];
-                    auto read_result = bs.peek_bits(ov.length);
-                    if (!read_result) continue;
-
-                    if (*read_result == ov.code) {
-                        bs.remove_bits(ov.length);
-                        return ov.symbol;
-                    }
-                }
-
-                return crate::make_unexpected(error{
-                    error_code::InvalidHuffmanTable,
-                    "Failed to decode symbol"
-                });
+            template<class Reader>
+            result_t<bool> try_decode_lsb(Reader& reader, u16& out) {
+                return try_decode<false>(reader, out);
             }
 
-        public:
-            // Try to decode one symbol from a streaming LSB reader
-            // Reader must provide: bool try_peek_bits(unsigned, u32&), void remove_bits(unsigned)
-            template <typename Reader>
-            result_t <bool> try_decode_lsb(Reader& reader, u16& out) {
-                if (max_length_ == 0) {
-                    return crate::make_unexpected(error{
-                        error_code::InvalidHuffmanTable,
-                        "Failed to decode symbol"
-                    });
-                }
-
-                u32 bits = 0;
-                unsigned peek_len = std::min <unsigned>(max_length_, TableBits);
-                if (!reader.try_peek_bits(peek_len, bits)) {
-                    return false;
-                }
-
-                const auto& entry = table_[bits & (TABLE_SIZE - 1)];
-                if (entry.length > 0 && entry.length <= TableBits) {
-                    reader.remove_bits(entry.length);
-                    out = entry.symbol;
-                    return true;
-                }
-
-                for (size_t i = 0; i < overflow_count_; i++) {
-                    const auto& ov = overflow_[i];
-                    if (!reader.try_peek_bits(ov.length, bits)) {
-                        return false;
-                    }
-                    u32 code = reverse_bits(bits, ov.length);
-                    if (code == ov.code) {
-                        reader.remove_bits(ov.length);
-                        out = ov.symbol;
-                        return true;
-                    }
-                }
-
-                return crate::make_unexpected(error{
-                    error_code::InvalidHuffmanTable,
-                    "Failed to decode symbol"
-                });
-            }
-
-            // Try to decode one symbol from a streaming MSB reader
-            // Reader must provide: bool try_peek_bits(unsigned, u32&), void remove_bits(unsigned)
-            template <typename Reader>
-            result_t <bool> try_decode_msb(Reader& reader, u16& out) {
-                if (max_length_ == 0) {
-                    return crate::make_unexpected(error{
-                        error_code::InvalidHuffmanTable,
-                        "Failed to decode symbol"
-                    });
-                }
-
-                u32 bits = 0;
-                unsigned peek_len = std::min <unsigned>(max_length_, TableBits);
-                if (!reader.try_peek_bits(peek_len, bits)) {
-                    return false;
-                }
-
-                // For MSB streams, use the peeked bits directly as table index
-                // (shifted to align with TableBits if we peeked fewer bits)
-                if (peek_len < TableBits) {
-                    bits <<= (TableBits - peek_len);
-                }
-
-                // For MSB: use bits directly as index (no reversal)
-                u32 idx = bits;
-                const auto& entry = table_[idx & (TABLE_SIZE - 1)];
-
-                if (entry.length > 0 && entry.length <= TableBits) {
-                    reader.remove_bits(entry.length);
-                    out = entry.symbol;
-                    return true;
-                }
-
-                for (size_t i = 0; i < overflow_count_; i++) {
-                    const auto& ov = overflow_[i];
-                    if (!reader.try_peek_bits(ov.length, bits)) {
-                        return false;
-                    }
-                    if (bits == ov.code) {
-                        reader.remove_bits(ov.length);
-                        out = ov.symbol;
-                        return true;
-                    }
-                }
-
-                return crate::make_unexpected(error{
-                    error_code::InvalidHuffmanTable,
-                    "Failed to decode symbol"
-                });
+            template<class Reader>
+            result_t<bool> try_decode_msb(Reader& reader, u16& out) {
+                return try_decode<true>(reader, out);
             }
 
         private:
+            template<bool Msb, class Reader>
+            result_t<bool> try_decode(Reader& reader, u16& out) {
+                if (!max_length_) return crate::make_unexpected(error{error_code::InvalidHuffmanTable});
+                const auto width = std::min<unsigned>(max_length_, TableBits);
+                unsigned available = width;
+                u32 bits = 0;
+                if (!reader.try_peek_bits(width, bits)) {
+                    // A replicated short code can finish before the end of the
+                    // lookup key. Only accept it if every code bit is present.
+                    available = reader.bits_in_buffer();
+                    if (!available || !reader.try_peek_bits(available, bits)) return false;
+                }
+                if constexpr (Msb) bits <<= TableBits - available;
+                const auto& entry = table_[bits];
+                if (entry.length && entry.length <= available) {
+                    reader.remove_bits(entry.length);
+                    out = entry.symbol;
+                    return true;
+                }
+                if (available < width) return false;
+
+                // Overflow entries are in symbol order, so a shorter match
+                // may follow an entry that requires more input.
+                bool incomplete = false;
+                for (size_t i = 0; i < overflow_count_; ++i) {
+                    const auto& code = overflow_[i];
+                    if (!reader.try_peek_bits(code.length, bits)) {
+                        incomplete = true;
+                        continue;
+                    }
+                    if constexpr (!Msb) bits = reverse_bits(bits, code.length);
+                    if (bits == code.code) {
+                        reader.remove_bits(code.length);
+                        out = code.symbol;
+                        return true;
+                    }
+                }
+                if (incomplete) return false;
+                return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Failed to decode symbol"});
+            }
+
             static constexpr u32 reverse_bits(u32 v, unsigned n) {
                 u32 result = 0;
                 for (unsigned i = 0; i < n; i++) {

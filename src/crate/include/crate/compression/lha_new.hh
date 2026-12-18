@@ -1,5 +1,6 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
 #include <array>
 #include <vector>
@@ -31,11 +32,6 @@ private:
     static constexpr size_t COPY_THRESHOLD = 3;
 
     void init_state();
-
-    // Streaming bit reader
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
 
     // Read a length value (3 bits + extension for 7+)
     // Returns: true if complete, false if needs more input
@@ -102,8 +98,7 @@ private:
     size_t max_offset_codes_ = 0;
 
     // Bit buffer
-    u32 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
 
     // State
     state state_ = state::READ_BLOCK_SIZE;

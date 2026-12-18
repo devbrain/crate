@@ -1,3 +1,4 @@
+#include "test_streaming.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/arj.hh>
 #include <crate/core/crc.hh>
@@ -147,7 +148,7 @@ TEST_SUITE("ArjArchive - LZH Decompressor") {
 
 TEST_SUITE("ArjArchive - Path Sanitization") {
     TEST_CASE("Paths with backslashes are normalized") {
-        auto archive_path = test::arj_dir() / "stored.arj";
+        auto archive_path = ::test::arj_dir() / "stored.arj";
         REQUIRE(std::filesystem::exists(archive_path));
 
         auto archive = arj_archive::open(archive_path);
@@ -161,7 +162,7 @@ TEST_SUITE("ArjArchive - Path Sanitization") {
 
 
 TEST_SUITE("ArjArchive - Corpus") {
-    const auto CORPUS_DIR = test::arj_dir();
+    const auto CORPUS_DIR = ::test::arj_dir();
 
     // Reference file for all ARJ corpus tests: testdata/LICENSE
     constexpr size_t LICENSE_SIZE = 11357;
@@ -180,7 +181,7 @@ TEST_SUITE("ArjArchive - Corpus") {
     }
 
     byte_vector read_reference_file() {
-        auto ref_path = test::testdata_dir() / "LICENSE";
+        auto ref_path = ::test::testdata_dir() / "LICENSE";
         std::ifstream file(ref_path, std::ios::binary);
         return byte_vector((std::istreambuf_iterator<char>(file)),
                           std::istreambuf_iterator<char>());
@@ -297,5 +298,70 @@ TEST_SUITE("ArjArchive - Corpus") {
         if (!result.has_value()) {
             CHECK(result.error().code() == error_code::InvalidChecksum);
         }
+    }
+}
+
+TEST_CASE("ARJ basic and extended headers keep their record bounds") {
+    std::ifstream file(::test::arj_dir() / "stored.arj", std::ios::binary);
+    byte_vector data(std::istreambuf_iterator<char>(file), {});
+    REQUIRE(data.size() > 120);
+    const auto ext = 8 + read_u16_le(data.data() + 2);
+    SUBCASE("Prefixed input keeps the signature error") {
+        data.insert(data.begin(), 0);
+        CHECK(arj_archive::open(data).error().code() == error_code::InvalidSignature);
+        return;
+    }
+    SUBCASE("Incomplete comment") { data[static_cast<size_t>(ext) - 5] = 'x'; }
+    SUBCASE("Short extension size") { data.resize(static_cast<size_t>(ext) + 1); }
+    SUBCASE("Cut member leaves a valid listing prefix") {
+        data.resize(static_cast<size_t>(ext) + 13);
+        auto arc = arj_archive::open(data);
+        REQUIRE(arc.has_value());
+        CHECK((*arc)->files().empty());
+        return;
+    }
+    SUBCASE("Two extensions") {
+        data.insert(data.begin() + ext, {1,0,42,0,0,0,0, 2,0,1,2,0,0,0,0});
+        SUBCASE("Cut CRC") { data.resize(static_cast<size_t>(ext) + 14); }
+        SUBCASE("Both complete") {
+            auto arc = arj_archive::open(data);
+            REQUIRE(arc.has_value());
+            REQUIRE((*arc)->files().size() == 1);
+            CHECK((*arc)->extract((*arc)->files().front()).has_value());
+            return;
+        }
+    }
+    auto arc = arj_archive::open(data);
+    REQUIRE_FALSE(arc.has_value());
+    CHECK(arc.error().code() == error_code::TruncatedArchive);
+}
+
+TEST_CASE("ARJ methods 1-4 reproduce LICENSE in tiny chunks") {
+    std::ifstream reference(::test::testdata_dir() / "LICENSE", std::ios::binary);
+    const byte_vector expected(std::istreambuf_iterator<char>(reference), {});
+    REQUIRE(expected.size() == 11357);
+    for (int method = 1; method <= 4; ++method) {
+        CAPTURE(method);
+        std::ifstream file(::test::arj_dir() / ("method" + std::to_string(method) + ".arj"), std::ios::binary);
+        const byte_vector data(std::istreambuf_iterator<char>(file), {});
+        const auto arc = arj_archive::open(data);
+        REQUIRE(arc.has_value());
+        REQUIRE((*arc)->files().size() == 1);
+        const auto& entry = (*arc)->files()[0];
+        const auto payload = byte_span(data).subspan(entry.folder_offset, entry.compressed_size);
+        lzh_decompressor lzh(lzh_format::LH6);
+        arj_method4_decompressor lz;
+        decompressor& decoder = method == 4 ? static_cast<decompressor&>(lz) : static_cast<decompressor&>(lzh);
+        for (size_t chunk : {1u, 3u, 64u, 16384u}) {
+            CAPTURE(chunk);
+            decoder.reset();
+            const auto bytes = crate::test::decompress_chunked(decoder, payload, chunk, 17);
+            REQUIRE(bytes.size() == expected.size());
+            CHECK(bytes == expected);
+        }
+        decoder.reset();
+        byte_vector out(expected.size());
+        const auto cut = decoder.decompress_some(payload.first(2), out, true);
+        CHECK((!cut || cut->finished()));
     }
 }

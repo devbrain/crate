@@ -1,3 +1,4 @@
+#include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/zip.hh>
 #include <crate/test_config.hh>
@@ -153,5 +154,114 @@ TEST_SUITE("ZipArchive - Error Handling") {
 
         auto result = (*archive)->extract(fake_entry);
         CHECK(!result.has_value());
+    }
+}
+
+TEST_SUITE("ZipArchive - record boundaries") {
+    using test::put_le;
+
+    TEST_CASE("End record and maximum comment") {
+        byte_vector data(22);
+        CHECK(zip_archive::open(data).error().code() == error_code::InvalidSignature);
+        put_le(data, 0, 0x06054b50);
+        CHECK(zip_archive::open(data).has_value());
+        put_le(data, 20, 65535, 2);
+        CHECK(zip_archive::open(data).error().code() == error_code::TruncatedArchive);
+        data.resize(65535 + 22, 'c');
+        CHECK(zip_archive::open(data).has_value());
+    }
+
+    TEST_CASE("ZIP64 directory and local record bounds") {
+        // Stored 'a' with CRC32 0xe8b7be43, followed by a ZIP64 end record.
+        constexpr size_t central = 32, end = central + 47, locator = end + 56, eocd = locator + 20;
+        byte_vector data(eocd + 22);
+        put_le(data, 0, 0x04034b50);
+        data[26] = 1;
+        data[30] = 'x';
+        data[31] = 'a';
+        put_le(data, central, 0x02014b50);
+        put_le(data, central + 16, 0xe8b7be43);
+        data[central + 20] = data[central + 24] = data[central + 28] = 1;
+        data[central + 46] = 'x';
+        put_le(data, end, 0x06064b50);
+        data[end + 4] = 44;
+        data[end + 24] = data[end + 32] = 1;
+        data[end + 40] = 47;
+        data[end + 48] = central;
+        put_le(data, locator, 0x07064b50);
+        data[locator + 8] = end;
+        put_le(data, eocd, 0x06054b50);
+        put_le(data, eocd + 10, 0xffff, 2);
+        put_le(data, eocd + 16, 0xffffffff);
+
+        SUBCASE("Missing locator") { data[locator] = 0; }
+        SUBCASE("Short ZIP64 end") { ++data[locator + 8]; }
+        SUBCASE("Cut fixed record") { data[end + 40] = 44; }
+        SUBCASE("Cut variable record") { data[central + 28] = 2; }
+        SUBCASE("64-bit offset outside file") { data[end + 53] = 1; }
+        SUBCASE("Extract") {
+            error_code expected{};
+            SUBCASE("Valid") {}
+            SUBCASE("Bad local signature") { data[0] = 0; expected = error_code::InvalidHeader; }
+            SUBCASE("Cut payload") { ++data[26]; expected = error_code::TruncatedArchive; }
+            SUBCASE("Wrong CRC") { data[31] = 'b'; expected = error_code::InvalidChecksum; }
+            auto arc = zip_archive::open(data);
+            REQUIRE(arc.has_value());
+            REQUIRE((*arc)->files().size() == 1);
+            const auto& entry = (*arc)->files().front();
+            CHECK(entry.name == "x");
+            const auto bytes = (*arc)->extract(entry);
+            if (expected == error_code{}) {
+                REQUIRE(bytes.has_value());
+                CHECK(*bytes == byte_vector{'a'});
+            } else {
+                REQUIRE_FALSE(bytes.has_value());
+                CHECK(bytes.error().code() == expected);
+            }
+            return;
+        }
+        auto arc = zip_archive::open(data);
+        REQUIRE_FALSE(arc.has_value());
+        CHECK(arc.error().code() == error_code::TruncatedArchive);
+    }
+
+    TEST_CASE("ZIP64 extra data cannot read into a second record") {
+        for (unsigned mask = 1; mask <= 7; ++mask) {
+            for (const bool cut : {false, true}) {
+                byte_vector data(30 + 47 + 8);
+                put_le(data, 0, 0x04034b50);
+                put_le(data, 30, 0x02014b50);
+                data[30 + 28] = 1;
+                data[76] = 'x';
+                data[77] = 9; // Unknown, zero-length field
+                data[81] = 1;
+                for (unsigned i = 0; i < 3; ++i) {
+                    if (!(mask & (1u << i))) continue;
+                    put_le(data, 30 + std::array<size_t, 3>{24, 20, 42}[i], 0xffffffff);
+                    data.resize(data.size() + 8);
+                }
+                data[83] = static_cast<u8>(data.size() - 85);
+                if (cut) data.pop_back();
+                data[60] = static_cast<u8>(data.size() - 77);
+                const auto second = data.size();
+                const auto eocd = second + 47;
+                data.resize(eocd + 22);
+                put_le(data, second, 0x02014b50);
+                data[second + 28] = 1;
+                data[second + 46] = 'y';
+                put_le(data, eocd, 0x06054b50);
+                data[eocd + 10] = 2;
+                put_le(data, eocd + 12, eocd - 30);
+                data[eocd + 16] = 30;
+                auto arc = zip_archive::open(data);
+                REQUIRE(arc.has_value());
+                const auto& entries = (*arc)->files();
+                REQUIRE(entries.size() == 2);
+                CHECK((*arc)->extract(entries[0]).has_value() == !cut);
+                CHECK(entries[1].name == "y");
+                REQUIRE((*arc)->extract(entries[1]).has_value());
+                CHECK((*arc)->extract(entries[1])->empty());
+            }
+        }
     }
 }

@@ -4,9 +4,8 @@
 namespace crate {
 
 void ace_lz_decompressor::init_state() {
-    state_ = state::READ_MAIN_TREE_HEADER;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    state_ = state::READ_TREE_HEADER;
+    reader_.reset();
 
     main_tree_.clear();
     len_tree_.clear();
@@ -15,7 +14,7 @@ void ace_lz_decompressor::init_state() {
     tree_num_widths_ = 0;
     tree_lower_width_ = 0;
     tree_upper_width_ = 0;
-    tree_width_index_ = 0;
+    length_tree_ = false;
     tree_width_widths_.clear();
     tree_widths_.clear();
 
@@ -37,62 +36,12 @@ void ace_lz_decompressor::set_dictionary_size(size_t size) {
     dic_size_ = std::min(std::max(size, MINDICSIZE), MAXDICSIZE);
 }
 
-bool ace_lz_decompressor::try_peek_bits(const byte*& ptr, const byte* end, int n, u32& out) {
-    // ACE uses big-endian bit reading with 32-bit word swapping
-    // Keep unconsumed bits at MSB of 64-bit buffer
-    auto n_unsigned = static_cast<unsigned>(n);
-    while (bits_left_ < n_unsigned) {
-        if (ptr + 4 <= end) {
-            // Read 32-bit word in little-endian
-            u32 word = static_cast<u32>(ptr[0]) |
-                      (static_cast<u32>(ptr[1]) << 8) |
-                      (static_cast<u32>(ptr[2]) << 16) |
-                      (static_cast<u32>(ptr[3]) << 24);
-            ptr += 4;
-            // Add word to LSB side of buffer (existing bits stay at MSB)
-            bit_buffer_ |= (static_cast<u64>(word) << (32 - bits_left_));
-            bits_left_ += 32;
-        } else if (ptr < end) {
-            // Read remaining bytes
-            u32 word = 0;
-            unsigned bytes_read = 0;
-            while (ptr < end && bytes_read < 4) {
-                word |= static_cast<u32>(*ptr++) << (bytes_read * 8);
-                bytes_read++;
-            }
-            bit_buffer_ |= (static_cast<u64>(word) << (32 - bits_left_));
-            bits_left_ += bytes_read * 8;
-        } else {
-            return false;
-        }
-    }
-
-    // Extract n bits from MSB
-    out = static_cast<u32>(bit_buffer_ >> (64 - n_unsigned));
-    return true;
-}
-
-bool ace_lz_decompressor::try_read_bits(const byte*& ptr, const byte* end, int n, u32& out) {
-    if (!try_peek_bits(ptr, end, n, out)) {
-        return false;
-    }
-    // Shift consumed bits out from MSB
-    bit_buffer_ <<= n;
-    bits_left_ -= static_cast<unsigned>(n);
-    return true;
-}
-
-void ace_lz_decompressor::remove_bits(int n) {
-    bit_buffer_ <<= n;
-    bits_left_ -= static_cast<unsigned>(n);
-}
-
 bool ace_lz_decompressor::try_read_huffman_symbol(
     const byte*& ptr, const byte* end,
     const huffman_tree& tree, u16& symbol
 ) {
     u32 code = 0;
-    if (!try_peek_bits(ptr, end, tree.max_width, code)) {
+    if (!reader_.try_peek_bits(ptr, end, static_cast<unsigned>(tree.max_width), code)) {
         return false;
     }
 
@@ -105,12 +54,11 @@ bool ace_lz_decompressor::try_read_huffman_symbol(
         return false;
     }
 
-    int bits_consumed = tree.widths[symbol];
-    remove_bits(bits_consumed);
+    reader_.remove_bits(tree.widths[symbol]);
     return true;
 }
 
-// Quicksort matching the batch decoder's exact implementation
+// Equal-width symbols must retain the tie-breaking order used by ACE.
 static void quicksort(std::vector<int>& keys, std::vector<int>& values, int left, int right) {
     if (left >= right)
         return;
@@ -278,196 +226,70 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
         }
 
         switch (state_) {
-            case state::READ_MAIN_TREE_HEADER: {
-                u32 num_widths = 0, lower_width = 0, upper_width = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, num_widths)) {
-                    if (input_finished) {
-                        state_ = state::DONE;
-                        return finalize(decode_status::done);
-                    }
-                    return finalize(decode_status::needs_more_input);
-                }
-                if (!try_read_bits(in_ptr, in_end, 4, lower_width)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-                if (!try_read_bits(in_ptr, in_end, 4, upper_width)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-
-                tree_num_widths_ = static_cast<int>(num_widths) + 1;
-                if (tree_num_widths_ > NUMMAINCODES + 1) {
-                    tree_num_widths_ = NUMMAINCODES + 1;
-                }
-                tree_lower_width_ = static_cast<int>(lower_width);
-                tree_upper_width_ = static_cast<int>(upper_width);
+            case state::READ_TREE_HEADER: {
+                // Both trees have a 9/4/4-bit header. Consume it atomically.
+                u32 header = 0;
+                if (!reader_.try_read_bits(in_ptr, in_end, 17, header)) goto short_input;
+                const int limit = length_tree_ ? NUMLENCODES : NUMMAINCODES;
+                tree_num_widths_ = std::min(static_cast<int>(header >> 8), limit) + 1;
+                tree_lower_width_ = static_cast<int>((header >> 4) & 15);
+                tree_upper_width_ = static_cast<int>(header & 15);
                 tree_width_widths_.clear();
-                tree_width_index_ = 0;
-                state_ = state::READ_MAIN_TREE_WIDTH_WIDTHS;
+                state_ = state::READ_WIDTH_WIDTHS;
                 break;
             }
 
-            case state::READ_MAIN_TREE_WIDTH_WIDTHS: {
-                while (tree_width_index_ < tree_upper_width_ + 1) {
-                    u32 ww = 0;
-                    if (!try_read_bits(in_ptr, in_end, WIDTHWIDTHBITS, ww)) {
-                        return finalize(decode_status::needs_more_input);
-                    }
-                    tree_width_widths_.push_back(static_cast<u8>(ww));
-                    tree_width_index_++;
+            case state::READ_WIDTH_WIDTHS: {
+                while (tree_width_widths_.size() <= static_cast<size_t>(tree_upper_width_)) {
+                    u32 width = 0;
+                    if (!reader_.try_read_bits(in_ptr, in_end, WIDTHWIDTHBITS, width)) goto short_input;
+                    tree_width_widths_.push_back(static_cast<u8>(width));
                 }
-                state_ = state::BUILD_MAIN_WIDTH_TREE;
-                break;
-            }
-
-            case state::BUILD_MAIN_WIDTH_TREE: {
                 auto r = build_huffman_tree(tree_width_widths_, MAXWIDTHWIDTH, width_tree_);
                 if (!r) return crate::make_unexpected(r.error());
                 tree_widths_.clear();
-                state_ = state::READ_MAIN_TREE_WIDTHS;
+                state_ = state::READ_TREE_WIDTHS;
                 break;
             }
 
-            case state::READ_MAIN_TREE_WIDTHS: {
-                while (static_cast<int>(tree_widths_.size()) < tree_num_widths_) {
+            case state::READ_ZERO_RUN: {
+                // The run symbol was already consumed, even if its operand
+                // starts in the next input word.
+                u32 extra = 0;
+                if (!reader_.try_read_bits(in_ptr, in_end, 4, extra)) goto short_input;
+                const auto left = static_cast<size_t>(tree_num_widths_) - tree_widths_.size();
+                tree_widths_.insert(tree_widths_.end(), std::min<size_t>(extra + 4, left), 0);
+                state_ = state::READ_TREE_WIDTHS;
+                break;
+            }
+
+            case state::READ_TREE_WIDTHS: {
+                if (tree_widths_.size() < static_cast<size_t>(tree_num_widths_)) {
                     u16 symbol = 0;
-                    if (!try_read_huffman_symbol(in_ptr, in_end, width_tree_, symbol)) {
-                        return finalize(decode_status::needs_more_input);
-                    }
-
-                    if (static_cast<int>(symbol) < tree_upper_width_) {
-                        tree_widths_.push_back(static_cast<u8>(symbol));
-                    } else {
-                        // Run-length encoding of zeros
-                        u32 extra = 0;
-                        if (!try_read_bits(in_ptr, in_end, 4, extra)) {
-                            return finalize(decode_status::needs_more_input);
-                        }
-                        int repeat = static_cast<int>(extra) + 4;
-                        repeat = std::min(repeat, tree_num_widths_ - static_cast<int>(tree_widths_.size()));
-                        for (int i = 0; i < repeat; i++) {
-                            tree_widths_.push_back(0);
-                        }
-                    }
+                    if (!try_read_huffman_symbol(in_ptr, in_end, width_tree_, symbol)) goto short_input;
+                    if (symbol < tree_upper_width_) tree_widths_.push_back(static_cast<u8>(symbol));
+                    else state_ = state::READ_ZERO_RUN;
+                    break;
                 }
-                state_ = state::BUILD_MAIN_TREE;
-                break;
-            }
-
-            case state::BUILD_MAIN_TREE: {
-                // Delta decode widths
                 if (tree_upper_width_ > 0) {
-                    for (size_t i = 1; i < tree_widths_.size(); i++) {
+                    for (size_t i = 1; i < tree_widths_.size(); ++i) {
                         tree_widths_[i] = static_cast<u8>((tree_widths_[i] + tree_widths_[i - 1]) % tree_upper_width_);
                     }
                 }
-                // Add lower_width offset
                 for (auto& w : tree_widths_) {
-                    if (w > 0) {
-                        w = static_cast<u8>(w + tree_lower_width_);
-                    }
+                    if (w > 0) w = static_cast<u8>(w + tree_lower_width_);
                 }
-                // Don't pad - use the exact number of widths read
-                auto r = build_huffman_tree(tree_widths_, MAXCODEWIDTH, main_tree_);
+                auto r = build_huffman_tree(tree_widths_, MAXCODEWIDTH, length_tree_ ? len_tree_ : main_tree_);
                 if (!r) return crate::make_unexpected(r.error());
-                state_ = state::READ_LEN_TREE_HEADER;
-                break;
-            }
-
-            case state::READ_LEN_TREE_HEADER: {
-                u32 num_widths = 0, lower_width = 0, upper_width = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, num_widths)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-                if (!try_read_bits(in_ptr, in_end, 4, lower_width)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-                if (!try_read_bits(in_ptr, in_end, 4, upper_width)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-
-                tree_num_widths_ = static_cast<int>(num_widths) + 1;
-                if (tree_num_widths_ > NUMLENCODES + 1) {
-                    tree_num_widths_ = NUMLENCODES + 1;
-                }
-                tree_lower_width_ = static_cast<int>(lower_width);
-                tree_upper_width_ = static_cast<int>(upper_width);
-                tree_width_widths_.clear();
-                tree_width_index_ = 0;
-                state_ = state::READ_LEN_TREE_WIDTH_WIDTHS;
-                break;
-            }
-
-            case state::READ_LEN_TREE_WIDTH_WIDTHS: {
-                while (tree_width_index_ < tree_upper_width_ + 1) {
-                    u32 ww = 0;
-                    if (!try_read_bits(in_ptr, in_end, WIDTHWIDTHBITS, ww)) {
-                        return finalize(decode_status::needs_more_input);
-                    }
-                    tree_width_widths_.push_back(static_cast<u8>(ww));
-                    tree_width_index_++;
-                }
-                state_ = state::BUILD_LEN_WIDTH_TREE;
-                break;
-            }
-
-            case state::BUILD_LEN_WIDTH_TREE: {
-                auto r = build_huffman_tree(tree_width_widths_, MAXWIDTHWIDTH, width_tree_);
-                if (!r) return crate::make_unexpected(r.error());
-                tree_widths_.clear();
-                state_ = state::READ_LEN_TREE_WIDTHS;
-                break;
-            }
-
-            case state::READ_LEN_TREE_WIDTHS: {
-                while (static_cast<int>(tree_widths_.size()) < tree_num_widths_) {
-                    u16 symbol = 0;
-                    if (!try_read_huffman_symbol(in_ptr, in_end, width_tree_, symbol)) {
-                        return finalize(decode_status::needs_more_input);
-                    }
-
-                    if (static_cast<int>(symbol) < tree_upper_width_) {
-                        tree_widths_.push_back(static_cast<u8>(symbol));
-                    } else {
-                        // Run-length encoding of zeros
-                        u32 extra = 0;
-                        if (!try_read_bits(in_ptr, in_end, 4, extra)) {
-                            return finalize(decode_status::needs_more_input);
-                        }
-                        int repeat = static_cast<int>(extra) + 4;
-                        repeat = std::min(repeat, tree_num_widths_ - static_cast<int>(tree_widths_.size()));
-                        for (int i = 0; i < repeat; i++) {
-                            tree_widths_.push_back(0);
-                        }
-                    }
-                }
-                state_ = state::BUILD_LEN_TREE;
-                break;
-            }
-
-            case state::BUILD_LEN_TREE: {
-                // Delta decode widths
-                if (tree_upper_width_ > 0) {
-                    for (size_t i = 1; i < tree_widths_.size(); i++) {
-                        tree_widths_[i] = static_cast<u8>((tree_widths_[i] + tree_widths_[i - 1]) % tree_upper_width_);
-                    }
-                }
-                // Add lower_width offset
-                for (auto& w : tree_widths_) {
-                    if (w > 0) {
-                        w = static_cast<u8>(w + tree_lower_width_);
-                    }
-                }
-                // Don't pad - use the exact number of widths read
-                auto r = build_huffman_tree(tree_widths_, MAXCODEWIDTH, len_tree_);
-                if (!r) return crate::make_unexpected(r.error());
-                state_ = state::READ_SYMS_COUNT;
+                state_ = length_tree_ ? state::READ_SYMS_COUNT : state::READ_TREE_HEADER;
+                length_tree_ = !length_tree_;
                 break;
             }
 
             case state::READ_SYMS_COUNT: {
                 u32 count = 0;
-                if (!try_read_bits(in_ptr, in_end, 15, count)) {
-                    return finalize(decode_status::needs_more_input);
+                if (!reader_.try_read_bits(in_ptr, in_end, 15, count)) {
+                    goto short_input;
                 }
                 syms_to_read_ = static_cast<int>(count);
                 state_ = state::READ_MAIN_SYMBOL;
@@ -477,17 +299,13 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_MAIN_SYMBOL: {
                 // Check if we need to re-read trees
                 if (syms_to_read_ == 0) {
-                    state_ = state::READ_MAIN_TREE_HEADER;
+                    state_ = state::READ_TREE_HEADER;
                     break;
                 }
 
                 u16 symbol = 0;
                 if (!try_read_huffman_symbol(in_ptr, in_end, main_tree_, symbol)) {
-                    if (input_finished) {
-                        state_ = state::DONE;
-                        return finalize(decode_status::done);
-                    }
-                    return finalize(decode_status::needs_more_input);
+                    goto short_input;
                 }
                 syms_to_read_--;
                 current_symbol_ = symbol;
@@ -522,7 +340,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_LEN_SYMBOL_HIST: {
                 u16 len_sym = 0;
                 if (!try_read_huffman_symbol(in_ptr, in_end, len_tree_, len_sym)) {
-                    return finalize(decode_status::needs_more_input);
+                    goto short_input;
                 }
 
                 int offset = current_symbol_ & 0x03;
@@ -554,8 +372,8 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
                     dist_val = static_cast<u32>(dist_bits);
                 } else {
                     u32 extra = 0;
-                    if (!try_read_bits(in_ptr, in_end, dist_bits - 1, extra)) {
-                        return finalize(decode_status::needs_more_input);
+                    if (!reader_.try_read_bits(in_ptr, in_end, static_cast<unsigned>(dist_bits - 1), extra)) {
+                        goto short_input;
                     }
                     dist_val = extra + (1u << (dist_bits - 1));
                 }
@@ -574,7 +392,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_LEN_SYMBOL_NEW: {
                 u16 len_sym = 0;
                 if (!try_read_huffman_symbol(in_ptr, in_end, len_tree_, len_sym)) {
-                    return finalize(decode_status::needs_more_input);
+                    goto short_input;
                 }
 
                 copy_len_ = len_sym;
@@ -614,8 +432,8 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_MODE_TYPE: {
                 u32 mode = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, mode)) {
-                    return finalize(decode_status::needs_more_input);
+                if (!reader_.try_read_bits(in_ptr, in_end, 8, mode)) {
+                    goto short_input;
                 }
                 if (mode == 1) {
                     state_ = state::READ_MODE_DELTA;
@@ -628,13 +446,8 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             }
 
             case state::READ_MODE_DELTA: {
-                u32 delta_dist = 0, delta_len = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, delta_dist)) {
-                    return finalize(decode_status::needs_more_input);
-                }
-                if (!try_read_bits(in_ptr, in_end, 17, delta_len)) {
-                    return finalize(decode_status::needs_more_input);
-                }
+                u32 delta = 0;
+                if (!reader_.try_read_bits(in_ptr, in_end, 25, delta)) goto short_input;
                 // Ignore mode info, continue with LZ77
                 state_ = state::READ_MAIN_SYMBOL;
                 break;
@@ -642,8 +455,8 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_MODE_EXE: {
                 u32 exe_mode = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, exe_mode)) {
-                    return finalize(decode_status::needs_more_input);
+                if (!reader_.try_read_bits(in_ptr, in_end, 8, exe_mode)) {
+                    goto short_input;
                 }
                 // Ignore mode info, continue with LZ77
                 state_ = state::READ_MAIN_SYMBOL;
@@ -656,6 +469,10 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
     }
 
     return finalize(decode_status::done);
+
+short_input:
+    if (input_finished) return crate::make_unexpected(error{error_code::InputBufferUnderflow});
+    return finalize(decode_status::needs_more_input);
 }
 
 }  // namespace crate

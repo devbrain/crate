@@ -1,4 +1,5 @@
 #include <doctest/doctest.h>
+#include <crate/core/bit_reader.hh>
 #include <crate/core/bitstream.hh>
 #include <array>
 
@@ -123,4 +124,30 @@ TEST_SUITE("BitstreamReader") {
         CHECK(val.has_value());
         CHECK(val.value() == 0x12345678);
     }
+}
+
+TEST_CASE("A word split across chunks keeps the first byte") {
+    bstream::incremental_bit_reader<16> reader;
+    const u8 bytes[]{0x34, 0x12};
+    const u8* cursor = bytes;
+    u32 value = 0;
+    CHECK_FALSE(reader.try_read_bits(cursor, bytes + 1, 8, value));
+    CHECK(reader.try_read_bits(cursor, bytes + 2, 8, value));
+    CHECK(value == 0x12);
+}
+
+TEST_CASE("Byte alignment keeps complete prefetched bytes and rejects wide fields") {
+    const std::array<u8, 4> data{0xa5, 0x12, 0x34, 0x56};
+    msb_bitstream reader(data);
+    CHECK(reader.peek_bits(32).value() == 0xa5123456);
+    CHECK(reader.byte_position() == 4);
+    CHECK(reader.peek_bits(33).error().code() == error_code::InvalidBlockType);
+    CHECK(reader.read_bits(33).error().code() == error_code::InvalidBlockType);
+    CHECK(reader.read_bits(3).value() == 5);
+    reader.align_to_byte();
+    CHECK(reader.remaining_bytes() == 3);
+    CHECK(reader.read_byte().value() == 0x12);
+    CHECK(reader.read_bits(17).error().code() == error_code::InputBufferUnderflow);
+    CHECK(reader.read_bits(16).value() == 0x3456);
+    CHECK(reader.at_end());
 }

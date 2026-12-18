@@ -1,5 +1,5 @@
 #include <crate/core/system.hh>
-#include <array>
+#include <bstream/stream_copier.hh>
 
 namespace crate {
 
@@ -19,13 +19,7 @@ result_t<byte_vector> read_stream(std::istream& is) {
     // Clear any failbit/eofbit set by tellg/seekg (e.g. on non-seekable streams)
     is.clear();
 
-    std::array<char, 64 * 1024> tmp{};
-    while (is.read(tmp.data(), static_cast<std::streamsize>(tmp.size())) || is.gcount() > 0) {
-        auto n = static_cast<size_t>(is.gcount());
-        buf.insert(buf.end(),
-                   reinterpret_cast<const byte*>(tmp.data()),
-                   reinterpret_cast<const byte*>(tmp.data()) + n);
-    }
+    bstream::stream_copier::copy_to_vector(is, buf);
 
     if (is.bad()) {
         return crate::make_unexpected(error{error_code::ReadError, "Failed to read from stream"});

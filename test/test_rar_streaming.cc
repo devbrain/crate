@@ -301,3 +301,54 @@ TEST_SUITE("RAR Streaming - Chunked Input Tests") {
         CHECK(extracted == test_content);
     }
 }
+
+TEST_CASE("RAR 1.5 preserves partial lookahead on reuse") {
+    const byte_vector input(12, 0);
+    rar_15_decompressor decoder;
+    const auto expected = crate::test::decompress_chunked(decoder, input, input.size(), 128);
+    REQUIRE_FALSE(expected.empty());
+    for (size_t n : {1u, 3u, 5u}) {
+        decoder.reset();
+        CHECK(crate::test::decompress_chunked(decoder, input, n, 1) == expected);
+    }
+}
+
+TEST_CASE("RAR 2.9 cannot infer a mode from a temporary empty input") {
+    rar_29_decompressor decoder;
+    byte_vector output(8);
+    const auto empty = decoder.decompress_some({}, output, false);
+    REQUIRE(empty.has_value());
+    CHECK(empty->status == decode_status::needs_more_input);
+    CHECK(empty->bytes_written == 0);
+    const byte_vector ppm{0x80};
+    const auto mode = decoder.decompress_some(ppm, output, false);
+    REQUIRE(mode.has_value());
+    CHECK(mode->status == decode_status::needs_more_input);
+    CHECK(mode->bytes_read == 1);
+    CHECK(mode->bytes_written == 0);
+    decoder.reset();
+    const auto final = decoder.decompress_some({}, output, true);
+    REQUIRE(final.has_value());
+    CHECK(final->finished());
+}
+
+TEST_CASE("RAR 5 waits for real header bytes before applying block padding") {
+    // One-byte final block with one valid bit. No tables have been supplied.
+    const byte_vector header{0x40, 0x1b, 1};
+    byte_vector output(8);
+    for (size_t i = 1; i < header.size(); ++i) {
+        rar5_decompressor decoder;
+        const auto prefix = byte_span(header).first(i);
+        const auto partial = decoder.decompress_some(prefix, output, false);
+        REQUIRE(partial.has_value());
+        CHECK(partial->status == decode_status::needs_more_input);
+        CHECK(partial->bytes_read == i);
+        const auto complete = decoder.decompress_some(byte_span(header).subspan(i), output, true);
+        REQUIRE_FALSE(complete.has_value());
+        CHECK(complete.error().code() == error_code::InvalidHuffmanTable);
+        decoder.reset();
+        const auto cut = decoder.decompress_some(prefix, output, true);
+        REQUIRE_FALSE(cut.has_value());
+        CHECK(cut.error().code() == error_code::InputBufferUnderflow);
+    }
+}

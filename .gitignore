@@ -1,5 +1,8 @@
 # Documentation
 docs/
+!/docs/
+/docs/*
+!/docs/BSTREAM.md
 
 # Local tooling and cache
 .cache/

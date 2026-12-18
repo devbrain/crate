@@ -1,8 +1,9 @@
+#include <bstream/span_reader.hh>
 #include <crate/formats/zoo.hh>
 #include <crate/core/crc.hh>
 #include <crate/compression/lzh.hh>
 #include <crate/compression/zoo_lzw.hh>
-#include <array>
+#include <unordered_set>
 #include <cstring>
 #include <utility>
 
@@ -181,81 +182,30 @@ namespace crate {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Not a ZOO archive"});
         }
 
-        // Read header
-        size_t pos = zoo::HEADER_TEXT_SIZE;
-
-        u32 tag = read_u32_le(m_pimpl->data_.data() + pos);
-        if (tag != zoo::ZOO_TAG) {
+        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        reader.skip(zoo::HEADER_TEXT_SIZE);
+        if (reader.read<u32>() != zoo::ZOO_TAG) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Invalid ZOO tag"});
         }
-        pos += 4;
+        auto& header = m_pimpl->header_;
+        reader >> header.zoo_start >> header.zoo_minus >> header.major_ver >> header.minor_ver;
+        reader >> header.cmt_pos >> header.cmt_len >> header.vdata;
 
-        m_pimpl->header_.zoo_start = read_u32_le(m_pimpl->data_.data() + pos);
-        pos += 4;
-        m_pimpl->header_.zoo_minus = read_u32_le(m_pimpl->data_.data() + pos);
-        pos += 4;
-        m_pimpl->header_.major_ver = m_pimpl->data_[pos++];
-        m_pimpl->header_.minor_ver = m_pimpl->data_[pos++];
-        m_pimpl->header_.cmt_pos = read_u32_le(m_pimpl->data_.data() + pos);
-        pos += 4;
-        m_pimpl->header_.cmt_len = read_u32_le(m_pimpl->data_.data() + pos);
-        pos += 4;
-        m_pimpl->header_.vdata = read_u32_le(m_pimpl->data_.data() + pos);
-
-        // Navigate to first directory entry
-        pos = m_pimpl->header_.zoo_start;
-
-        while (pos + zoo::DIRENT_SIZE <= m_pimpl->data_.size()) {
-            // Read directory entry
-            tag = read_u32_le(m_pimpl->data_.data() + pos);
-            if (tag != zoo::ZOO_TAG) break;
-            pos += 4;
-
-            pos++; // dir_type (skip)
-
+        std::unordered_set<u32> visited;
+        u32 pos = header.zoo_start;
+        while (pos <= m_pimpl->data_.size() && zoo::DIRENT_SIZE <= m_pimpl->data_.size() - pos) {
+            if (!visited.insert(pos).second) break;
+            reader.seek(pos);
+            auto record = reader.subreader(zoo::DIRENT_SIZE);
+            if (record.read<u32>() != zoo::ZOO_TAG) break;
+            record.skip(1); // Directory type
             zoo::dir_entry entry;
-            entry.method = m_pimpl->data_[pos++];
-            entry.next = read_u32_le(m_pimpl->data_.data() + pos);
-            pos += 4;
-            entry.offset = read_u32_le(m_pimpl->data_.data() + pos);
-            pos += 4;
-
-            u32 datetime = read_u32_le(m_pimpl->data_.data() + pos);
-            entry.datetime.date = static_cast <u16>(datetime & 0xFFFF);
-            entry.datetime.time = static_cast <u16>((datetime >> 16) & 0xFFFF);
-            pos += 4;
-
-            entry.crc16 = read_u16_le(m_pimpl->data_.data() + pos);
-            pos += 2;
-            entry.original_size = read_u32_le(m_pimpl->data_.data() + pos);
-            pos += 4;
-            entry.compressed_size = read_u32_le(m_pimpl->data_.data() + pos);
-            pos += 4;
-
-            u8 major_ver = m_pimpl->data_[pos++];
-            u8 minor_ver = m_pimpl->data_[pos++];
-            (void)major_ver;
-            (void)minor_ver;
-
-            u8 deleted = m_pimpl->data_[pos++];
-            entry.deleted = (deleted != 0);
-            pos++; // struc
-
-            pos += 4; // comment
-            pos += 2; // cmt_size
-
-            // Read filename (13 bytes, null-terminated)
-            std::string filename;
-            size_t name_start = pos;
-            while (pos < m_pimpl->data_.size() && pos < name_start + zoo::FNAMESIZE && m_pimpl->data_[pos] != 0) {
-                filename += static_cast <char>(m_pimpl->data_[pos]);
-                pos++;
-            }
-            pos = name_start + zoo::FNAMESIZE;
-            entry.filename = filename;
-
-            // Skip variable part
-            pos += 8; // var_dir_len, tz, dir_crc, namlen, dirlen
+            record >> entry.method >> entry.next >> entry.offset >> entry.datetime.date >> entry.datetime.time;
+            record >> entry.crc16 >> entry.original_size >> entry.compressed_size;
+            record.skip(2); // Version
+            entry.deleted = record.read<u8>() != 0;
+            record.skip(7); // Structure and comment fields
+            entry.filename = record.read_fixed_string(zoo::FNAMESIZE);
 
             if (!entry.deleted) {
                 file_entry file_entry;

@@ -1,3 +1,4 @@
+#include <crate/compression/lzh.hh>
 #include <doctest/doctest.h>
 #include <crate/core/huffman.hh>
 #include <array>
@@ -98,4 +99,69 @@ TEST_SUITE("HuffmanDecoder") {
         CHECK_FALSE(result.has_value());
         CHECK(result.error().code() == error_code::InvalidHuffmanTable);
     }
+}
+
+TEST_CASE("LZH retries incomplete codes without losing a prefix") {
+    lzh_huffman_tree tree;
+    REQUIRE(tree.build_from_lengths({1, 2, 2}));
+    const u8 bytes[]{0x01, 0x80};
+    const byte* ptr = bytes;
+    msb_reader source;
+    bit_lookahead reader{source, ptr, bytes + 1};
+    u32 bits = 0;
+    REQUIRE(source.try_read_bits(ptr, reader.end, 6, bits));
+    u16 symbol = 99;
+    REQUIRE(tree.try_decode(reader, symbol).value());
+    CHECK(symbol == 0);
+    for (int i = 0; i < 2; ++i) {
+        CHECK_FALSE(tree.try_decode(reader, symbol).value());
+        CHECK(source.bits_in_buffer() == 1);
+    }
+    reader.end = bytes + 2;
+    REQUIRE(tree.try_decode(reader, symbol).value());
+    CHECK(symbol == 2);
+    REQUIRE(tree.build_from_lengths({2}));
+    const u8 invalid[]{0xff};
+    ptr = invalid;
+    reader.end = invalid + 1;
+    source.reset();
+    auto result = tree.try_decode(reader, symbol);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code() == error_code::InvalidHuffmanTable);
+    CHECK(source.bits_in_buffer() == 8);
+}
+
+TEST_CASE("MSB and LSB Huffman lookup preserves a partial overflow code") {
+    const auto check = []<bool msb>() {
+        huffman_decoder<4, 2> tree;
+        const std::array<u8,4> lengths{1,2,3,3};
+        if constexpr (msb) REQUIRE(tree.build_msb(lengths).has_value());
+        else REQUIRE(tree.build(lengths).has_value());
+        std::conditional_t<msb, msb_reader, lsb_reader> source;
+        const u8 data[]{msb ? u8{3} : u8{192}, 0};
+        const byte* cursor = data;
+        bit_lookahead reader{source, cursor, data + 1};
+        u16 symbol = 99;
+        auto decode = [&] {
+            if constexpr (msb) return tree.try_decode_msb(reader, symbol);
+            else return tree.try_decode_lsb(reader, symbol);
+        };
+        u32 bits = 0;
+        REQUIRE(source.try_read_bits(cursor, reader.end, 5, bits));
+        REQUIRE(decode().value()); // Short code 0
+        CHECK(symbol == 0);
+        for (int i = 0; i < 2; ++i) {
+            CHECK_FALSE(decode().value());
+            CHECK(source.bits_in_buffer() == 2);
+        }
+        reader.end = data + 2;
+        REQUIRE(decode().value()); // 110
+        CHECK(symbol == 2);
+        CHECK(source.bits_in_buffer() == 7);
+        reader.remove_bits(6);
+        REQUIRE(decode().value()); // One actual bit remains
+        CHECK_FALSE(decode().value());
+    };
+    check.operator()<false>();
+    check.operator()<true>();
 }

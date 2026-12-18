@@ -78,12 +78,9 @@ int lha_new_decompressor::huffman_tree::read(Reader& reader) {
     }
 
     size_t node = 0;
-    while (true) {
+    for (unsigned depth = 1; depth <= 16; ++depth) {
         u32 bit = 0;
-        if (!reader.try_peek_bits(1, bit)) {
-            return -1;  // Need more input
-        }
-        reader.remove_bits(1);
+        if (!reader.try_peek_bits(depth, bit)) return -1;
 
         size_t child_idx = node + (bit & 1);
         if (child_idx >= tree.size()) {
@@ -92,6 +89,7 @@ int lha_new_decompressor::huffman_tree::read(Reader& reader) {
 
         u16 child = tree[child_idx];
         if (child & LEAF) {
+            reader.remove_bits(depth);
             return child & ~LEAF;
         }
 
@@ -100,6 +98,7 @@ int lha_new_decompressor::huffman_tree::read(Reader& reader) {
             return -2;  // Error
         }
     }
+    return -2;
 }
 
 lha_new_decompressor::lha_new_decompressor(unsigned window_bits, unsigned offset_bits)
@@ -118,8 +117,7 @@ void lha_new_decompressor::init_state() {
     std::fill(ringbuf_.begin(), ringbuf_.end(), ' ');
     ringbuf_pos_ = 0;
 
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
 
     state_ = state::READ_BLOCK_SIZE;
     block_remaining_ = 0;
@@ -143,42 +141,10 @@ void lha_new_decompressor::init_state() {
     offset_tree_ = huffman_tree{};
 }
 
-bool lha_new_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (n == 0) {
-        out = 0;
-        return true;
-    }
-
-    // Fill bit buffer (MSB first, same as batch decoder)
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ |= static_cast<u32>(*ptr++) << (24 - bits_left_);
-        bits_left_ += 8;
-    }
-
-    out = bit_buffer_ >> (32 - n);
-    return true;
-}
-
-bool lha_new_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (!try_peek_bits(ptr, end, n, out)) {
-        return false;
-    }
-    remove_bits(n);
-    return true;
-}
-
-void lha_new_decompressor::remove_bits(unsigned n) {
-    bit_buffer_ <<= n;
-    bits_left_ -= n;
-}
-
 bool lha_new_decompressor::try_read_length_value(const byte*& ptr, const byte* end) {
     if (!in_length_ext_) {
         u32 len = 0;
-        if (!try_read_bits(ptr, end, 3, len)) {
+        if (!reader_.try_read_bits(ptr, end, 3, len)) {
             return false;
         }
         code_length_value_ = len;
@@ -190,7 +156,7 @@ bool lha_new_decompressor::try_read_length_value(const byte*& ptr, const byte* e
     if (in_length_ext_) {
         while (true) {
             u32 bit = 0;
-            if (!try_read_bits(ptr, end, 1, bit)) {
+            if (!reader_.try_read_bits(ptr, end, 1, bit)) {
                 return false;
             }
             if (bit == 0) {
@@ -226,25 +192,13 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
     };
 
     // Bit reader wrapper for Huffman tree
-    struct bit_reader {
-        lha_new_decompressor& owner;
-        const byte*& ptr;
-        const byte* end;
-
-        bool try_peek_bits(unsigned n, u32& out) {
-            return owner.try_peek_bits(ptr, end, n, out);
-        }
-        void remove_bits(unsigned n) {
-            owner.remove_bits(n);
-        }
-    };
-    bit_reader reader{*this, in_ptr, in_end};
+    bit_lookahead reader{reader_, in_ptr, in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_BLOCK_SIZE: {
                 u32 len = 0;
-                if (!try_read_bits(in_ptr, in_end, 16, len)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 16, len)) {
                     if (input_finished && bytes_written() > 0) {
                         state_ = state::DONE;
                         return stream_result::done(bytes_read(), bytes_written());
@@ -268,7 +222,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_TEMP_NCODES: {
                 u32 n = 0;
-                if (!try_read_bits(in_ptr, in_end, 5, n)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, n)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 tree_ncodes_ = n;
@@ -286,7 +240,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_TEMP_SINGLE: {
                 u32 code = 0;
-                if (!try_read_bits(in_ptr, in_end, 5, code)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, code)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 temp_tree_.set_single(static_cast<u16>(code));
@@ -322,7 +276,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_TEMP_SKIP: {
                 u32 skip = 0;
-                if (!try_read_bits(in_ptr, in_end, 2, skip)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 2, skip)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 // Skip positions (leave as 0)
@@ -345,7 +299,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_CODE_NCODES: {
                 u32 n = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, n)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 9, n)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 tree_ncodes_ = n;
@@ -362,7 +316,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_CODE_SINGLE: {
                 u32 code = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, code)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 9, code)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 code_tree_.set_single(static_cast<u16>(code));
@@ -402,13 +356,13 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
                     skip_count = 1;
                 } else if (skip_code_ == 1) {
                     u32 extra = 0;
-                    if (!try_read_bits(in_ptr, in_end, 4, extra)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 4, extra)) {
                         return stream_result::need_input(bytes_read(), bytes_written());
                     }
                     skip_count = extra + 3;
                 } else {
                     u32 extra = 0;
-                    if (!try_read_bits(in_ptr, in_end, 9, extra)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 9, extra)) {
                         return stream_result::need_input(bytes_read(), bytes_written());
                     }
                     skip_count = extra + 20;
@@ -431,7 +385,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_OFF_NCODES: {
                 u32 n = 0;
-                if (!try_read_bits(in_ptr, in_end, offset_bits_, n)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, offset_bits_, n)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 tree_ncodes_ = n;
@@ -449,7 +403,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_OFF_SINGLE: {
                 u32 code = 0;
-                if (!try_read_bits(in_ptr, in_end, offset_bits_, code)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, offset_bits_, code)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 offset_tree_.set_single(static_cast<u16>(code));
@@ -550,7 +504,7 @@ result_t<stream_result> lha_new_decompressor::decompress_some(
 
             case state::READ_OFFSET_EXTRA: {
                 u32 extra = 0;
-                if (!try_read_bits(in_ptr, in_end, offset_bits_value_, extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, offset_bits_value_, extra)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 size_t offset = (1u << offset_bits_value_) + extra;

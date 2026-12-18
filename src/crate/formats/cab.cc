@@ -4,6 +4,7 @@
 #include <crate/compression/mszip.hh>
 #include <crate/compression/lzx.hh>
 #include <crate/compression/quantum.hh>
+#include <bstream/span_reader.hh>
 #include <algorithm>
 #include <cstring>
 
@@ -17,9 +18,6 @@ namespace {
     namespace cab {
         constexpr u8 SIGNATURE[] = {'M', 'S', 'C', 'F'};
         constexpr size_t HEADER_SIZE = 36;
-        constexpr size_t FOLDER_SIZE = 8;
-        constexpr size_t FILE_HEADER_SIZE = 16;
-        constexpr size_t DATA_HEADER_SIZE = 8;
 
         // Header flags
         enum flags : u16 {
@@ -47,12 +45,6 @@ namespace {
             u32 data_offset = 0;
             u16 num_blocks = 0;
             u16 comp_type = 0;
-        };
-
-        struct data_block {
-            u32 checksum = 0;
-            u16 compressed_size = 0;
-            u16 uncompressed_size = 0;
         };
     }
 
@@ -139,174 +131,111 @@ namespace {
         return result;
     }
 
-    void_result_t cab_archive::parse() {
+    void_result_t cab_archive::parse() try {
         auto result = parse_header();
-        if (!result) return crate::make_unexpected(result.error());
+        if (!result) return result;
 
         result = parse_folders();
-        if (!result) return crate::make_unexpected(result.error());
+        if (!result) return result;
 
-        result = parse_files();
-        if (!result) return crate::make_unexpected(result.error());
-
-        return {};
+        return parse_files();
+    } catch (const bstream::eof_error&) {
+        return crate::make_unexpected(error{error_code::TruncatedArchive});
     }
 
     void_result_t cab_archive::parse_header() {
-        // Check signature first (only need 4 bytes)
-        if (pimpl_->data_.size() < 4 || std::memcmp(pimpl_->data_.data(), cab::SIGNATURE, 4) != 0) {
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        if (reader.remaining() < sizeof(cab::SIGNATURE) ||
+            std::memcmp(reader.current_ptr(), cab::SIGNATURE, sizeof(cab::SIGNATURE)) != 0) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Not a valid CAB file"});
         }
 
-        if (pimpl_->data_.size() < cab::HEADER_SIZE) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
+        auto& header = pimpl_->header_;
+        reader.skip(8); // Signature and first reserved field
+        reader >> header.cabinet_size;
+        reader.skip(4); // Reserved
+        reader >> header.files_offset;
+        reader.skip(4); // Reserved
+        reader >> header.version_minor >> header.version_major;
+        reader >> header.num_folders >> header.num_files >> header.flags;
+        reader >> header.set_id >> header.cabinet_index;
+
+        if (header.flags & cab::RESERVE_PRESENT) {
+            reader >> header.header_reserve_size >> header.folder_reserve_size >> header.data_reserve_size;
         }
-
-        const u8* p = pimpl_->data_.data() + 8;
-        pimpl_->header_.cabinet_size = read_u32_le(p);
-        p += 4;
-        p += 4; // reserved
-        pimpl_->header_.files_offset = read_u32_le(p);
-        p += 4;
-        p += 4; // reserved
-        pimpl_->header_.version_minor = *p++;
-        pimpl_->header_.version_major = *p++;
-        pimpl_->header_.num_folders = read_u16_le(p);
-        p += 2;
-        pimpl_->header_.num_files = read_u16_le(p);
-        p += 2;
-        pimpl_->header_.flags = read_u16_le(p);
-        p += 2;
-        pimpl_->header_.set_id = read_u16_le(p);
-        p += 2;
-        pimpl_->header_.cabinet_index = read_u16_le(p);
-        p += 2;
-
-        if (pimpl_->header_.flags & cab::RESERVE_PRESENT) {
-            if (p + 4 > pimpl_->data_.data() + pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-            pimpl_->header_.header_reserve_size = read_u16_le(p);
-            p += 2;
-            pimpl_->header_.folder_reserve_size = *p++;
-            pimpl_->header_.data_reserve_size = *p++;
-        }
-
         return {};
     }
 
     void_result_t cab_archive::parse_folders() {
-        size_t offset = cab::HEADER_SIZE;
-
-        if (pimpl_->header_.flags & cab::RESERVE_PRESENT) {
-            offset += 4 + static_cast <size_t>(pimpl_->header_.header_reserve_size);
+        const auto& header = pimpl_->header_;
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        reader.seek(cab::HEADER_SIZE);
+        if (header.flags & cab::RESERVE_PRESENT) {
+            reader.skip(4 + header.header_reserve_size);
         }
 
-        // Skip previous/next cabinet names if present
-        if (pimpl_->header_.flags & cab::PREV_CABINET) {
-            // Skip cabinet name (null-terminated string)
-            while (offset < pimpl_->data_.size() && pimpl_->data_[offset])
-                offset++;
-            if (offset >= pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated previous cabinet name"});
+        // Skip linked cabinet and disk names without allocating copies.
+        auto skip_name = [&reader]() {
+            while (!reader.eof()) {
+                if (reader.read<u8>() == 0) return true;
             }
-            offset++; // null terminator
-            // Skip disk name (null-terminated string)
-            while (offset < pimpl_->data_.size() && pimpl_->data_[offset])
-                offset++;
-            if (offset >= pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated previous disk name"});
+            return false;
+        };
+        for (auto flag : {cab::PREV_CABINET, cab::NEXT_CABINET}) {
+            if (!(header.flags & flag)) continue;
+            const bool prev = flag == cab::PREV_CABINET;
+            if (!skip_name()) {
+                return crate::make_unexpected(error{error_code::TruncatedArchive,
+                    prev ? "Truncated previous cabinet name" : "Truncated next cabinet name"});
             }
-            offset++;
-        }
-        if (pimpl_->header_.flags & cab::NEXT_CABINET) {
-            // Skip cabinet name (null-terminated string)
-            while (offset < pimpl_->data_.size() && pimpl_->data_[offset])
-                offset++;
-            if (offset >= pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated next cabinet name"});
+            if (!skip_name()) {
+                return crate::make_unexpected(error{error_code::TruncatedArchive,
+                    prev ? "Truncated previous disk name" : "Truncated next disk name"});
             }
-            offset++;
-            // Skip disk name (null-terminated string)
-            while (offset < pimpl_->data_.size() && pimpl_->data_[offset])
-                offset++;
-            if (offset >= pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated next disk name"});
-            }
-            offset++;
         }
 
-        pimpl_->folders_.reserve(pimpl_->header_.num_folders);
-        for (u16 i = 0; i < pimpl_->header_.num_folders; i++) {
-            if (offset + cab::FOLDER_SIZE + pimpl_->header_.folder_reserve_size > pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-
-            const u8* p = pimpl_->data_.data() + offset;
+        pimpl_->folders_.reserve(header.num_folders);
+        for (u16 i = 0; i < header.num_folders; ++i) {
             cab::folder folder;
-            folder.data_offset = read_u32_le(p);
-            p += 4;
-            folder.num_blocks = read_u16_le(p);
-            p += 2;
-            folder.comp_type = read_u16_le(p);
-
+            reader >> folder.data_offset >> folder.num_blocks >> folder.comp_type;
+            reader.skip(header.folder_reserve_size);
             pimpl_->folders_.push_back(folder);
-            offset += cab::FOLDER_SIZE + pimpl_->header_.folder_reserve_size;
         }
-
         return {};
     }
 
     void_result_t cab_archive::parse_files() {
-        size_t offset = pimpl_->header_.files_offset;
+        const auto& header = pimpl_->header_;
+        if (header.num_files == 0) return {};
 
-        pimpl_->files_.reserve(pimpl_->header_.num_files);
-        for (u16 i = 0; i < pimpl_->header_.num_files; i++) {
-            if (offset + cab::FILE_HEADER_SIZE > pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-
-            const u8* p = pimpl_->data_.data() + offset;
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        reader.seek(header.files_offset);
+        pimpl_->files_.reserve(header.num_files);
+        for (u16 i = 0; i < header.num_files; ++i) {
             file_entry entry;
-            entry.uncompressed_size = read_u32_le(p);
-            p += 4;
-            entry.folder_offset = read_u32_le(p);
-            p += 4;
-            entry.folder_index = read_u16_le(p);
-            p += 2;
-            entry.datetime.date = read_u16_le(p);
-            p += 2;
-            entry.datetime.time = read_u16_le(p);
-            p += 2;
-            u16 attribs = read_u16_le(p);
-            // p += 2;
+            entry.uncompressed_size = reader.read<u32>();
+            entry.folder_offset = reader.read<u32>();
+            entry.folder_index = reader.read<u16>();
+            reader >> entry.datetime.date >> entry.datetime.time;
+            const auto attribs = reader.read<u16>();
             entry.attribs.readonly = attribs & 0x01;
             entry.attribs.hidden = attribs & 0x02;
             entry.attribs.system = attribs & 0x04;
             entry.attribs.archive = attribs & 0x20;
             entry.attribs.name_is_utf8 = attribs & 0x80;
 
-            offset += cab::FILE_HEADER_SIZE;
-
-            // Read filename (null-terminated string)
-            size_t name_start = offset;
-            while (offset < pimpl_->data_.size() && pimpl_->data_[offset])
-                offset++;
-            if (offset >= pimpl_->data_.size()) {
+            try {
+                entry.name = sanitize_path(reader.read_cstring());
+            } catch (const bstream::eof_error&) {
                 return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated filename in file entry"});
             }
-            std::string raw_name(reinterpret_cast <const char*>(pimpl_->data_.data() + name_start), offset - name_start);
-            // Sanitize filename to prevent directory traversal attacks
-            entry.name = sanitize_path(raw_name);
-            offset++; // null terminator
-
             pimpl_->files_.push_back(std::move(entry));
         }
 
         return {};
     }
 
-    result_t <byte_vector> cab_archive::decompress_folder(u32 folder_index, size_t max_size) {
+    result_t <byte_vector> cab_archive::decompress_folder(u32 folder_index, size_t max_size) try {
         if (folder_index >= pimpl_->folders_.size()) {
             return crate::make_unexpected(error{error_code::FolderNotFound});
         }
@@ -348,33 +277,19 @@ namespace {
         byte_vector output;
         output.reserve(max_size);
 
-        size_t data_offset = folder.data_offset;
-
-        for (u16 block = 0; block < folder.num_blocks; block++) {
-            if (data_offset + cab::DATA_HEADER_SIZE + pimpl_->header_.data_reserve_size > pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-
-            const u8* p = pimpl_->data_.data() + data_offset;
-            cab::data_block block_hdr;
-            block_hdr.checksum = read_u32_le(p);
-            p += 4;
-            block_hdr.compressed_size = read_u16_le(p);
-            p += 2;
-            block_hdr.uncompressed_size = read_u16_le(p);
-
-            data_offset += cab::DATA_HEADER_SIZE + pimpl_->header_.data_reserve_size;
-
-            if (data_offset + block_hdr.compressed_size > pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-
-            byte_span compressed(pimpl_->data_.data() + data_offset, block_hdr.compressed_size);
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        if (folder.num_blocks != 0) reader.seek(folder.data_offset);
+        for (u16 block = 0; block < folder.num_blocks; ++block) {
+            reader.skip(4); // Checksum
+            const auto compressed_size = reader.read<u16>();
+            const auto uncompressed_size = reader.read<u16>();
+            reader.skip(pimpl_->header_.data_reserve_size);
+            const auto compressed = reader.read_span(compressed_size);
 
             if (comp == CompressionType::None) {
                 output.insert(output.end(), compressed.begin(), compressed.end());
             } else {
-                byte_vector block_output(block_hdr.uncompressed_size);
+                byte_vector block_output(uncompressed_size);
                 auto result = decompressor->decompress(compressed, block_output);
                 if (!result)
                     return crate::make_unexpected(result.error());
@@ -382,14 +297,14 @@ namespace {
                               block_output.begin() + static_cast <std::ptrdiff_t>(*result));
             }
 
-            data_offset += block_hdr.compressed_size;
-
             if (output.size() >= max_size)
                 break;
         }
 
         pimpl_->folder_cache.put(folder_index, output);
         return output;
+    } catch (const bstream::eof_error&) {
+        return crate::make_unexpected(error{error_code::TruncatedArchive});
     }
 
     cab_archive::~cab_archive() = default;

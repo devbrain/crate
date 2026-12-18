@@ -1,6 +1,9 @@
+#include <bstream/span_reader.hh>
 #include <crate/formats/chm.hh>
 #include <crate/compression/lzx.hh>
 #include <crate/core/path.hh>
+#include <algorithm>
+#include <cstring>
 
 namespace crate {
     namespace chm {
@@ -130,7 +133,7 @@ namespace crate {
         size_t comp_total = static_cast<size_t>(m_pimpl->compressed_length_);
         size_t uncomp_total = static_cast<size_t>(m_pimpl->uncompressed_length_);
 
-        if (m_pimpl->compressed_offset_ + comp_total > m_pimpl->data_.size()) {
+        if (m_pimpl->compressed_length_ > m_pimpl->data_.size() - m_pimpl->compressed_offset_) {
             return crate::make_unexpected(error{error_code::TruncatedArchive,
                 "Compressed content extends beyond archive data"});
         }
@@ -240,7 +243,8 @@ namespace crate {
                 if (ie.section == 0) {
                     // Uncompressed section - content starts after section 1 (directory)
                     u64 file_offset = m_pimpl->content_base_offset_ + ie.offset;
-                    if (file_offset + ie.length > m_pimpl->data_.size()) {
+                    if (ie.offset > m_pimpl->data_.size() - m_pimpl->content_base_offset_ ||
+                        ie.length > m_pimpl->data_.size() - file_offset) {
                         return crate::make_unexpected(error{error_code::TruncatedArchive});
                     }
 
@@ -260,7 +264,8 @@ namespace crate {
                     }
 
                     // Extract from decompressed content
-                    if (ie.offset + ie.length > m_pimpl->decompressed_content_.size()) {
+                    if (ie.offset > m_pimpl->decompressed_content_.size() ||
+                        ie.length > m_pimpl->decompressed_content_.size() - ie.offset) {
                         return crate::make_unexpected(error{error_code::TruncatedArchive});
                     }
 
@@ -311,17 +316,16 @@ namespace crate {
 
     chm_archive::~chm_archive() = default;
 
-    void_result_t chm_archive::parse() {
+    void_result_t chm_archive::parse() try {
         auto result = parse_itsf_header();
         if (!result) return result;
 
         result = parse_directory();
         if (!result) return result;
 
-        // Reset table is optional
-        parse_reset_table();
-
-        return {};
+        return parse_reset_table();
+    } catch (const bstream::eof_error&) {
+        return crate::make_unexpected(error{error_code::TruncatedArchive});
     }
 
     void_result_t chm_archive::parse_itsf_header() {
@@ -334,34 +338,18 @@ namespace crate {
             });
         }
 
-        if (m_pimpl->data_.size() < 56) {
+        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        auto& header = m_pimpl->itsf_;
+        reader.skip(4);
+        reader >> header.version >> header.header_len >> header.unknown1 >> header.timestamp >> header.language_id;
+        reader.skip(32); // GUIDs
+        reader >> header.section0_offset >> header.section0_length >> header.section1_offset >> header.section1_length;
+        if (header.section1_offset > m_pimpl->data_.size()) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
-
-        const u8* p = m_pimpl->data_.data() + 4;
-        m_pimpl->itsf_.version = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsf_.header_len = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsf_.unknown1 = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsf_.timestamp = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsf_.language_id = read_u32_le(p);
-        p += 4;
-        p += 32; // GUIDs
-        m_pimpl->itsf_.section0_offset = read_u64_le(p);
-        p += 8;
-        m_pimpl->itsf_.section0_length = read_u64_le(p);
-        p += 8;
-        m_pimpl->itsf_.section1_offset = read_u64_le(p);
-        p += 8;
-        m_pimpl->itsf_.section1_length = read_u64_le(p);
-
-        // Section 0 content starts after section 1 (the directory)
-        m_pimpl->content_base_offset_ = m_pimpl->itsf_.section1_offset +
-                                        m_pimpl->itsf_.section1_length;
-
+        // A truncated archive may still contain complete directory pages.
+        const auto available = m_pimpl->data_.size() - header.section1_offset;
+        m_pimpl->content_base_offset_ = header.section1_offset + std::min(header.section1_length, available);
         return {};
     }
 
@@ -380,66 +368,55 @@ namespace crate {
     }
 
     void_result_t chm_archive::parse_directory() {
-        auto section1_start = static_cast <size_t>(m_pimpl->itsf_.section1_offset);
-        if (section1_start + 84 > m_pimpl->data_.size()) {
+        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        reader.seek(static_cast<size_t>(m_pimpl->itsf_.section1_offset));
+        auto directory = reader.subreader(reader.remaining());
+        if (directory.remaining() < 84) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
-
-        // Parse ITSP header
-        const u8* p = m_pimpl->data_.data() + section1_start;
-        if (std::memcmp(p, chm::ITSP_SIGNATURE, 4) != 0) {
-            return crate::make_unexpected(error{
-                error_code::InvalidHeader,
-                "Invalid ITSP header"
-            });
+        if (std::memcmp(directory.read_span(4).data(), chm::ITSP_SIGNATURE, 4) != 0) {
+            return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid ITSP header"});
         }
-        p += 4;
+        auto& header = m_pimpl->itsp_;
+        directory >> header.version >> header.header_len >> header.unknown1 >> header.chunk_size;
+        directory >> header.density >> header.depth >> header.root_chunk >> header.first_pmgl;
+        directory >> header.last_pmgl >> header.unknown2 >> header.dir_chunks;
+        directory.seek(header.header_len);
+        // Some producers count only the ITSP header in section1_length.
+        const auto declared = m_pimpl->itsf_.section1_length;
+        const auto available = declared > header.header_len
+            ? std::min<u64>(directory.remaining(), declared - header.header_len)
+            : directory.remaining();
 
-        m_pimpl->itsp_.version = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.header_len = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.unknown1 = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.chunk_size = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.density = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.depth = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.root_chunk = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.first_pmgl = read_u32_le(p);
-        p += 4;
-        m_pimpl->itsp_.last_pmgl = read_u32_le(p);
-        p += 4;
-        p += 4; // unknown
-        m_pimpl->itsp_.dir_chunks = read_u32_le(p);
-
-        // Parse directory chunks (PMGL)
-        size_t chunk_offset = section1_start + m_pimpl->itsp_.header_len;
-
-        for (u32 chunk = m_pimpl->itsp_.first_pmgl;
-             chunk <= m_pimpl->itsp_.last_pmgl && chunk < m_pimpl->itsp_.dir_chunks;) {
-            if (chunk_offset + m_pimpl->itsp_.chunk_size > m_pimpl->data_.size()) {
+        for (u32 chunk = header.first_pmgl; chunk <= header.last_pmgl && chunk < header.dir_chunks;) {
+            if (header.chunk_size < 22 || chunk >= available / header.chunk_size) {
+                if (chunk == header.first_pmgl) return crate::make_unexpected(error{error_code::TruncatedArchive});
                 break;
             }
-
-            byte_span chunk_data(m_pimpl->data_.data() + chunk_offset, m_pimpl->itsp_.chunk_size);
-
-            if (std::memcmp(chunk_data.data(), chm::PMGL_SIGNATURE, 4) == 0) {
-                // Parse PMGL chunk
-                size_t pos = 20; // Skip header
-                size_t quickref_size = read_u16_le(
-                    chunk_data.data() + m_pimpl->itsp_.chunk_size - 2);
-                size_t entries_end = m_pimpl->itsp_.chunk_size - quickref_size - 2;
-
+            directory.seek(header.header_len + static_cast<size_t>(chunk) * header.chunk_size);
+            auto block = directory.subreader(header.chunk_size);
+            if (std::memcmp(block.read_span(4).data(), chm::PMGL_SIGNATURE, 4) == 0) {
+                // The PMGL free space includes the quick-reference area and entry count.
+                const auto free_space = block.read<u32>();
+                block.skip(8);
+                const auto next = block.read<i32>();
+                // An inconsistent free-space count does not invalidate earlier
+                // entries. Still keep the trailing count outside the entry data.
+                const auto reserved = free_space >= 2 && free_space <= block.remaining() ? free_space : 2u;
+                const auto chunk_data = block.read_span(block.remaining() - reserved);
+                // Preserve Crate's listing boundary for names near the end of a
+                // page. Encoded fields still have the full, bounded entry area.
+                block.seek(header.chunk_size - 2);
+                const auto tail = block.read<u16>();
+                if (tail > header.chunk_size - 22) break;
+                const auto entries_end = std::min<size_t>(chunk_data.size(), header.chunk_size - 22 - tail);
+                size_t pos = 0;
                 while (pos < entries_end) {
                     // Read entry name
                     auto name_len = read_encint(chunk_data, pos);
                     if (!name_len) return crate::make_unexpected(name_len.error());
 
-                    if (pos + *name_len > entries_end) break;
+                    if (pos > entries_end || *name_len > entries_end - pos) break;
 
                     std::string name(reinterpret_cast <const char*>(chunk_data.data() + pos),
                                      static_cast <size_t>(*name_len));
@@ -480,15 +457,10 @@ namespace crate {
                     }
                 }
 
-                // Move to next chunk
-                i32 next = static_cast<i32>(read_u32_le(chunk_data.data() + 16));
-                if (next < 0) break;
-                chunk = static_cast <u32>(next);
-                chunk_offset = section1_start + m_pimpl->itsp_.header_len +
-                               static_cast <size_t>(chunk) * m_pimpl->itsp_.chunk_size;
+                if (next < 0 || static_cast<u32>(next) <= chunk) break;
+                chunk = static_cast<u32>(next);
             } else {
-                chunk++;
-                chunk_offset += m_pimpl->itsp_.chunk_size;
+                ++chunk;
             }
         }
 
@@ -500,20 +472,15 @@ namespace crate {
         for (const auto& entry : m_pimpl->internal_entries_) {
             if (entry.section != 0) continue;
 
-            u64 file_offset = m_pimpl->content_base_offset_ + entry.offset;
-            if (file_offset + entry.length > m_pimpl->data_.size()) continue;
-
-            const u8* p = m_pimpl->data_.data() + file_offset;
+            const auto content = byte_span(m_pimpl->data_).subspan(static_cast<size_t>(m_pimpl->content_base_offset_));
+            if (entry.offset > content.size() || entry.length > content.size() - entry.offset) continue;
+            bstream::span_reader reader(content.subspan(static_cast<size_t>(entry.offset),
+                                                       static_cast<size_t>(entry.length)), bstream::endian::little);
 
             if (entry.name.find("ControlData") != std::string::npos && entry.length >= 28) {
-                // Parse LZXC header
-                // Format: size(4), "LZXC"(4), version(4), reset_interval(4), window_size(4), cache_size(4)
-                u32 lzxc_size = read_u32_le(p);
-                if (lzxc_size >= 6 && std::memcmp(p + 4, "LZXC", 4) == 0) {
-                    m_pimpl->lzxc_.version = read_u32_le(p + 8);
-                    m_pimpl->lzxc_.reset_interval = read_u32_le(p + 12);
-                    m_pimpl->lzxc_.window_size = read_u32_le(p + 16);
-                    m_pimpl->lzxc_.cache_size = read_u32_le(p + 20);
+                if (reader.read<u32>() >= 6 && std::memcmp(reader.read_span(4).data(), "LZXC", 4) == 0) {
+                    auto& control = m_pimpl->lzxc_;
+                    reader >> control.version >> control.reset_interval >> control.window_size >> control.cache_size;
 
                     // Convert window size to window bits
                     // Version 2: window_size is in 32KB units
@@ -528,30 +495,23 @@ namespace crate {
                     }
                 }
             } else if (entry.name.find("ResetTable") != std::string::npos && entry.length >= 40) {
-                // Parse reset table
-                // Format: version(4), num_entries(4), entry_size(4), header_len(4),
-                //         uncompressed_len(8), compressed_len(8), block_len(8), entries[]
-                u32 num_entries = read_u32_le(p + 4);
-                u32 entry_size = read_u32_le(p + 8);
-                u32 header_len = read_u32_le(p + 12);
-                m_pimpl->uncompressed_length_ = read_u64_le(p + 16);
-                m_pimpl->compressed_length_ = read_u64_le(p + 24);
-                m_pimpl->reset_block_size_ = read_u64_le(p + 32);
+                reader.skip(4); // Version
+                const auto count = reader.read<u32>();
+                const auto stride = reader.read<u32>();
+                const auto header_len = reader.read<u32>();
+                reader >> m_pimpl->uncompressed_length_ >> m_pimpl->compressed_length_ >> m_pimpl->reset_block_size_;
 
-                // Read reset table entries
                 m_pimpl->reset_table_.clear();
-                if (entry_size >= 8 && header_len <= entry.length) {
-                    auto max_entries = static_cast<u32>((entry.length - header_len) / entry_size);
-                    if (num_entries > max_entries) num_entries = max_entries;
-                    for (u32 i = 0; i < num_entries; i++) {
-                        u64 offset = read_u64_le(p + header_len + i * entry_size);
-                        m_pimpl->reset_table_.push_back(offset);
+                if (stride >= 8 && header_len >= reader.tell() && header_len <= entry.length) {
+                    reader.seek(header_len);
+                    for (u32 i = 0; i < count && reader.remaining() >= stride; ++i) {
+                        m_pimpl->reset_table_.push_back(reader.subreader(stride).read<u64>());
                     }
                 }
             } else if (entry.name.find("Content") != std::string::npos &&
                        entry.name.find("MSCompressed") != std::string::npos) {
                 // Store compressed content location
-                m_pimpl->compressed_offset_ = file_offset;
+                m_pimpl->compressed_offset_ = m_pimpl->content_base_offset_ + entry.offset;
                 // Note: Don't overwrite compressed_length_ here - use the value from ResetTable
                 // entry.length may be larger (allocated space) vs actual compressed size
             }

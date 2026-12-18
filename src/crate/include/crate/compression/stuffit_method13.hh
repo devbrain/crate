@@ -1,5 +1,6 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
 #include <array>
 #include <vector>
@@ -39,8 +40,6 @@ private:
         template<typename Reader>
         int decode(Reader& reader) const;
 
-        [[nodiscard]] size_t num_symbols() const { return num_symbols_; }
-
     private:
         void add_code(u32 code, int len, int symbol);
 
@@ -48,11 +47,6 @@ private:
         size_t num_symbols_ = 0;
         int next_free_ = 2;
     };
-
-    // Bit buffer operations
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
 
     // Dynamic table parsing state
     struct dynamic_parse_state {
@@ -80,6 +74,7 @@ private:
         PARSE_SECOND_CODE,
         PARSE_OFFSET_CODE,
         DECODE_SYMBOL,
+        OUTPUT_LITERAL,
         READ_MATCH_LENGTH_10,  // 10-bit extended length
         READ_MATCH_LENGTH_15,  // 15-bit extended length
         DECODE_OFFSET,
@@ -91,8 +86,7 @@ private:
     state state_ = state::READ_HEADER;
 
     // Bit buffer (LSB first)
-    u32 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    lsb_reader reader_;
 
     // Header info
     u8 header_byte_ = 0;
@@ -114,14 +108,13 @@ private:
     std::vector<byte> window_;
     size_t window_pos_ = 0;
 
+    byte literal_ = 0;
+
     // Match state
     size_t match_length_ = 0;
     size_t match_offset_ = 0;
     size_t match_copied_ = 0;
     int offset_bits_ = 0;
-
-    // Decode state
-    size_t decode_node_ = 0;  // Current position in tree during decode
 };
 
 }  // namespace crate

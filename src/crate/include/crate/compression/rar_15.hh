@@ -1,7 +1,8 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
-#include <crate/compression/rar_common.hh>
+#include <array>
 #include <vector>
 
 namespace crate {
@@ -34,12 +35,7 @@ public:
 private:
     void init_state();
     void init_huff();
-    static void corr_huff(u16* ch_set, unsigned* ntopl);
-
-    // Streaming bit reader
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
+    void corr_huff(u16* ch_set);
 
     void insert_old_dist(unsigned distance);
 
@@ -85,8 +81,7 @@ private:
     static constexpr unsigned hf_pos_[10] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 
     // Bit buffer for streaming
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
 
     // State machine
     state state_ = state::READ_FLAG_BYTE;
@@ -106,12 +101,9 @@ private:
     u16 ch_set_b_[256];  // Distance place set
 
     // Place/frequency tracking
-    u8 place_[256] = {0};
-    u8 place_b_[256] = {0};
-    u8 place_c_[256] = {0};
-    unsigned ntopl_[16] = {0};
-    unsigned ntopl_b_[16] = {0};
-    unsigned ntopl_c_[16] = {0};
+    std::array<u8, 256> place_{};
+    // Every value of an 8-bit place is a valid counter index.
+    std::array<unsigned, 256> ntopl_{};
 
     // Decoding state
     bool stmode_ = false;

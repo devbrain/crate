@@ -39,6 +39,7 @@ inline byte_vector decompress_chunked(
     size_t input_chunk_size,
     size_t output_buffer_size
 ) {
+    if (!input_chunk_size || !output_buffer_size) throw std::invalid_argument("Empty chunk");
     byte_vector output(output_buffer_size);
     size_t input_pos = 0;
     size_t output_pos = 0;
@@ -64,6 +65,9 @@ inline byte_vector decompress_chunked(
             throw std::runtime_error(std::string("Decompression error: ") + std::string(result.error().message()));
         }
 
+        if (result->bytes_read > this_chunk || result->bytes_written > out_space) {
+            throw std::runtime_error("Invalid decoder progress");
+        }
         input_pos += result->bytes_read;
         output_pos += result->bytes_written;
 
@@ -71,17 +75,53 @@ inline byte_vector decompress_chunked(
             break;
         }
 
-        // Detect stall (no progress)
-        if (result->bytes_read == 0 && result->bytes_written == 0 && !is_last) {
-            // Need more input but none available - this is OK, continue
-            if (this_chunk == 0) {
-                break;  // No input and no progress = done
-            }
+        if (!result->bytes_read && !result->bytes_written) {
+            throw std::runtime_error("Stalled streaming decoder");
         }
     }
 
     output.resize(output_pos);
     return output;
+}
+
+// Exercise bounded decoders using two chunks, then short and irregular ranges.
+// An input byte belongs to the decoder as soon as it reports it consumed.
+inline void check_splits(decompressor& decoder, byte_span input, const byte_vector& expected,
+                         size_t trailing_bytes = 0) {
+    REQUIRE(trailing_bytes <= input.size());
+    auto run = [&](size_t first, size_t in_limit, size_t out_limit, unsigned seed) {
+        decoder.reset();
+        decoder.set_expected_output_size(expected.size());
+        byte_vector output(expected.size());
+        size_t read = 0, written = 0;
+        std::minstd_rand rng(seed);
+        for (;;) {
+            const auto n = std::min(input.size() - read, read == 0 ? first :
+                (seed ? 1 + rng() % in_limit : in_limit));
+            const auto m = std::min(output.size() - written, seed ? 1 + rng() % out_limit : out_limit);
+            const auto r = decoder.decompress_some(input.subspan(read, n),
+                mutable_byte_span(output).subspan(written, m), read + n == input.size());
+            REQUIRE(r.has_value());
+            REQUIRE(r->bytes_read <= n);
+            REQUIRE(r->bytes_written <= m);
+            read += r->bytes_read;
+            written += r->bytes_written;
+            if (r->finished()) break;
+            REQUIRE((r->bytes_read || r->bytes_written));
+        }
+        CHECK(read == input.size() - trailing_bytes);
+        CHECK(written == expected.size());
+        REQUIRE(output == expected);
+    };
+    for (size_t split = 1; split < input.size(); ++split) {
+        CAPTURE(split);
+        run(split, input.size(), expected.size(), 0);
+    }
+    for (size_t n : {1u, 2u, 3u, 4u, 5u, 7u}) {
+        CAPTURE(n);
+        run(n, n, n, 0);
+        run(n, 29, 17, static_cast<unsigned>(n));
+    }
 }
 
 // Run systematic streaming tests on a decompressor
@@ -172,6 +212,9 @@ inline void run_streaming_tests(
                 auto result = dec->decompress_some(in_chunk, out_chunk, is_last);
                 REQUIRE(result.has_value());
 
+                REQUIRE(result->bytes_read <= chunk);
+                REQUIRE(result->bytes_written <= out_chunk.size());
+                REQUIRE((result->finished() || result->bytes_read || result->bytes_written));
                 in_pos += result->bytes_read;
                 out_pos += result->bytes_written;
 

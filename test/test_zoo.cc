@@ -1,3 +1,4 @@
+#include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/zoo.hh>
 #include <crate/core/crc.hh>
@@ -158,4 +159,26 @@ TEST_SUITE("ZooArchive - Corpus") {
             CHECK(result.error().code() == error_code::InvalidChecksum);
         }
     }
+}
+
+TEST_CASE("ZOO linked records use bounded 13-byte names") {
+    byte_vector data(46 + 3 * 59);
+    std::memcpy(data.data(), "ZOO 2.10 Archive.", 17);
+    CHECK(zoo_archive::open(data).error().code() == error_code::InvalidSignature);
+    test::put_le(data, 20, 0xfdc4a7dc);
+    test::put_le(data, 24, 46);
+    for (size_t i = 0; i < 3; ++i) {
+        const auto pos = 46 + i * 59;
+        test::put_le(data, pos, 0xfdc4a7dc);
+        if (i < 2) test::put_le(data, pos + 6, pos + 59);
+        std::memcpy(data.data() + pos + 38, "ABCDEFGHIJKLM", 13);
+    }
+    data[46 + 59 + 30] = 1;
+    data[46 + 118 + 39] = 0;
+    auto archive = zoo_archive::open(data);
+    REQUIRE(archive.has_value());
+    const auto& files = (*archive)->files();
+    REQUIRE(files.size() == 2);
+    CHECK(files[0].name == "ABCDEFGHIJKLM");
+    CHECK(files[1].name == "A");
 }

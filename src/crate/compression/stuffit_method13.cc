@@ -366,41 +366,17 @@ void stuffit_method13_decompressor::huffman_table::init_from_explicit_codes(
 template<typename Reader>
 int stuffit_method13_decompressor::huffman_table::decode(Reader& reader) const {
     size_t node = 0;
-    while (node < num_symbols_ * 2) {
-        int bit = reader.read_bit();
-        if (bit < 0) return -1;  // Need more input
-        node = static_cast<size_t>(tree_[node + static_cast<size_t>(bit)]);
+    for (unsigned depth = 1; depth <= 32 && node < num_symbols_ * 2; ++depth) {
+        u32 prefix = 0;
+        if (!reader.try_peek_bits(depth, prefix)) return -1;
+        node = static_cast<size_t>(tree_[node + (prefix >> (depth - 1))]);
         if (node >= num_symbols_ * 2) {
+            reader.remove_bits(depth);
             return static_cast<int>(node - num_symbols_ * 2);
         }
         if (node == 0) return -2;  // Invalid code
     }
     return -2;
-}
-
-// ============================================================================
-// Bit buffer operations
-// ============================================================================
-
-bool stuffit_method13_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    while (bits_left_ < n) {
-        if (ptr >= end) return false;
-        bit_buffer_ |= static_cast<u32>(*ptr++) << bits_left_;
-        bits_left_ += 8;
-    }
-    out = bit_buffer_ & ((1u << n) - 1);
-    return true;
-}
-
-bool stuffit_method13_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (!try_peek_bits(ptr, end, n, out)) return false;
-    remove_bits(n);
-    return true;
-}
-
-void stuffit_method13_decompressor::remove_bits(unsigned n) {
-    bit_buffer_ >>= n;
-    bits_left_ -= n;
 }
 
 // ============================================================================
@@ -421,19 +397,7 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
         dyn_state_.reading_extra = false;
     }
 
-    // Bit reader helper for Huffman decoding
-    struct bit_reader {
-        stuffit_method13_decompressor* dec;
-        const byte** ptr;
-        const byte* end;
-
-        int read_bit() {
-            u32 bit;
-            if (!dec->try_read_bits(*ptr, end, 1, bit)) return -1;
-            return static_cast<int>(bit);
-        }
-    };
-    bit_reader br{this, &ptr, end};
+    bit_lookahead br{reader_, ptr, end};
 
     while (dyn_state_.index < dyn_state_.num_codes) {
         // If we have pending repeats, handle them
@@ -447,7 +411,7 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
         // If we're waiting for extra bits
         if (dyn_state_.reading_extra) {
             u32 extra;
-            if (!try_read_bits(ptr, end, static_cast<unsigned>(dyn_state_.extra_bits_needed), extra)) {
+            if (!reader_.try_read_bits(ptr, end, static_cast<unsigned>(dyn_state_.extra_bits_needed), extra)) {
                 return 0;  // Need more input
             }
 
@@ -459,13 +423,13 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
                     }
                 }
             }
-            // Case 35: repeat 2-9 times
+            // Case 35 includes the current entry and 2-9 additional entries
             else if (dyn_state_.meta_value == 35) {
-                dyn_state_.repeat_count = static_cast<int>(extra) + 2;
+                dyn_state_.repeat_count = static_cast<int>(extra) + 3;
             }
-            // Case 36: repeat 10-73 times
+            // Case 36 includes the current entry and 10-73 additional entries
             else if (dyn_state_.meta_value == 36) {
-                dyn_state_.repeat_count = static_cast<int>(extra) + 10;
+                dyn_state_.repeat_count = static_cast<int>(extra) + 11;
             }
 
             dyn_state_.reading_extra = false;
@@ -542,8 +506,7 @@ stuffit_method13_decompressor::stuffit_method13_decompressor() {
 
 void stuffit_method13_decompressor::reset() {
     state_ = state::READ_HEADER;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     header_byte_ = 0;
     code_type_ = 0;
     reuse_first_as_second_ = false;
@@ -564,7 +527,6 @@ void stuffit_method13_decompressor::reset() {
     match_offset_ = 0;
     match_copied_ = 0;
     offset_bits_ = 0;
-    decode_node_ = 0;
 }
 
 result_t<stream_result> stuffit_method13_decompressor::decompress_some(
@@ -584,19 +546,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
         return static_cast<size_t>(out_ptr - output.data());
     };
 
-    // Bit reader helper for Huffman decoding
-    struct bit_reader {
-        stuffit_method13_decompressor* dec;
-        const byte** ptr;
-        const byte* end;
-
-        int read_bit() {
-            u32 bit;
-            if (!dec->try_read_bits(*ptr, end, 1, bit)) return -1;
-            return static_cast<int>(bit);
-        }
-    };
-    bit_reader br{this, &in_ptr, in_end};
+    bit_lookahead br{reader_, in_ptr, in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
@@ -611,7 +561,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 header_byte_ = static_cast<u8>(*in_ptr++);
                 code_type_ = header_byte_ >> 4;
                 reuse_first_as_second_ = (header_byte_ & 0x08) != 0;
-                offset_code_size_ = static_cast<size_t>((header_byte_ & 0x07) + 10);
+                offset_code_size_ = static_cast<size_t>(header_byte_ & 0x07) + 10;
 
                 if (code_type_ == 0) {
                     state_ = state::BUILD_META_TABLE;
@@ -695,20 +645,13 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 }
 
                 if (sym < 0x100) {
-                    // Literal byte
-                    if (out_ptr >= out_end) {
-                        // Need to re-decode this symbol later - save state
-                        return stream_result::need_output(bytes_read(), bytes_written());
-                    }
-                    byte b = static_cast<byte>(sym);
-                    *out_ptr++ = b;
-                    window_[window_pos_++ % WINDOW_SIZE] = b;
-                    use_first_code_ = true;
+                    literal_ = static_cast<byte>(sym);
+                    state_ = state::OUTPUT_LITERAL;
                 } else if (sym < 0x140) {
                     // Match
                     use_first_code_ = false;
                     if (sym < 0x13e) {
-                        match_length_ = static_cast<size_t>(sym - 0x100 + 3);
+                        match_length_ = static_cast<size_t>(sym) - 0x100 + 3;
                         state_ = state::DECODE_OFFSET;
                     } else if (sym == 0x13e) {
                         state_ = state::READ_MATCH_LENGTH_10;
@@ -722,9 +665,17 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 break;
             }
 
+            case state::OUTPUT_LITERAL:
+                if (out_ptr == out_end) return stream_result::need_output(bytes_read(), bytes_written());
+                *out_ptr++ = literal_;
+                window_[window_pos_++ % WINDOW_SIZE] = literal_;
+                use_first_code_ = true;
+                state_ = state::DECODE_SYMBOL;
+                break;
+
             case state::READ_MATCH_LENGTH_10: {
                 u32 len;
-                if (!try_read_bits(in_ptr, in_end, 10, len)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 10, len)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 match_length_ = static_cast<size_t>(len) + 65;
@@ -734,7 +685,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::READ_MATCH_LENGTH_15: {
                 u32 len;
-                if (!try_read_bits(in_ptr, in_end, 15, len)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 15, len)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 match_length_ = static_cast<size_t>(len) + 65;
@@ -768,7 +719,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::READ_OFFSET_EXTRA: {
                 u32 extra;
-                if (!try_read_bits(in_ptr, in_end, static_cast<unsigned>(offset_bits_), extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, static_cast<unsigned>(offset_bits_), extra)) {
                     return stream_result::need_input(bytes_read(), bytes_written());
                 }
                 match_offset_ = (1u << offset_bits_) + extra + 1;

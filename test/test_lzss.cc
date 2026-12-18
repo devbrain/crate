@@ -122,3 +122,17 @@ TEST_SUITE("KwajLzssDecompressor") {
         });
     }
 }
+
+TEST_CASE("KWAJ literals and overlapping match resume on every byte") {
+    crate::test::lsb_bit_writer writer;
+    // Seven literals and a match occupy 80 bits, with no trailing flag.
+    for (u32 value = 'A'; value <= 'G'; ++value) {
+        writer.push_bit(1);
+        writer.push_bits(value, 8);
+    }
+    writer.push_bit(0);
+    writer.push_bits(1, 4);
+    writer.push_bits(0, 12);
+    kwaj_lzss_decompressor decoder;
+    crate::test::check_splits(decoder, writer.finish(), {'A','B','C','D','E','F','G','G','G','G','G'});
+}

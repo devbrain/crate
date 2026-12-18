@@ -1,5 +1,7 @@
 #pragma once
 
+#include <crate/core/bit_reader.hh>
+
 #include <array>
 #include <crate/core/decompressor.hh>
 #include <crate/core/types.hh>
@@ -28,11 +30,6 @@ public:
 private:
     void init_state();
 
-    // Streaming bit reader interface
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
-
     // State machine states
     enum class state : u8 {
         READ_LENGTH_PREFIX,    // Reading unary prefix (1s) for length
@@ -49,8 +46,7 @@ private:
     u32 window_pos_ = 0;
 
     // Bit buffer for streaming
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
+    msb_reader reader_;
 
     // State machine
     state state_ = state::READ_LENGTH_PREFIX;

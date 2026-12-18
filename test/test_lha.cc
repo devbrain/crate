@@ -1,3 +1,5 @@
+#include "test_streaming.hh"
+#include <crate/compression/lha_new.hh>
 #include <doctest/doctest.h>
 #include <crate/formats/lha.hh>
 #include <crate/test_config.hh>
@@ -8,8 +10,8 @@
 using namespace crate;
 
 namespace {
-    const auto ARCHIVES_DIR = test::lha_dir();
-    const auto OUTPUT_DIR = test::lha_dir() / "output";
+    const auto ARCHIVES_DIR = ::test::lha_dir();
+    const auto OUTPUT_DIR = ::test::lha_dir() / "output";
 
     byte_vector read_file(const std::filesystem::path& path) {
         std::ifstream file(path, std::ios::binary);
@@ -264,4 +266,30 @@ TEST_SUITE("LhaArchive - Archive Tests") {
         // But we must have processed at least one archive.
         CHECK(result.success + result.fail > 0);
     }
+}
+
+TEST_CASE("LH5, LH6 and LH7 stream the raw Lhasa samples") {
+    auto root = ARCHIVES_DIR / "compressed";
+    const auto expected = read_file(root / "lh0.bin");
+    REQUIRE(expected.size() == 18092);
+    for (unsigned method : {5u, 6u, 7u}) {
+        CAPTURE(method);
+        const auto input = read_file(root / ("lh" + std::to_string(method) + ".bin"));
+        lha_new_decompressor dec(method == 5 ? 14 : method + 10, method == 5 ? 4 : 5);
+        for (size_t chunk : {1u, 3u, 64u}) {
+            CAPTURE(chunk);
+            dec.reset();
+            const auto bytes = crate::test::decompress_chunked(dec, input, chunk, 7);
+            REQUIRE(bytes.size() == expected.size());
+            CHECK(bytes == expected);
+        }
+    }
+}
+
+TEST_CASE("LH5 extended length continues after the initial three bits") {
+    // One symbol, one temporary code of length 7, single literal 'A', zero offset.
+    const byte_vector input{0, 1, 0x0f, 0, 0x08, 0x20, 0};
+    lha_new_decompressor decoder(14, 4);
+    const auto bytes = crate::test::decompress_chunked(decoder, input, 1, 1);
+    REQUIRE(bytes == byte_vector{'A'});
 }

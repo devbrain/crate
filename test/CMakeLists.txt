@@ -28,6 +28,7 @@ add_executable(crate_tests
     test_lha.cc
     test_libarchive.cc
     test_lzss.cc
+    test_lzw_streaming.cc
     test_lzx.cc
     test_lzx_quantum_streaming.cc
     test_explode.cc
@@ -47,6 +48,7 @@ add_executable(crate_tests
 
 target_link_libraries(crate_tests PRIVATE
     crate
+    neutrino::bstream
     doctest::doctest
 )
 

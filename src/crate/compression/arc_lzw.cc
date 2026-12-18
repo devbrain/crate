@@ -4,8 +4,7 @@ namespace crate {
 
 void arc_lzw_decompressor::init_state() {
     state_ = squashed_ ? state::READ_FIRST_CODE : state::SKIP_HEADER;
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
     init_dictionary();
     code_ = 0;
     oldcode_ = 0;
@@ -29,18 +28,9 @@ void arc_lzw_decompressor::init_dictionary() {
 }
 
 bool arc_lzw_decompressor::try_read_code(const byte*& ptr, const byte* end, int& code) {
-    // Read n_bits_ bits, LSB first
-    while (bits_left_ < static_cast<unsigned>(n_bits_)) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ |= static_cast<u32>(*ptr++) << bits_left_;
-        bits_left_ += 8;
-    }
-
-    code = static_cast<int>(bit_buffer_ & ((1u << n_bits_) - 1));
-    bit_buffer_ >>= n_bits_;
-    bits_left_ -= static_cast<unsigned>(n_bits_);
+    u32 value = 0;
+    if (!reader_.try_read_bits(ptr, end, static_cast<unsigned>(n_bits_), value)) return false;
+    code = static_cast<int>(value);
     return true;
 }
 

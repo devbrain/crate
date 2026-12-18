@@ -124,8 +124,7 @@ void lzh_decompressor::init_state() {
     std::fill(window_.begin(), window_.end(), ' ');  // LHA uses space-filled window
     window_pos_ = 0;
 
-    bit_buffer_ = 0;
-    bits_left_ = 0;
+    reader_.reset();
 
     state_ = state::READ_BLOCK_SIZE;
     block_codes_total_ = 0;
@@ -143,37 +142,6 @@ void lzh_decompressor::init_state() {
     match_remaining_ = 0;
     offset_code_ = 0;
     extra_bits_needed_ = 0;
-}
-
-bool lzh_decompressor::try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (n == 0) {
-        out = 0;
-        return true;
-    }
-
-    // Fill bit buffer with bytes (MSB first)
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ = (bit_buffer_ << 8) | *ptr++;
-        bits_left_ += 8;
-    }
-
-    out = static_cast<u32>((bit_buffer_ >> (bits_left_ - n)) & ((1ULL << n) - 1));
-    return true;
-}
-
-bool lzh_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    if (!try_peek_bits(ptr, end, n, out)) {
-        return false;
-    }
-    remove_bits(n);
-    return true;
-}
-
-void lzh_decompressor::remove_bits(unsigned n) {
-    bits_left_ -= n;
 }
 
 result_t<stream_result> lzh_decompressor::decompress_some(
@@ -194,26 +162,13 @@ result_t<stream_result> lzh_decompressor::decompress_some(
     };
 
     // Bit reader struct for Huffman decoding
-    struct bit_reader {
-        lzh_decompressor& owner;
-        const byte*& ptr;
-        const byte* end;
-
-        bool try_peek_bits(unsigned n, u32& out) {
-            return owner.try_peek_bits(ptr, end, n, out);
-        }
-        void remove_bits(unsigned n) {
-            owner.remove_bits(n);
-        }
-    };
-
-    bit_reader reader{*this, in_ptr, in_end};
+    bit_lookahead reader{reader_, in_ptr, in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_BLOCK_SIZE: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 16, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 16, value)) {
                     if (input_finished && bytes_written() > 0) {
                         state_ = state::DONE;
                         return stream_result::done(bytes_read(), bytes_written());
@@ -244,7 +199,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_CL_TREE_NCODES: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 5, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -266,7 +221,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_CL_TREE_SINGLE: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 5, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 5, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -281,7 +236,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                 // Read code length: 3 bits, if 7 then extend with 1-bits
                 while (tree_index_ < tree_ncodes_) {
                     u32 len = 0;
-                    if (!try_read_bits(in_ptr, in_end, 3, len)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -315,7 +270,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                 // Continue reading extension bits for code length
                 while (true) {
                     u32 bit = 0;
-                    if (!try_read_bits(in_ptr, in_end, 1, bit)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -346,7 +301,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_CL_TREE_SKIP: {
                 u32 skip = 0;
-                if (!try_read_bits(in_ptr, in_end, 2, skip)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 2, skip)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -367,7 +322,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_LIT_TREE_NCODES: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 9, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -389,7 +344,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_LIT_TREE_SINGLE: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 9, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 9, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -440,7 +395,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                     skip = 0;
                 } else if (skip_code_ == 1) {
                     u32 extra = 0;
-                    if (!try_read_bits(in_ptr, in_end, 4, extra)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 4, extra)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -449,7 +404,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                     skip = 2 + extra;
                 } else {
                     u32 extra = 0;
-                    if (!try_read_bits(in_ptr, in_end, 9, extra)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 9, extra)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -472,7 +427,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_OFF_TREE_NCODES: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -494,7 +449,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_OFF_TREE_SINGLE: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -511,7 +466,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
             case state::READ_OFF_TREE_LENGTH: {
                 while (tree_index_ < tree_ncodes_) {
                     u32 len = 0;
-                    if (!try_read_bits(in_ptr, in_end, 3, len)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -539,7 +494,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                 // Continue reading extension bits for offset code length
                 while (true) {
                     u32 bit = 0;
-                    if (!try_read_bits(in_ptr, in_end, 1, bit)) {
+                    if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
                         if (input_finished) {
                             return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                         }
@@ -647,7 +602,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_EXTRA_BITS: {
                 u32 extra = 0;
-                if (!try_read_bits(in_ptr, in_end, extra_bits_needed_, extra)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits_needed_, extra)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }

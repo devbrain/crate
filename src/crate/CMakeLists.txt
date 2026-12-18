@@ -36,7 +36,6 @@ set(CRATE_SOURCES
         compression/rar_unpack.cc
         compression/szdd.cc
         compression/zoo_lzw.cc
-        core/bitstream.cc
         core/crc.cc
         core/error.cc
         core/huffman.cc
@@ -121,6 +120,7 @@ set(CRATE_PRIVATE_HEADERS
         include/crate/compression/stuffit_method13.hh
         include/crate/compression/stuffit_arsenic.hh
         include/crate/compression/zoo_lzw.hh
+        include/crate/core/bit_reader.hh
         include/crate/core/bitstream.hh
         include/crate/core/crc.hh
         include/crate/core/huffman.hh
@@ -227,7 +227,10 @@ generate_export_header(crate
         EXPORT_FILE_NAME ${PROJECT_BINARY_DIR}/include/crate/crate_export.h
 )
 
-target_link_libraries(crate PUBLIC neutrino::failsafe)
+target_link_libraries(crate
+    PUBLIC neutrino::failsafe
+    PRIVATE $<BUILD_INTERFACE:neutrino::bstream>
+)
 
 target_include_directories(crate
         PUBLIC

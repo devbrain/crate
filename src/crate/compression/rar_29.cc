@@ -208,7 +208,8 @@ result_t<stream_result> rar_29_decompressor::decompress_some(
 
             case state::READ_TABLES_CHECK_PPM: {
                 u32 bit = 0;
-                if (!try_peek_bits(in_ptr, in_end, 1, bit)) {
+                // An empty chunk cannot select LZ over PPM.
+                if ((bits_left_ == 0 && in_ptr == in_end) || !try_peek_bits(in_ptr, in_end, 1, bit)) {
                     if (input_finished) {
                         if (bytes_written() > 0) {
                             state_ = state::DONE;
@@ -599,7 +600,7 @@ result_t<stream_result> rar_29_decompressor::decompress_some(
                 }
 
                 cur_dist_slot_ = dist_number;
-                cur_distance_ = static_cast<size_t>(ddecode_[dist_number] + 1);
+                cur_distance_ = static_cast<size_t>(ddecode_[dist_number]) + 1;
                 cur_dist_bits_ = dbits_[dist_number];
 
                 if (cur_dist_bits_ > 0) {

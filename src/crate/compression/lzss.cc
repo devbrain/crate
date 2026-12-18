@@ -174,21 +174,6 @@ void szdd_lzss_decompressor::init_state() {
     started_ = false;
 }
 
-bool kwaj_lzss_decompressor::try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out) {
-    while (bits_left_ < n) {
-        if (ptr >= end) {
-            return false;
-        }
-        bit_buffer_ |= static_cast <u64>(*ptr++) << bits_left_;
-        bits_left_ += 8;
-    }
-
-    out = static_cast <u32>(bit_buffer_ & ((1ULL << n) - 1));
-    bit_buffer_ >>= n;
-    bits_left_ -= n;
-    return true;
-}
-
 result_t<stream_result> kwaj_lzss_decompressor::decompress_some(
     byte_span input,
     mutable_byte_span output,
@@ -203,7 +188,7 @@ result_t<stream_result> kwaj_lzss_decompressor::decompress_some(
         switch (state_) {
             case state::READ_FLAG: {
                 u32 flag = 0;
-                if (!try_read_bits(in_ptr, in_end, 1, flag)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 1, flag)) {
                     if (input_finished) {
                         state_ = state::DONE;
                         return stream_result::done(
@@ -222,7 +207,7 @@ result_t<stream_result> kwaj_lzss_decompressor::decompress_some(
 
             case state::READ_LITERAL: {
                 u32 value = 0;
-                if (!try_read_bits(in_ptr, in_end, 8, value)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 8, value)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -250,7 +235,7 @@ result_t<stream_result> kwaj_lzss_decompressor::decompress_some(
 
             case state::READ_MATCH_LEN: {
                 u32 len_bits = 0;
-                if (!try_read_bits(in_ptr, in_end, 4, len_bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 4, len_bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
@@ -266,7 +251,7 @@ result_t<stream_result> kwaj_lzss_decompressor::decompress_some(
 
             case state::READ_MATCH_OFF: {
                 u32 off_bits = 0;
-                if (!try_read_bits(in_ptr, in_end, 12, off_bits)) {
+                if (!reader_.try_read_bits(in_ptr, in_end, 12, off_bits)) {
                     if (input_finished) {
                         return crate::make_unexpected(error{error_code::InputBufferUnderflow});
                     }
