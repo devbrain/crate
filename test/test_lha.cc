@@ -1,93 +1,20 @@
+#include "check_error.hh"
+#include "fixture_io.hh"
+#include "binary_fixture.hh"
+#include <crate/core/bit_reader.hh>
 #include "test_streaming.hh"
 #include <crate/compression/lha_new.hh>
 #include <doctest/doctest.h>
 #include <crate/formats/lha.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 using namespace crate;
 
 namespace {
     const auto ARCHIVES_DIR = ::test::lha_dir();
-    const auto OUTPUT_DIR = ::test::lha_dir() / "output";
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
-    bool compare_data(const byte_vector& expected, const byte_vector& actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        return std::memcmp(expected.data(), actual.data(), expected.size()) == 0;
-    }
-
-    struct TestResult {
-        int success = 0;
-        int fail = 0;
-        int unsupported = 0;
-    };
-
-    // Helper function to test an archive directory
-    TestResult test_archive_directory(const std::string& dir_name, bool verify_content = true, [[maybe_unused]] bool quiet = false) {
-        auto archive_dir = ARCHIVES_DIR / dir_name;
-        auto output_dir_path = OUTPUT_DIR / dir_name;
-        TestResult result;
-
-        REQUIRE(std::filesystem::exists(archive_dir));
-
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(archive_dir)) {
-            auto ext = entry.path().extension().string();
-            if (ext != ".lzh" && ext != ".lha" && ext != ".lzs" && ext != ".pma") {
-                continue;
-            }
-
-            auto archive = lha_archive::open(entry.path());
-            if (!archive.has_value()) {
-                result.fail++;
-                continue;
-            }
-
-            auto& files = (*archive)->files();
-            bool all_ok = true;
-
-            for (const auto& file : files) {
-                auto actual = (*archive)->extract(file);
-
-                if (!actual.has_value()) {
-                    if (actual.error().code() == error_code::UnsupportedCompression) {
-                        result.unsupported++;
-                    } else {
-                        all_ok = false;
-                    }
-                    continue;
-                }
-
-                // Verify content if expected output exists
-                if (verify_content) {
-                    auto expected_path = output_dir_path / file.name;
-                    if (std::filesystem::exists(expected_path) && std::filesystem::is_regular_file(expected_path)) {
-                        auto expected = read_file(expected_path);
-                        if (!compare_data(expected, *actual)) {
-                            all_ok = false;
-                        }
-                    }
-                }
-            }
-
-            if (all_ok) {
-                result.success++;
-            } else {
-                result.fail++;
-            }
-        }
-
-        return result;
-    }
 }
 
 TEST_SUITE("LhaArchive - Basic") {
@@ -109,172 +36,85 @@ TEST_SUITE("LhaArchive - Basic") {
     }
 }
 
-TEST_SUITE("LhaArchive - Archive Tests") {
-    // Test cases using actual LHA archives from lhasa test suite
-
-    TEST_CASE("lha_unix114i - Unix LHA archives") {
-        auto result = test_archive_directory("lha_unix114i");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha213 - MS-DOS LHA 2.13") {
-        auto result = test_archive_directory("lha213");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha255e - MS-DOS LHA 2.55e") {
-        auto result = test_archive_directory("lha255e");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("larc333 - LArc 3.33") {
-        auto result = test_archive_directory("larc333");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lharc113 - LHarc 1.13") {
-        auto result = test_archive_directory("lharc113");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lharc_atari_313a - LHarc Atari 3.13a") {
-        auto result = test_archive_directory("lharc_atari_313a");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lhark04d - LHark 0.4d") {
-        auto result = test_archive_directory("lhark04d");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_amiga_122 - LHA Amiga 1.22") {
-        auto result = test_archive_directory("lha_amiga_122");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_amiga_212 - LHA Amiga 2.12") {
-        auto result = test_archive_directory("lha_amiga_212");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_os2_208 - LHA OS/2 2.08") {
-        auto result = test_archive_directory("lha_os2_208");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_os9_211c - LHA OS-9 2.11c") {
-        auto result = test_archive_directory("lha_os9_211c");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_osk_201 - LHA OS-9/68k 2.01") {
-        auto result = test_archive_directory("lha_osk_201");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lha_x68k_213 - LHA X68000 2.13") {
-        auto result = test_archive_directory("lha_x68k_213");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lhmelt_16536 - LHMelt 1.65.36") {
-        auto result = test_archive_directory("lhmelt_16536");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("explzh_723 - Explzh 7.23") {
-        auto result = test_archive_directory("explzh_723");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("unlha32 - UnLHA32") {
-        auto result = test_archive_directory("unlha32");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lh2_222 - LH2 2.22") {
-        auto result = test_archive_directory("lh2_222");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("maclha_224 - MacLHA 2.24") {
-        auto result = test_archive_directory("maclha_224");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("morphos_lha_2717 - MorphOS LHA 2.717") {
-        auto result = test_archive_directory("morphos_lha_2717");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("tascal_lha_051h - Tascal LHA 0.51h") {
-        auto result = test_archive_directory("tascal_lha_051h");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("pmarc124 - PMarc 1.24") {
-        auto result = test_archive_directory("pmarc124");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("pmarc2 - PMarc 2") {
-        auto result = test_archive_directory("pmarc2");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("lengths - Length edge cases") {
-        auto result = test_archive_directory("lengths");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("generated - Generated test archives") {
-        // Archives are in subdirectories (lzs/, pm1/)
-        auto result = test_archive_directory("generated");
-        CHECK(result.fail == 0);
-        CHECK(result.success > 0);
-    }
-
-    TEST_CASE("regression - Regression tests") {
-        // The regression directory contains intentionally broken archives
-        // like truncated.lzh, which are expected to fail.
-        // We just verify we don't crash on them.
-        auto result = test_archive_directory("regression", true, true);
-        // Some archives may parse (success) and some may fail — that's expected.
-        // But we must have processed at least one archive.
-        CHECK(result.success + result.fail > 0);
+TEST_CASE("LHA archive directories match supported, unsupported and reference counts") {
+    struct directory {
+        const char* name;
+        int archives, extracted, compared, unsupported;
+    };
+    const directory cases[] = {
+        {"explzh_723", 15, 15, 9, 0},
+        {"generated", 3, 2, 1, 32},
+        {"larc333", 5, 5, 1, 0},
+        {"lengths", 9, 9, 0, 0},
+        {"lh2_222", 6, 10, 1, 0},
+        {"lha213", 4, 4, 1, 0},
+        {"lha255e", 3, 3, 1, 0},
+        {"lha_amiga_122", 10, 13, 3, 0},
+        {"lha_amiga_212", 5, 5, 2, 0},
+        {"lha_os2_208", 9, 9, 3, 0},
+        {"lha_os9_211c", 9, 9, 3, 0},
+        {"lha_osk_201", 12, 12, 6, 0},
+        {"lha_unix114i", 24, 17, 9, 0},
+        {"lha_x68k_213", 9, 9, 3, 0},
+        {"lharc113", 4, 4, 1, 0},
+        {"lharc_atari_313a", 11, 11, 6, 0},
+        {"lhark04d", 4, 4, 2, 0},
+        {"lhmelt_16536", 14, 14, 8, 0},
+        {"maclha_224", 16, 16, 3, 0},
+        {"morphos_lha_2717", 19, 19, 9, 0},
+        {"pmarc124", 4, 1, 0, 4},
+        {"pmarc2", 4, 1, 0, 3},
+        {"regression", 10, 13, 0, 0},
+        {"tascal_lha_051h", 3, 3, 1, 0},
+        {"unlha32", 4, 0, 0, 4},
+    };
+    const auto reference = ::test::read_file(ARCHIVES_DIR / "compressed/lh0.bin");
+    REQUIRE(reference.size() == 18092);
+    for (const auto& c : cases) {
+        CAPTURE(std::string(c.name));
+        int archives = 0, extracted = 0, compared = 0, unsupported = 0;
+        for (const auto& item : std::filesystem::recursive_directory_iterator(ARCHIVES_DIR / c.name)) {
+            const auto ext = item.path().extension();
+            if (ext != ".lzh" && ext != ".lha" && ext != ".lzs" && ext != ".pma") continue;
+            CAPTURE(item.path());
+            auto archive = lha_archive::open(item.path());
+            REQUIRE(archive);
+            ++archives;
+            for (const auto& file : (*archive)->files()) {
+                if (file.is_directory) continue;
+                CAPTURE(file.name);
+                auto bytes = (*archive)->extract(file);
+                if (item.path().filename() == "truncated.lzh") {
+                    REQUIRE_FALSE(bytes);
+                    CHECK(bytes.error().code() == error_code::TruncatedArchive);
+                } else if (!bytes && bytes.error().code() == error_code::UnsupportedCompression) {
+                    ++unsupported;
+                } else {
+                    REQUIRE(bytes);
+                    ++extracted;
+                    CHECK(bytes->size() == file.uncompressed_size);
+                    // The Lhasa fixtures use the same GPL-2 text across encoders.
+                    if (file.uncompressed_size == reference.size()) {
+                        CHECK(*bytes == reference);
+                        ++compared;
+                    }
+                }
+            }
+        }
+        CHECK(archives == c.archives);
+        CHECK(extracted == c.extracted);
+        CHECK(compared == c.compared);
+        CHECK(unsupported == c.unsupported);
     }
 }
 
 TEST_CASE("LH5, LH6 and LH7 stream the raw Lhasa samples") {
     auto root = ARCHIVES_DIR / "compressed";
-    const auto expected = read_file(root / "lh0.bin");
+    const auto expected = ::test::read_file(root / "lh0.bin");
     REQUIRE(expected.size() == 18092);
     for (unsigned method : {5u, 6u, 7u}) {
         CAPTURE(method);
-        const auto input = read_file(root / ("lh" + std::to_string(method) + ".bin"));
+        const auto input = ::test::read_file(root / ("lh" + std::to_string(method) + ".bin"));
         lha_new_decompressor dec(method == 5 ? 14 : method + 10, method == 5 ? 4 : 5);
         for (size_t chunk : {1u, 3u, 64u}) {
             CAPTURE(chunk);
@@ -292,4 +132,133 @@ TEST_CASE("LH5 extended length continues after the initial three bits") {
     lha_new_decompressor decoder(14, 4);
     const auto bytes = crate::test::decompress_chunked(decoder, input, 1, 1);
     REQUIRE(bytes == byte_vector{'A'});
+}
+
+TEST_CASE("Legacy LH1, LZS and LHark decode the complete reference bytes") {
+    const auto expected = ::test::read_file(ARCHIVES_DIR / "compressed/lh0.bin");
+    REQUIRE(expected.size() == 18092);
+    for (const char* path : {"lharc113/lh1.lzh", "generated/lzs/lzs.lzs", "lhark04d/lh7.lzh"}) {
+        CAPTURE(std::string(path));
+        auto archive = lha_archive::open(ARCHIVES_DIR / path);
+        REQUIRE(archive.has_value());
+        REQUIRE((*archive)->files().size() == 1);
+        CHECK((*archive)->extract((*archive)->files().front()).value() == expected);
+    }
+}
+
+TEST_CASE("Legacy LHA peek at end preserves the unread prefix") {
+    const byte data[]{0xA5};
+    const byte* ptr = data;
+    msb_reader reader;
+    u32 value = 0;
+    REQUIRE(reader.try_read_bits(ptr, data + 1, 3, value));
+    CHECK_FALSE(reader.try_peek_bits(ptr, data + 1, 8, value));
+    REQUIRE(reader.try_read_bits(ptr, data + 1, 5, value));
+    CHECK(value == 5);
+}
+
+namespace {
+    byte_vector stored_header(byte level) {
+        const size_t base = level == 0 ? 25 : level == 1 ? 28 : level == 2 ? 30 : 38;
+        byte_vector data(base, 0);
+        std::memcpy(data.data() + 2, "-lh0-", 5);
+        ::test::put_le(data, 7, level == 1 ? 9 : 1);
+        ::test::put_le(data, 11, 1);
+        data[20] = level;
+        if (level < 2) {
+            data[0] = static_cast<byte>(base - 2);
+            data[21] = 1;
+            data[22] = 'x';
+            ::test::put_le(data, 23, 0x30c0, 2); // CRC-16-IBM of A
+            if (level == 1) {
+                data[25] = 'M';
+                data[26] = 4;
+                data.insert(data.end(), {0x7f, 1, 4, 0, 0x7f, 2, 0, 0});
+            }
+            for (size_t i = 2; i < base; ++i) data[1] += data[i];
+        } else {
+            const size_t width = level == 2 ? 2 : 4;
+            ::test::put_le(data, 0, level == 2 ? base : 4, 2);
+            ::test::put_le(data, 21, 0x30c0, 2);
+            if (level == 3) ::test::put_le(data, 24, base);
+            const size_t ext = level == 2 ? 24 : 28;
+            ::test::put_le(data, ext, width + 2, width);
+            data[ext + width] = 1;
+            data[ext + width + 1] = 'x';
+        }
+        data.push_back('A');
+        return data;
+    }
+}
+
+TEST_CASE("Each LHA header level ends before its stored data and the next record") {
+    for (byte level : std::array<byte, 4>{0, 1, 2, 3}) {
+        CAPTURE(level);
+        auto data = stored_header(level);
+        auto next = stored_header(0);
+        auto offset = data.size() - 1;
+        data.insert(data.end(), next.begin(), next.end());
+        auto archive = lha_archive::open(data);
+        REQUIRE(archive.has_value());
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == 2);
+        CHECK(files[0].folder_offset == offset);
+        CHECK(files[1].folder_offset == offset + next.size());
+        CHECK(files[0].compressed_size == 1);
+        CHECK(files[0].uncompressed_size == 1);
+        CHECK(files[0].name == "x");
+        CHECK((*archive)->extract(files[0]).value() == byte_vector{'A'});
+    }
+}
+
+TEST_CASE("LHA header checksums, truncated records and payload CRCs are distinct") {
+    auto data = stored_header(0);
+    data.back() = 'B';
+    auto archive = lha_archive::open(data).value();
+    ::test::check_error(archive->extract(archive->files().front()), error_code::InvalidChecksum);
+    data[1] ^= 1;
+    ::test::check_error(lha_archive::open(data), error_code::InvalidChecksum);
+    for (byte level : std::array<byte, 4>{0, 1, 2, 3}) {
+        data = stored_header(level);
+        data.resize(23);
+        ::test::check_error(lha_archive::open(data), error_code::TruncatedArchive);
+    }
+}
+
+TEST_CASE("LHA directory extensions use the archive separator at both word widths") {
+    for (bool wide : {false, true}) {
+        const auto path = wide ? "lha_os2_208/h3_subdir.lzh" : "explzh_723/h2_subdir.lzh";
+        auto archive = lha_archive::open(ARCHIVES_DIR / path).value();
+        REQUIRE(archive->files().size() == 1);
+        const auto& entry = archive->files().front();
+        CHECK(entry.name == (wide ? "subdir/subdir2/HELLO.TXT" : "subdir/subdir2/hello.txt"));
+        CHECK(entry.folder_offset == (wide ? 256u : 248u));
+        CHECK(archive->extract(entry).value().size() == (wide ? 14u : 12u));
+    }
+}
+
+TEST_CASE("LHA and ZOO preserve distinct zero-count and offset policies") {
+    lha_new_decompressor lha(14, 4);
+    lzh_decompressor zoo(lzh_format::LH5);
+    const byte_vector zero{0, 0, 0, 0, 4, 0x10, 0};
+    CHECK(crate::test::decompress_chunked(lha, zero, 1, 1).empty());
+    CHECK(crate::test::decompress_chunked(zoo, zero, 1, 127) == byte_vector(65536, 'A'));
+
+    const byte_vector wide{0, 1, 0, 0, 4, 0x10, 0xf0};
+    lha.reset();
+    zoo.reset();
+    CHECK(crate::test::decompress_chunked(lha, wide, 1, 1) == byte_vector{'A'});
+    byte_vector out(8);
+    auto invalid = zoo.decompress_some(wide, out, true);
+    REQUIRE_FALSE(invalid);
+    CHECK(invalid.error().code() == error_code::InvalidHuffmanTable);
+
+    const byte_vector extended{0, 1, 0, 0, 4, 0x11, 0xe0};
+    const byte_vector copy{0, 1, 0, 0, 0x10, 0, 0};
+    for (decompressor* decoder : std::array<decompressor*, 2>{&lha, &zoo}) {
+        decoder->reset();
+        CHECK(crate::test::decompress_chunked(*decoder, extended, 1, 1) == byte_vector{'A'});
+        decoder->reset();
+        CHECK(crate::test::decompress_chunked(*decoder, copy, 1, 1) == byte_vector(3, ' '));
+    }
 }

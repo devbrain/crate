@@ -21,6 +21,7 @@ private:
     zip_archive();
     void_result_t parse();
 
+    friend struct archive_loader;
     struct impl;
     std::unique_ptr<impl> pimpl_;
 };

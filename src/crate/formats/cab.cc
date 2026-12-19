@@ -1,4 +1,5 @@
 #include <crate/formats/cab.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/core/lru_cache.hh>
 #include <crate/core/path.hh>
 #include <crate/compression/mszip.hh>
@@ -45,6 +46,7 @@ namespace {
             u32 data_offset = 0;
             u16 num_blocks = 0;
             u16 comp_type = 0;
+            u64 extent = 0;
         };
     }
 
@@ -62,67 +64,42 @@ namespace {
         : pimpl_(std::make_unique <impl>()) {
     }
 
-    result_t <std::unique_ptr <cab_archive>> cab_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <cab_archive>(new cab_archive());
-        archive->pimpl_->data_.assign(data.begin(), data.end());
-
-        auto result = archive->parse();
-        if (!result) return crate::make_unexpected(result.error());
-
-        return archive;
+    result_t<std::unique_ptr<cab_archive>> cab_archive::open(byte_span data) {
+        return archive_loader::open<cab_archive>(byte_vector(data.begin(), data.end()));
     }
 
-    result_t <std::unique_ptr <cab_archive>> cab_archive::open(const std::filesystem::path& path) {
-        auto file = file_input_stream::open(path);
-        if (!file) return crate::make_unexpected(file.error());
-
-        auto size = file->size();
-        if (!size) return crate::make_unexpected(size.error());
-
-        byte_vector data(*size);
-        auto read = file->read(data);
-        if (!read) return crate::make_unexpected(read.error());
-
-        return open(data);
+    result_t<std::unique_ptr<cab_archive>> cab_archive::open(const std::filesystem::path& path) {
+        return archive_loader::open<cab_archive>(detail::read_file(path));
     }
 
-    result_t <std::unique_ptr <cab_archive>> cab_archive::open(std::istream& stream) {
-        auto data = read_stream(stream);
-        if (!data) return crate::make_unexpected(data.error());
-        return open(*data);
+    result_t<std::unique_ptr<cab_archive>> cab_archive::open(std::istream& stream) {
+        return archive_loader::open<cab_archive>(read_stream(stream));
     }
 
     const std::vector <file_entry>& cab_archive::files() const { return pimpl_->files_; }
 
     result_t <byte_vector> cab_archive::extract(const file_entry& entry) {
-        // Find total folder size for decompression
-        size_t folder_size = 0;
-        for (const auto& f : pimpl_->files_) {
-            if (f.folder_index == entry.folder_index) {
-                auto end = f.folder_offset + f.uncompressed_size;
-                if (end > folder_size) folder_size = end;
+        if (entry.folder_index >= pimpl_->folders_.size()) {
+            return make_unexpected(error{error_code::FolderNotFound});
+        }
+        auto& cache = pimpl_->folder_cache;
+        auto* bytes = cache.get(entry.folder_index);
+        if (!bytes) {
+            const auto extent = pimpl_->folders_[entry.folder_index].extent;
+            if (extent > MAX_FOLDER_SIZE) {
+                return make_unexpected(error{error_code::AllocationLimitExceeded, "Folder size exceeds maximum allowed"});
             }
+            auto decoded = decompress_folder(entry.folder_index, static_cast<size_t>(extent));
+            if (!decoded) return make_unexpected(decoded.error());
+            bytes = &cache.put(entry.folder_index, std::move(*decoded));
         }
-
-        // Guard against cab bombs - reject unreasonably large allocations
-        if (folder_size > MAX_FOLDER_SIZE) {
-            return crate::make_unexpected(error{error_code::AllocationLimitExceeded,
-                "Folder size exceeds maximum allowed (" + std::to_string(folder_size) + " bytes)"});
+        if (entry.folder_offset > bytes->size() || entry.uncompressed_size > bytes->size() - entry.folder_offset) {
+            return make_unexpected(error{error_code::CorruptData, "File extends beyond folder data"});
         }
-
-        auto folder_data = decompress_folder(entry.folder_index, folder_size);
-        if (!folder_data) return crate::make_unexpected(folder_data.error());
-
-        if (entry.folder_offset + entry.uncompressed_size > folder_data->size()) {
-            return crate::make_unexpected(error{
-                error_code::CorruptData,
-                "File extends beyond folder data"
-            });
-        }
-
-        byte_vector result(entry.uncompressed_size);
-        std::copy_n(folder_data->begin() + static_cast <std::ptrdiff_t>(entry.folder_offset),
-                    entry.uncompressed_size, result.begin());
+        // A progress callback can extract another member and evict the folder.
+        const auto member = byte_span(*bytes).subspan(static_cast<size_t>(entry.folder_offset),
+                                                      static_cast<size_t>(entry.uncompressed_size));
+        byte_vector result(member.begin(), member.end());
 
         if (byte_progress_cb_) {
             byte_progress_cb_(entry, result.size(), result.size());
@@ -229,6 +206,11 @@ namespace {
             } catch (const bstream::eof_error&) {
                 return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated filename in file entry"});
             }
+            // Continuation markers are resolved only at extraction time.
+            if (entry.folder_index < pimpl_->folders_.size()) {
+                auto& extent = pimpl_->folders_[entry.folder_index].extent;
+                extent = std::max(extent, entry.folder_offset + entry.uncompressed_size);
+            }
             pimpl_->files_.push_back(std::move(entry));
         }
 
@@ -236,20 +218,11 @@ namespace {
     }
 
     result_t <byte_vector> cab_archive::decompress_folder(u32 folder_index, size_t max_size) try {
-        if (folder_index >= pimpl_->folders_.size()) {
-            return crate::make_unexpected(error{error_code::FolderNotFound});
-        }
-
-        // Check cache
-        if (auto cached = pimpl_->folder_cache.get(folder_index)) {
-            return **cached;
-        }
-
         const auto& folder = pimpl_->folders_[folder_index];
         auto comp = static_cast <CompressionType>(folder.comp_type & 0x000F);
 
         // Create appropriate decompressor
-        std::unique_ptr <decompressor> decompressor;
+        std::unique_ptr<decompressor> decompressor;
         switch (comp) {
             case CompressionType::None:
                 break;
@@ -301,7 +274,6 @@ namespace {
                 break;
         }
 
-        pimpl_->folder_cache.put(folder_index, output);
         return output;
     } catch (const bstream::eof_error&) {
         return crate::make_unexpected(error{error_code::TruncatedArchive});

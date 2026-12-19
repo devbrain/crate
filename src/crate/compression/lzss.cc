@@ -37,7 +37,6 @@ result_t<stream_result> szdd_lzss_decompressor::decompress_some(
                 }
                 control_byte_ = input[in_pos++];
                 current_bit_ = 0;
-                started_ = true;
 
                 // Determine next state based on first bit
                 if (control_byte_ & (1 << current_bit_)) {
@@ -171,7 +170,6 @@ void szdd_lzss_decompressor::init_state() {
     match_lo_ = 0;
     match_pos_ = 0;
     match_remaining_ = 0;
-    started_ = false;
 }
 
 result_t<stream_result> kwaj_lzss_decompressor::decompress_some(

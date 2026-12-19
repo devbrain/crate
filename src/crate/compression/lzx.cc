@@ -1,10 +1,11 @@
 #include <crate/compression/lzx.hh>
+#include <crate/core/decode_cursor.hh>
 
 namespace crate {
 
 result_t<std::unique_ptr<lzx_decompressor>> lzx_decompressor::create(unsigned window_bits, lzx_mode mode) {
     if (window_bits < lzx::MIN_WINDOW_BITS || window_bits > lzx::MAX_WINDOW_BITS) {
-        return crate::make_unexpected(error{error_code::InvalidParameter, "LXZ window_bits must be 15-21"});
+        return crate::make_unexpected(error{error_code::InvalidParameter, "LZX window_bits must be 15-21"});
     }
     return std::make_unique<lzx_decompressor>(window_bits, mode);
 }
@@ -19,9 +20,6 @@ result_t<stream_result> lzx_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
 
     if (!expected_output_set()) {
         return crate::make_unexpected(error{
@@ -29,66 +27,48 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             "Expected size required for bounded decompression"
         });
     }
-    auto bytes_read = [&]() -> size_t {
-        return static_cast <size_t>(in_ptr - input.data());
+    detail::decode_cursor io(input, output.first(output_limit(output.size())));
+    auto finalize = [&](decode_status status) {
+        auto result = account_output(io.bytes_read(), io.bytes_written(), status);
+        if (result.finished()) state_ = state::DONE;
+        return result;
     };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast <size_t>(out_ptr - output.data());
+    if (io.out == io.out_end) return finalize(decode_status::needs_more_output);
+
+    // Short and extended lengths share the same offset state machine.
+    auto begin_match = [&] {
+        if (position_slot_ < 3) {
+            if (position_slot_ == 1) std::swap(R0_, R1_);
+            if (position_slot_ == 2) std::swap(R0_, R2_);
+            match_offset_ = R0_;
+        } else {
+            extra_bits_ = lzx::extra_bits[position_slot_];
+            verbatim_bits_ = aligned_bits_ = 0;
+            if (extra_bits_ > 0) {
+                verbatim_bits_needed_ = use_aligned_ && extra_bits_ >= 3 ? extra_bits_ - 3 : extra_bits_;
+                state_ = state::READ_OFFSET_VERBATIM;
+                return;
+            }
+            match_offset_ = lzx::position_base[position_slot_] - 2;
+            R2_ = R1_;
+            R1_ = R0_;
+            R0_ = match_offset_;
+        }
+        match_remaining_ = match_length_;
+        state_ = state::COPY_MATCH;
     };
-    auto finalize = [&](decode_status status) -> stream_result {
-        size_t read = bytes_read();
-        size_t written = bytes_written();
-        advance_output(written);
-
-        if (expected_output_set() && total_output_written() >= expected_output_size()) {
-            state_ = state::DONE;
-            return stream_result::done(read, written);
-        }
-
-        if (status == decode_status::needs_more_input) {
-            return stream_result::need_input(read, written);
-        }
-        if (status == decode_status::needs_more_output) {
-            return stream_result::need_output(read, written);
-        }
-
-        state_ = state::DONE;
-        return stream_result::done(read, written);
-    };
-
-    size_t output_limit = output.size();
-    if (expected_output_set()) {
-        size_t written = total_output_written();
-        if (written >= expected_output_size()) {
-            state_ = state::DONE;
-            return stream_result::done(bytes_read(), 0);
-        }
-        size_t remaining = expected_output_size() - written;
-        if (remaining == 0) {
-            state_ = state::DONE;
-            return stream_result::done(bytes_read(), 0);
-        }
-        if (output_limit > remaining) {
-            output_limit = remaining;
-        }
-    }
-    byte* out_end = output.data() + output_limit;
-    if (out_ptr >= out_end) {
-        return stream_result::need_output(bytes_read(), bytes_written());
-    }
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_CAB_HEADER: {
                 // CAB LZX: read 1 bit for E8 translation flag
                 u32 e8_flag = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 1, e8_flag)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 1, e8_flag)) {
                     goto need_input;
                 }
                 if (e8_flag) {
                     state_ = state::READ_CAB_FILESIZE;
                 } else {
-                    e8_filesize_ = 0;
                     cab_header_read_ = true;
                     state_ = state::READ_BLOCK_TYPE;
                 }
@@ -98,10 +78,9 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::READ_CAB_FILESIZE: {
                 // CAB LZX: E8 file size is 32 bits
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 32, value)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 32, value)) {
                     goto need_input;
                 }
-                e8_filesize_ = value;
                 cab_header_read_ = true;
                 state_ = state::READ_BLOCK_TYPE;
                 break;
@@ -116,14 +95,14 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 }
 
                 // Check if we've already produced enough output
-                size_t total = total_output_written() + bytes_written();
+                size_t total = total_output_written() + io.bytes_written();
                 if (expected_output_set() && total >= expected_output_size()) {
                     state_ = state::DONE;
                     break;
                 }
 
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 3, value)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 3, value)) {
                     goto need_input;
                 }
                 block_type_ = static_cast <u8>(value);
@@ -135,7 +114,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 // LZX block size is 24 bits: first 16 bits, then 8 bits
                 // Final size = (16-bit value << 8) | 8-bit value
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 16, value)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 16, value)) {
                     goto need_input;
                 }
                 block_size_ = static_cast <size_t>(value) << 8;
@@ -145,7 +124,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::READ_BLOCK_SIZE_LO: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 8, value)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 8, value)) {
                     goto need_input;
                 }
                 block_size_ |= static_cast <size_t>(value);
@@ -173,7 +152,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             case state::READ_ALIGNED_TREE: {
                 while (aligned_len_idx_ < lzx::NUM_ALIGNED_SYMBOLS) {
                     u32 len = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
+                    if (!reader_.try_read_bits(io.in, io.in_end, 3, len)) {
                         goto need_input;
                     }
                     aligned_lengths_[aligned_len_idx_++] = static_cast <u8>(len);
@@ -188,7 +167,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             }
 
             case state::READ_MAIN_TREE_0: {
-                auto result = advance_tree_reader(in_ptr, in_end);
+                auto result = advance_tree_reader(io.in, io.in_end);
                 if (!result) {
                     return crate::make_unexpected(result.error());
                 }
@@ -202,7 +181,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             }
 
             case state::READ_MAIN_TREE_1: {
-                auto result = advance_tree_reader(in_ptr, in_end);
+                auto result = advance_tree_reader(io.in, io.in_end);
                 if (!result) {
                     return crate::make_unexpected(result.error());
                 }
@@ -221,7 +200,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
             }
 
             case state::READ_LENGTH_TREE: {
-                auto result = advance_tree_reader(in_ptr, in_end);
+                auto result = advance_tree_reader(io.in, io.in_end);
                 if (!result) {
                     return crate::make_unexpected(result.error());
                 }
@@ -248,11 +227,11 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                     break;
                 }
 
-                if (out_ptr >= out_end) {
+                if (io.out >= io.out_end) {
                     goto need_output;
                 }
 
-                auto decode = try_decode(main_decoder_, main_symbol_, in_ptr, in_end);
+                auto decode = try_decode(main_decoder_, main_symbol_, io.in, io.in_end);
                 if (!decode) {
                     return crate::make_unexpected(decode.error());
                 }
@@ -262,7 +241,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
                 if (main_symbol_ < lzx::NUM_CHARS) {
                     u8 value = static_cast <u8>(main_symbol_);
-                    *out_ptr++ = value;
+                    *io.out++ = value;
                     window_[window_pos_++ & (window_size_ - 1)] = value;
                     block_remaining_--;
                     frame_output_++;
@@ -280,46 +259,13 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
                 match_length_ = length_header_ + lzx::MIN_MATCH;
 
-                if (position_slot_ == 0) {
-                    match_offset_ = R0_;
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else if (position_slot_ == 1) {
-                    match_offset_ = R1_;
-                    std::swap(R0_, R1_);
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else if (position_slot_ == 2) {
-                    match_offset_ = R2_;
-                    std::swap(R0_, R2_);
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else {
-                    extra_bits_ = lzx::extra_bits[position_slot_];
-                    verbatim_bits_ = 0;
-                    aligned_bits_ = 0;
-                    if (use_aligned_ && extra_bits_ >= 3) {
-                        verbatim_bits_needed_ = extra_bits_ - 3;
-                        state_ = state::READ_OFFSET_VERBATIM;
-                    } else if (extra_bits_ > 0) {
-                        verbatim_bits_needed_ = extra_bits_;
-                        state_ = state::READ_OFFSET_VERBATIM;
-                    } else {
-                        // For position_slot >= 3, offset = position_base - 2
-                        match_offset_ = lzx::position_base[position_slot_] - 2;
-                        R2_ = R1_;
-                        R1_ = R0_;
-                        R0_ = match_offset_;
-                        match_remaining_ = match_length_;
-                        state_ = state::COPY_MATCH;
-                    }
-                }
+                begin_match();
                 break;
             }
 
             case state::READ_LENGTH_SYMBOL: {
                 u16 len_sym = 0;
-                auto decode = try_decode(length_decoder_, len_sym, in_ptr, in_end);
+                auto decode = try_decode(length_decoder_, len_sym, io.in, io.in_end);
                 if (!decode) {
                     return crate::make_unexpected(decode.error());
                 }
@@ -328,47 +274,14 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 }
                 match_length_ = len_sym + lzx::NUM_PRIMARY_LENGTHS + lzx::MIN_MATCH;
 
-                if (position_slot_ == 0) {
-                    match_offset_ = R0_;
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else if (position_slot_ == 1) {
-                    match_offset_ = R1_;
-                    std::swap(R0_, R1_);
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else if (position_slot_ == 2) {
-                    match_offset_ = R2_;
-                    std::swap(R0_, R2_);
-                    match_remaining_ = match_length_;
-                    state_ = state::COPY_MATCH;
-                } else {
-                    extra_bits_ = lzx::extra_bits[position_slot_];
-                    verbatim_bits_ = 0;
-                    aligned_bits_ = 0;
-                    if (use_aligned_ && extra_bits_ >= 3) {
-                        verbatim_bits_needed_ = extra_bits_ - 3;
-                        state_ = state::READ_OFFSET_VERBATIM;
-                    } else if (extra_bits_ > 0) {
-                        verbatim_bits_needed_ = extra_bits_;
-                        state_ = state::READ_OFFSET_VERBATIM;
-                    } else {
-                        // For position_slot >= 3, offset = position_base - 2
-                        match_offset_ = lzx::position_base[position_slot_] - 2;
-                        R2_ = R1_;
-                        R1_ = R0_;
-                        R0_ = match_offset_;
-                        match_remaining_ = match_length_;
-                        state_ = state::COPY_MATCH;
-                    }
-                }
+                begin_match();
                 break;
             }
 
             case state::READ_OFFSET_VERBATIM: {
                 if (verbatim_bits_needed_ > 0) {
                     u32 bits = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, verbatim_bits_needed_, bits)) {
+                    if (!reader_.try_read_bits(io.in, io.in_end, verbatim_bits_needed_, bits)) {
                         goto need_input;
                     }
                     verbatim_bits_ = bits;
@@ -391,7 +304,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::READ_OFFSET_ALIGNED: {
                 u16 aligned_sym = 0;
-                auto decode = try_decode(aligned_decoder_, aligned_sym, in_ptr, in_end);
+                auto decode = try_decode(aligned_decoder_, aligned_sym, io.in, io.in_end);
                 if (!decode) {
                     return crate::make_unexpected(decode.error());
                 }
@@ -411,11 +324,11 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::COPY_MATCH: {
                 while (match_remaining_ > 0 && block_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
+                    if (io.out >= io.out_end) {
                         goto need_output;
                     }
                     u8 value = window_[(window_pos_ - match_offset_) & (window_size_ - 1)];
-                    *out_ptr++ = value;
+                    *io.out++ = value;
                     window_[window_pos_++ & (window_size_ - 1)] = value;
                     match_remaining_--;
                     block_remaining_--;
@@ -436,7 +349,7 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 // payload are in byte order, outside the MSB word stream.
                 if (!reader_.bits_in_buffer()) {
                     u32 padding = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 16, padding)) goto need_input;
+                    if (!reader_.try_read_bits(io.in, io.in_end, 16, padding)) goto need_input;
                 } else {
                     reader_.align_to_word();
                 }
@@ -444,21 +357,21 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 break;
 
             case state::UNCOMPRESSED_R0:
-                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R0_)) {
+                if (!offsets_.try_read_bits(io.in, io.in_end, 32, R0_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_R1;
                 break;
 
             case state::UNCOMPRESSED_R1:
-                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R1_)) {
+                if (!offsets_.try_read_bits(io.in, io.in_end, 32, R1_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_R2;
                 break;
 
             case state::UNCOMPRESSED_R2:
-                if (!offsets_.try_read_bits(in_ptr, in_end, 32, R2_)) {
+                if (!offsets_.try_read_bits(io.in, io.in_end, 32, R2_)) {
                     goto need_input;
                 }
                 state_ = state::UNCOMPRESSED_COPY;
@@ -466,12 +379,12 @@ result_t<stream_result> lzx_decompressor::decompress_some(
 
             case state::UNCOMPRESSED_COPY:
                 while (block_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
+                    if (io.out >= io.out_end) {
                         goto need_output;
                     }
-                    if (in_ptr == in_end) goto need_input;
-                    const u8 value = *in_ptr++;
-                    *out_ptr++ = value;
+                    if (io.in == io.in_end) goto need_input;
+                    const u8 value = *io.in++;
+                    *io.out++ = value;
                     window_[window_pos_++ & (window_size_ - 1)] = value;
                     block_remaining_--;
                     frame_output_++;
@@ -487,8 +400,8 @@ result_t<stream_result> lzx_decompressor::decompress_some(
                 break;
 
             case state::UNCOMPRESSED_PAD: {
-                if (in_ptr == in_end) goto need_input;
-                ++in_ptr;
+                if (io.in == io.in_end) goto need_input;
+                ++io.in;
                 state_ = state::READ_BLOCK_TYPE;
                 break;
             }
@@ -520,6 +433,10 @@ void lzx_decompressor::set_expected_output_size(size_t size) {
     // Reset bitstream state for new CAB block
     // (but keep window contents, R0/R1/R2, and CAB header state for cross-block continuity)
     // After first block, CAB header is already read, so go straight to READ_BLOCK_TYPE
+    reset_block();
+}
+
+void lzx_decompressor::reset_block() {
     state_ = cab_header_read_ ? state::READ_BLOCK_TYPE : state::READ_CAB_HEADER;
     reader_.reset();
     frame_output_ = 0;
@@ -546,49 +463,9 @@ void lzx_decompressor::set_expected_output_size(size_t size) {
 }
 void lzx_decompressor::init_state() {
     clear_expected_output_size();
-    R0_ = 1;
-    R1_ = 1;
-    R2_ = 1;
     window_pos_ = 0;
     std::fill(window_.begin(), window_.end(), u8(0));
-    std::fill(main_lengths_.begin(), main_lengths_.end(), u8(0));
-    std::fill(length_lengths_.begin(), length_lengths_.end(), u8(0));
-    reader_.reset();
-    e8_filesize_ = 0;
-    // LZX always starts with E8 translation header (1-bit flag + optional 32-bit size)
-    // This applies to both CAB and CHM modes
-    state_ = state::READ_CAB_HEADER;
-    cab_header_read_ = false;
-    frame_output_ = 0;
-    block_type_ = 0;
-    block_size_ = 0;
-    block_remaining_ = 0;
-    use_aligned_ = false;
-    aligned_len_idx_ = 0;
-    std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), u8(0));
-    tree_state_ = tree_state::READ_PRETREE_LENGTHS;
-    run_state_ = run_state::NONE;
-    std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), u8(0));
-    pretree_len_idx_ = 0;
-    lengths_ptr_ = nullptr;
-    lengths_idx_ = 0;
-    lengths_end_ = 0;
-    run_symbol_ = 0;
-    run_bits_ = 0;
-    run_base_ = 0;
-    run_remaining_ = 0;
-    run_value_ = 0;
-    main_symbol_ = 0;
-    position_slot_ = 0;
-    length_header_ = 0;
-    match_length_ = 0;
-    match_offset_ = 0;
-    match_remaining_ = 0;
-    extra_bits_ = 0;
-    verbatim_bits_needed_ = 0;
-    verbatim_bits_ = 0;
-    aligned_bits_ = 0;
-    offsets_.reset();
+    reset_at_interval();
 }
 unsigned lzx_decompressor::calculate_position_slots(unsigned window_bits) {
     // Position slots lookup table from libmspack
@@ -746,39 +623,16 @@ void lzx_decompressor::reset_at_interval() {
     std::fill(main_lengths_.begin(), main_lengths_.end(), u8(0));
     std::fill(length_lengths_.begin(), length_lengths_.end(), u8(0));
     // LZX always re-reads E8 header after a reset (both CAB and CHM)
-    state_ = state::READ_CAB_HEADER;
     cab_header_read_ = false;
-    reader_.reset();
-    frame_output_ = 0;
-    block_type_ = 0;
-    block_size_ = 0;
-    block_remaining_ = 0;
-    use_aligned_ = false;
-    aligned_len_idx_ = 0;
     std::fill(aligned_lengths_.begin(), aligned_lengths_.end(), u8(0));
-    tree_state_ = tree_state::READ_PRETREE_LENGTHS;
-    run_state_ = run_state::NONE;
     std::fill(pretree_lengths_.begin(), pretree_lengths_.end(), u8(0));
-    pretree_len_idx_ = 0;
     lengths_ptr_ = nullptr;
-    lengths_idx_ = 0;
-    lengths_end_ = 0;
+    lengths_idx_ = lengths_end_ = 0;
     run_symbol_ = 0;
     run_bits_ = 0;
     run_base_ = 0;
-    run_remaining_ = 0;
     run_value_ = 0;
-    main_symbol_ = 0;
-    position_slot_ = 0;
-    length_header_ = 0;
-    match_length_ = 0;
-    match_offset_ = 0;
-    match_remaining_ = 0;
-    extra_bits_ = 0;
-    verbatim_bits_needed_ = 0;
-    verbatim_bits_ = 0;
-    aligned_bits_ = 0;
-    offsets_.reset();
+    reset_block();
 }
 
 }  // namespace crate

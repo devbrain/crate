@@ -1,4 +1,5 @@
 #include <crate/compression/stuffit_method13.hh>
+#include <crate/core/decode_cursor.hh>
 #include <algorithm>
 
 namespace crate {
@@ -534,31 +535,21 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
+    detail::decode_cursor io(input, output);
 
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
-
-    bit_lookahead br{reader_, in_ptr, in_end};
+    bit_lookahead br{reader_, io.in, io.in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_HEADER: {
-                if (in_ptr >= in_end) {
+                if (io.in >= io.in_end) {
                     if (input_finished) {
                         state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
-                header_byte_ = static_cast<u8>(*in_ptr++);
+                header_byte_ = static_cast<u8>(*io.in++);
                 code_type_ = header_byte_ >> 4;
                 reuse_first_as_second_ = (header_byte_ & 0x08) != 0;
                 offset_code_size_ = static_cast<size_t>(header_byte_ & 0x07) + 10;
@@ -590,9 +581,9 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
             }
 
             case state::PARSE_FIRST_CODE: {
-                int result = try_parse_dynamic_table(in_ptr, in_end, first_code_, 321);
+                int result = try_parse_dynamic_table(io.in, io.in_end, first_code_, 321);
                 if (result == 0) {
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
                 if (result < 0) {
                     return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse first code table"});
@@ -606,9 +597,9 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                     second_code_ = first_code_;
                     state_ = state::PARSE_OFFSET_CODE;
                 } else {
-                    int result = try_parse_dynamic_table(in_ptr, in_end, second_code_, 321);
+                    int result = try_parse_dynamic_table(io.in, io.in_end, second_code_, 321);
                     if (result == 0) {
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     if (result < 0) {
                         return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse second code table"});
@@ -619,9 +610,9 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
             }
 
             case state::PARSE_OFFSET_CODE: {
-                int result = try_parse_dynamic_table(in_ptr, in_end, offset_code_, offset_code_size_);
+                int result = try_parse_dynamic_table(io.in, io.in_end, offset_code_, offset_code_size_);
                 if (result == 0) {
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
                 if (result < 0) {
                     return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse offset code table"});
@@ -637,9 +628,9 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                     if (sym == -1) {
                         if (input_finished) {
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     return crate::make_unexpected(error{error_code::CorruptData, "Invalid Huffman code"});
                 }
@@ -666,8 +657,8 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
             }
 
             case state::OUTPUT_LITERAL:
-                if (out_ptr == out_end) return stream_result::need_output(bytes_read(), bytes_written());
-                *out_ptr++ = literal_;
+                if (io.out == io.out_end) return io.need_output();
+                *io.out++ = literal_;
                 window_[window_pos_++ % WINDOW_SIZE] = literal_;
                 use_first_code_ = true;
                 state_ = state::DECODE_SYMBOL;
@@ -675,8 +666,8 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::READ_MATCH_LENGTH_10: {
                 u32 len;
-                if (!reader_.try_read_bits(in_ptr, in_end, 10, len)) {
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                if (!reader_.try_read_bits(io.in, io.in_end, 10, len)) {
+                    return io.need_input();
                 }
                 match_length_ = static_cast<size_t>(len) + 65;
                 state_ = state::DECODE_OFFSET;
@@ -685,8 +676,8 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::READ_MATCH_LENGTH_15: {
                 u32 len;
-                if (!reader_.try_read_bits(in_ptr, in_end, 15, len)) {
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                if (!reader_.try_read_bits(io.in, io.in_end, 15, len)) {
+                    return io.need_input();
                 }
                 match_length_ = static_cast<size_t>(len) + 65;
                 state_ = state::DECODE_OFFSET;
@@ -697,7 +688,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 int bit_len = offset_code_.decode(br);
                 if (bit_len < 0) {
                     if (bit_len == -1) {
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     return crate::make_unexpected(error{error_code::CorruptData, "Invalid offset code"});
                 }
@@ -719,8 +710,8 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::READ_OFFSET_EXTRA: {
                 u32 extra;
-                if (!reader_.try_read_bits(in_ptr, in_end, static_cast<unsigned>(offset_bits_), extra)) {
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                if (!reader_.try_read_bits(io.in, io.in_end, static_cast<unsigned>(offset_bits_), extra)) {
+                    return io.need_input();
                 }
                 match_offset_ = (1u << offset_bits_) + extra + 1;
                 match_copied_ = 0;
@@ -730,12 +721,12 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
 
             case state::COPY_MATCH: {
                 while (match_copied_ < match_length_) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
                     size_t src_pos = (window_pos_ - match_offset_ + WINDOW_SIZE) % WINDOW_SIZE;
                     byte b = window_[src_pos];
-                    *out_ptr++ = b;
+                    *io.out++ = b;
                     window_[window_pos_++ % WINDOW_SIZE] = b;
                     match_copied_++;
                 }
@@ -748,7 +739,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

@@ -1,10 +1,10 @@
+#include "fixture_io.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/arc.hh>
 #include <crate/formats/arc_internal.hh>
 #include <crate/core/crc.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 using namespace crate;
@@ -13,18 +13,6 @@ namespace {
     const auto CORPUS_DIR = test::arc_dir();
     const auto LICENSE_FILE = test::testdata_dir() / "LICENSE";
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
-    bool compare_data(const byte_vector& expected, const byte_vector& actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        return std::memcmp(expected.data(), actual.data(), expected.size()) == 0;
-    }
 }
 
 TEST_SUITE("ArcArchive - Basic") {
@@ -89,7 +77,7 @@ TEST_SUITE("ArcArchive - Corpus") {
         auto archive_path = CORPUS_DIR / "store.arc";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = arc_archive::open(archive_path);
@@ -102,14 +90,14 @@ TEST_SUITE("ArcArchive - Corpus") {
 
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Method 3 - Packed (RLE90)") {
         auto archive_path = CORPUS_DIR / "cpm.arc";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(CORPUS_DIR / "READ.COM");
+        auto expected = ::test::read_file(CORPUS_DIR / "READ.COM");
         REQUIRE(expected.size() == 128);
 
         auto archive = arc_archive::open(archive_path);
@@ -127,14 +115,14 @@ TEST_SUITE("ArcArchive - Corpus") {
 
         auto actual = (*archive)->extract(*read_entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Method 4 - Squeezed (Huffman)") {
         auto archive_path = CORPUS_DIR / "cpm.arc";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(CORPUS_DIR / "DDTZ.COM");
+        auto expected = ::test::read_file(CORPUS_DIR / "DDTZ.COM");
         REQUIRE(expected.size() == 9984);
 
         auto archive = arc_archive::open(archive_path);
@@ -151,14 +139,14 @@ TEST_SUITE("ArcArchive - Corpus") {
 
         auto actual = (*archive)->extract(*ddtz_entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Method 8 - Crunched (LZW + RLE)") {
         auto archive_path = CORPUS_DIR / "crunch.arc";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = arc_archive::open(archive_path);
@@ -168,14 +156,14 @@ TEST_SUITE("ArcArchive - Corpus") {
         const auto& entry = (*archive)->files()[0];
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Method 9 - Squashed (LZW 13-bit)") {
         auto archive_path = CORPUS_DIR / "squashed.arc";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = arc_archive::open(archive_path);
@@ -185,7 +173,7 @@ TEST_SUITE("ArcArchive - Corpus") {
         const auto& entry = (*archive)->files()[0];
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Wrong CRC16 - should fail extraction") {

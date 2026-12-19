@@ -47,7 +47,7 @@ const u16 stuffit_arsenic_decompressor::RandomizationTable[256] = {
 void stuffit_arsenic_decompressor::arsenic_model::init(int first_sym, int last_sym, int inc, int freq_limit) {
     increment = inc;
     frequency_limit = freq_limit;
-    num_symbols = static_cast<size_t>(last_sym - first_sym + 1);
+    num_symbols = static_cast<size_t>(last_sym) - static_cast<size_t>(first_sym) + 1;
     for (size_t i = 0; i < num_symbols; i++) {
         symbols[i].symbol = static_cast<int>(i) + first_sym;
         symbols[i].frequency = increment;
@@ -206,7 +206,6 @@ void stuffit_arsenic_decompressor::reset() {
     range_ = ONE;
     code_ = 0;
     init_bits_read_ = 0;
-    decoder_initialized_ = false;
 
     // Initialize models
     initial_model_.init(0, 1, 1, 256);
@@ -245,8 +244,6 @@ void stuffit_arsenic_decompressor::reset() {
     repeat_remaining_ = 0;
 
     header_char_ = 0;
-    bit_string_bits_remaining_ = 0;
-    bit_string_value_ = 0;
 }
 
 result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
@@ -290,7 +287,6 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
                     code_ = (code_ << 1) | bit;
                     init_bits_read_++;
                 }
-                decoder_initialized_ = true;
                 state_ = state::READ_HEADER_A;
                 break;
             }

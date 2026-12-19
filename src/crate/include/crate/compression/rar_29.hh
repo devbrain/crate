@@ -37,14 +37,6 @@ private:
     void init_state();
     void init_tables();
 
-    // Streaming bit reader
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
-
-    // Streaming Huffman decode
-    bool try_decode_number(const byte*& ptr, const byte* end, const rar_decode_table& dec, unsigned& out);
-
     void insert_old_dist(size_t distance);
 
     // State machine states
@@ -96,9 +88,7 @@ private:
     static constexpr u8 sd_bits_[8] = {2, 2, 3, 4, 5, 6, 6, 6};
 
     // Bit buffer for streaming
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
-    size_t total_bits_consumed_ = 0;
+    rar_bit_reader bits_;
 
     // State machine
     state state_ = state::READ_TABLES_ALIGN;
@@ -109,19 +99,15 @@ private:
     // Window buffer
     std::vector<u8> window_;
     size_t unp_ptr_ = 0;
-    size_t wr_ptr_ = 0;
-    bool first_win_done_ = false;
-    bool tables_read_ = false;
 
     // Distance history
     std::array<size_t, 4> old_dist_{};
-    size_t old_dist_ptr_ = 0;
     unsigned last_length_ = 0;
     unsigned low_dist_rep_count_ = 0;
     unsigned prev_low_dist_ = 0;
 
     // Huffman tables
-    rar_block_tables_30 tables_;
+    rar_block_tables tables_;
     std::array<u8, rar::HUFF_TABLE_SIZE30> old_table_{};
 
     // Static decode tables (length/distance)
@@ -135,20 +121,17 @@ private:
     std::array<u8, rar::HUFF_TABLE_SIZE30> main_table_{};
     unsigned table_index_ = 0;
     unsigned cur_length_ = 0;
-    unsigned repeat_count_ = 0;
 
     // Current operation state
     unsigned cur_symbol_ = 0;
     unsigned cur_length_slot_ = 0;
     unsigned cur_length_bits_ = 0;
-    unsigned cur_dist_slot_ = 0;
     unsigned cur_dist_bits_ = 0;
     size_t cur_distance_ = 0;
     unsigned match_remaining_ = 0;
     unsigned dist_num_ = 0;
 
     // PPM support
-    bool ppm_mode_ = false;
     int ppm_esc_char_ = 2;
     rar::ppm::model_ppm ppm_model_;
     std::unique_ptr<rar::ppm::input_adapter> ppm_input_;

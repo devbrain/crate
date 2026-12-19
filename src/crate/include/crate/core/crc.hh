@@ -70,45 +70,6 @@ namespace crate {
         return crc.finalize();
     }
 
-    // CRC-16 implementation (used by RAR old format checksums)
-    // This is NOT a standard CRC - it's a rotate-and-add checksum
-    class CRATE_EXPORT crc16_rar_old {
-        public:
-            crc16_rar_old()
-                : value_(0) {
-            }
-
-            void reset() {
-                value_ = 0;
-            }
-
-            void update(u8 value) {
-                value_ += value;
-                // Rotate left by 1 bit
-                value_ = static_cast<u16>(((value_ & 0x7FFF) << 1) | ((value_ & 0x8000) >> 15));
-            }
-
-            void update(byte_span data) {
-                for (u8 value : data) {
-                    update(value);
-                }
-            }
-
-            [[nodiscard]] u16 finalize() const {
-                return value_;
-            }
-
-        private:
-            u16 value_;
-    };
-
-    /// Convenience function for old RAR checksum
-    inline u16 eval_crc16_rar_old(byte_span data) {
-        crc16_rar_old crc;
-        crc.update(data);
-        return crc.finalize();
-    }
-
     // CRC-16-IBM/ANSI implementation (polynomial 0x8005, reflected)
     // Used by: ARC, ZOO, LHA (some variants)
     namespace detail {

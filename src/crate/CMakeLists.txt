@@ -3,10 +3,7 @@
 # ============================================================================
 
 set(CRATE_SOURCES
-        crate.cc
         compression/ace_lz.cc
-        compression/arc_lzw.cc
-        compression/lha_new.cc
         compression/arj_lz.cc
         compression/decompressor.cc
         compression/decompressing_stream.cc
@@ -20,6 +17,7 @@ set(CRATE_SOURCES
         compression/lzh.cc
         compression/lzss.cc
         compression/lzx.cc
+        compression/lzw.cc
         compression/mszip.cc
         compression/quantum.cc
         compression/rar_15.cc
@@ -33,19 +31,8 @@ set(CRATE_SOURCES
         compression/stuffit_arsenic.cc
         compression/rar_filters.cc
         compression/rar_ppm.cc
-        compression/rar_unpack.cc
         compression/szdd.cc
-        compression/zoo_lzw.cc
-        core/crc.cc
-        core/error.cc
-        core/huffman.cc
-        core/lru_cache.cc
-        core/path.cc
         core/system.cc
-        core/types.cc
-        crypto/aes_decoder.cc
-        crypto/rar_crypt.cc
-        crypto/sha.cc
         formats/ace.cc
         formats/arc.cc
         formats/archive.cc
@@ -96,7 +83,6 @@ set(CRATE_PUBLIC_HEADERS
 
 set(CRATE_PRIVATE_HEADERS
         include/crate/compression/ace_lz.hh
-        include/crate/compression/arc_lzw.hh
         include/crate/compression/arj_lz.hh
         include/crate/compression/ha.hh
         include/crate/compression/hyp.hh
@@ -104,6 +90,7 @@ set(CRATE_PRIVATE_HEADERS
         include/crate/compression/lzh.hh
         include/crate/compression/lzss.hh
         include/crate/compression/lzx.hh
+        include/crate/compression/lzw.hh
         include/crate/compression/mszip.hh
         include/crate/compression/quantum.hh
         include/crate/compression/rar_15.hh
@@ -119,17 +106,20 @@ set(CRATE_PRIVATE_HEADERS
         include/crate/compression/stuffit_lzw.hh
         include/crate/compression/stuffit_method13.hh
         include/crate/compression/stuffit_arsenic.hh
-        include/crate/compression/zoo_lzw.hh
+        include/crate/core/archive_input.hh
         include/crate/core/bit_reader.hh
-        include/crate/core/bitstream.hh
+        include/crate/core/decode_cursor.hh
         include/crate/core/crc.hh
+        include/crate/core/crc_output_stream.hh
         include/crate/core/huffman.hh
         include/crate/core/lru_cache.hh
         include/crate/core/path.hh
         include/crate/crypto/aes_decoder.hh
         include/crate/crypto/rar_crypt.hh
         include/crate/crypto/sha.hh
+        include/crate/formats/decode_member.hh
         include/crate/formats/arc_internal.hh
+        include/crate/formats/rar_internal.hh
         include/crate/formats/hyp_internal.hh
         include/crate/fs/fat_bpb.hh
         include/crate/fs/fat_table.hh

@@ -70,7 +70,6 @@ private:
     std::array<u8, MAX_BITS> gbuf_;
     int bit_offset_ = 0;
     int bits_in_buffer_ = 0;
-    size_t gbuf_bytes_ = 0;      // Bytes currently in gbuf_
 };
 
 }  // namespace crate

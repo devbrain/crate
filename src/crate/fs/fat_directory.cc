@@ -112,14 +112,12 @@ directory_reader::entry_type directory_reader::parse_entry(const u8* entry) {
 
     // Check for volume label
     if (attr & dir_attr::VOLUME_ID) {
-        lfn_parts_.clear();
         return entry_type::VolumeLabel;
     }
 
     // Check for . or .. entries
     if (first_byte == '.') {
         if (entry[1] == ' ' || (entry[1] == '.' && entry[2] == ' ')) {
-            lfn_parts_.clear();
             return entry_type::DotEntry;
         }
     }
@@ -237,7 +235,8 @@ std::optional<dir_entry> directory_reader::next() {
             case entry_type::Deleted:
             case entry_type::VolumeLabel:
             case entry_type::DotEntry:
-                // Skip these entries, but clear LFN on non-LFN entries
+                // Only adjacent long-name fragments belong to the next file.
+                lfn_parts_.clear();
                 continue;
 
             case entry_type::LongName:

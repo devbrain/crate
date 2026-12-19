@@ -1,8 +1,10 @@
 #include <bstream/span_reader.hh>
 #include <crate/formats/zoo.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/core/crc.hh>
+#include <crate/core/crc_output_stream.hh>
 #include <crate/compression/lzh.hh>
-#include <crate/compression/zoo_lzw.hh>
+#include <crate/compression/lzw.hh>
 #include <unordered_set>
 #include <cstring>
 #include <utility>
@@ -53,41 +55,23 @@ namespace crate {
     };
 
     zoo_archive::zoo_archive()
-        : m_pimpl(std::make_unique <impl>()) {}
+        : pimpl_(std::make_unique <impl>()) {}
 
     zoo_archive::~zoo_archive() = default;
 
-    result_t <std::unique_ptr <zoo_archive>> zoo_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <zoo_archive>(new zoo_archive());
-        archive->m_pimpl->data_.assign(data.begin(), data.end());
-
-        auto result = archive->parse();
-        if (!result) return crate::make_unexpected(result.error());
-
-        return archive;
+    result_t<std::unique_ptr<zoo_archive>> zoo_archive::open(byte_span data) {
+        return archive_loader::open<zoo_archive>(byte_vector(data.begin(), data.end()));
     }
 
-    result_t <std::unique_ptr <zoo_archive>> zoo_archive::open(const std::filesystem::path& path) {
-        auto file = file_input_stream::open(path);
-        if (!file) return crate::make_unexpected(file.error());
-
-        auto size = file->size();
-        if (!size) return crate::make_unexpected(size.error());
-
-        byte_vector data(*size);
-        auto read = file->read(data);
-        if (!read) return crate::make_unexpected(read.error());
-
-        return open(data);
+    result_t<std::unique_ptr<zoo_archive>> zoo_archive::open(const std::filesystem::path& path) {
+        return archive_loader::open<zoo_archive>(detail::read_file(path));
     }
 
-    result_t <std::unique_ptr <zoo_archive>> zoo_archive::open(std::istream& stream) {
-        auto data = read_stream(stream);
-        if (!data) return crate::make_unexpected(data.error());
-        return open(*data);
+    result_t<std::unique_ptr<zoo_archive>> zoo_archive::open(std::istream& stream) {
+        return archive_loader::open<zoo_archive>(read_stream(stream));
     }
 
-    const std::vector <file_entry>& zoo_archive::files() const { return m_pimpl->files_; }
+    const std::vector <file_entry>& zoo_archive::files() const { return pimpl_->files_; }
 
     result_t <byte_vector> zoo_archive::extract(const file_entry& entry) {
         vector_output_stream output(entry.uncompressed_size);
@@ -97,32 +81,18 @@ namespace crate {
     }
 
     result_t <size_t> zoo_archive::extract_to(const file_entry& entry, output_stream& dest) {
-        struct crc_output_stream final : output_stream {
-            explicit crc_output_stream(output_stream& dest_stream)
-                : dest(dest_stream) {
-            }
-
-            void_result_t write(byte_span data) override {
-                crc.update(data);
-                return dest.write(data);
-            }
-
-            output_stream& dest;
-            crc_16_ibm crc;
-        };
-
-        if (entry.folder_index >= m_pimpl->members_.size()) {
+        if (entry.folder_index >= pimpl_->members_.size()) {
             return crate::make_unexpected(error{error_code::FileNotInArchive});
         }
 
-        const auto& member = m_pimpl->members_[entry.folder_index];
-        if (member.offset + member.compressed_size > m_pimpl->data_.size()) {
+        const auto& member = pimpl_->members_[entry.folder_index];
+        if (member.offset + member.compressed_size > pimpl_->data_.size()) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
 
-        byte_span compressed(m_pimpl->data_.data() + member.offset, member.compressed_size);
+        byte_span compressed(pimpl_->data_.data() + member.offset, member.compressed_size);
         memory_input_stream input(compressed);
-        crc_output_stream crc_dest(dest);
+        detail::crc_output_stream<crc_16_ibm> crc_dest(dest);
         size_t written = 0;
 
         switch (member.method) {
@@ -134,8 +104,7 @@ namespace crate {
             }
 
             case zoo::LZW: {
-                zoo_lzw_decompressor decomp;
-                decomp.set_expected_output_size(member.original_size);
+                lzw_decompressor decomp(lzw_decompressor::format::zoo);
                 auto result = decomp.decompress_stream(input, crc_dest, member.original_size);
                 if (!result) return crate::make_unexpected(result.error());
                 written = *result;
@@ -172,28 +141,28 @@ namespace crate {
 
     void_result_t zoo_archive::parse() {
         // Check minimum size for header
-        if (m_pimpl->data_.size() < zoo::HEADER_SIZE) {
+        if (pimpl_->data_.size() < zoo::HEADER_SIZE) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
 
         // Check signature "ZOO 2.10 Archive."
         const char* expected = "ZOO 2.10 Archive.";
-        if (std::memcmp(m_pimpl->data_.data(), expected, 17) != 0) {
+        if (std::memcmp(pimpl_->data_.data(), expected, 17) != 0) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Not a ZOO archive"});
         }
 
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
         reader.skip(zoo::HEADER_TEXT_SIZE);
         if (reader.read<u32>() != zoo::ZOO_TAG) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Invalid ZOO tag"});
         }
-        auto& header = m_pimpl->header_;
+        auto& header = pimpl_->header_;
         reader >> header.zoo_start >> header.zoo_minus >> header.major_ver >> header.minor_ver;
         reader >> header.cmt_pos >> header.cmt_len >> header.vdata;
 
         std::unordered_set<u32> visited;
         u32 pos = header.zoo_start;
-        while (pos <= m_pimpl->data_.size() && zoo::DIRENT_SIZE <= m_pimpl->data_.size() - pos) {
+        while (pos <= pimpl_->data_.size() && zoo::DIRENT_SIZE <= pimpl_->data_.size() - pos) {
             if (!visited.insert(pos).second) break;
             reader.seek(pos);
             auto record = reader.subreader(zoo::DIRENT_SIZE);
@@ -213,11 +182,11 @@ namespace crate {
                 file_entry.uncompressed_size = entry.original_size;
                 file_entry.compressed_size = entry.compressed_size;
                 file_entry.datetime = entry.datetime;
-                file_entry.folder_index = static_cast <u32>(m_pimpl->members_.size());
+                file_entry.folder_index = static_cast <u32>(pimpl_->members_.size());
                 file_entry.folder_offset = entry.offset;
 
-                m_pimpl->files_.push_back(file_entry);
-                m_pimpl->members_.push_back(entry);
+                pimpl_->files_.push_back(file_entry);
+                pimpl_->members_.push_back(entry);
             }
 
             // Navigate to next entry

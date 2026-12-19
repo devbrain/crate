@@ -47,7 +47,8 @@ private:
 
         // Huffman literal decode
         HUFF_DECODE,           // Decode literal byte
-        HUFF_READ_EXTRA,       // Read extra bits for position
+        HUFF_READ_EXTRA,
+        EMIT_LITERAL,       // Read extra bits for position
 
         // Short LZ states
         SHORT_LZ_CHECK_REPEAT, // Check if short LZ is a repeat
@@ -92,7 +93,6 @@ private:
 
     // Distance history
     unsigned old_dist_[4] = {0};
-    unsigned old_dist_ptr_ = 0;
     unsigned last_dist_ = 0;
     unsigned last_length_ = 0;
 
@@ -106,18 +106,11 @@ private:
     std::array<unsigned, 256> ntopl_{};
 
     // Decoding state
-    bool stmode_ = false;
     unsigned lcount_ = 0;
     unsigned flags_cnt_ = 0;
     unsigned flag_buf_ = 0;
     unsigned avr_ln1_ = 0;
     unsigned avr_ln2_ = 0;
-    unsigned avr_ln3_ = 0;
-    unsigned avr_plc_ = 0;
-    unsigned avr_plc_b_ = 0;
-    unsigned num_huf_ = 0;
-    unsigned nhfb_ = 0;
-    unsigned max_dist3_ = 0x2001;
 
     // Current operation state (for resuming)
     unsigned cur_length_ = 0;

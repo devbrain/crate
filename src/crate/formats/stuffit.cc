@@ -4,6 +4,7 @@
 
 #include <bstream/span_reader.hh>
 #include <crate/formats/stuffit.hh>
+#include <crate/formats/decode_member.hh>
 #include <crate/core/crc.hh>
 #include <crate/compression/inflate.hh>
 #include <crate/compression/stuffit_rle.hh>
@@ -401,75 +402,34 @@ namespace crate {
         }
 
         byte_span compressed(data_.data() + fork.data_offset, fork.compressed_size);
-        byte_vector output(fork.uncompressed_size);
-
+        // A fork may finish before its padding, notably method 13 PICT data.
+        auto decode = [&](auto&& decoder) {
+            return detail::decode_member(decoder, compressed, fork.uncompressed_size,
+                                         detail::member_size::allow_short);
+        };
         switch (fork.method) {
             case stuffit::compression_method::none:
                 if (fork.compressed_size != fork.uncompressed_size) {
                     return crate::make_unexpected(error{error_code::CorruptData, "Size mismatch for uncompressed"});
                 }
-                std::memcpy(output.data(), compressed.data(), fork.uncompressed_size);
-                break;
-
-            case stuffit::compression_method::rle: {
-                stuffit_rle_decompressor decompressor;
-                auto result = decompressor.decompress_some(compressed, output, true);
-                if (!result) return crate::make_unexpected(result.error());
-                if (result->bytes_written != fork.uncompressed_size) {
-                    output.resize(result->bytes_written);
-                }
-                break;
-            }
-
-            case stuffit::compression_method::huffman: {
-                stuffit_huffman_decompressor decompressor;
-                auto result = decompressor.decompress_some(compressed, output, true);
-                if (!result) return crate::make_unexpected(result.error());
-                if (result->bytes_written != fork.uncompressed_size) {
-                    output.resize(result->bytes_written);
-                }
-                break;
-            }
-
-            case stuffit::compression_method::lz_huffman: {
-                stuffit_method13_decompressor decompressor;
-                auto result = decompressor.decompress_some(compressed, output, true);
-                if (!result) return crate::make_unexpected(result.error());
-                if (result->bytes_written != fork.uncompressed_size) {
-                    output.resize(result->bytes_written);
-                }
-                break;
-            }
-
-            case stuffit::compression_method::arsenic: {
-                stuffit_arsenic_decompressor decompressor;
-                auto result = decompressor.decompress_some(compressed, output, true);
-                if (!result) return crate::make_unexpected(result.error());
-                if (result->bytes_written != fork.uncompressed_size) {
-                    output.resize(result->bytes_written);
-                }
-                break;
-            }
-
-            case stuffit::compression_method::lzw: {
-                stuffit_lzw_decompressor decompressor;
-                auto result = decompressor.decompress_some(compressed, output, true);
-                if (!result) return crate::make_unexpected(result.error());
-                if (result->bytes_written != fork.uncompressed_size) {
-                    output.resize(result->bytes_written);
-                }
-                break;
-            }
-
+                return byte_vector(compressed.begin(), compressed.end());
+            case stuffit::compression_method::rle:
+                return decode(stuffit_rle_decompressor{});
+            case stuffit::compression_method::huffman:
+                return decode(stuffit_huffman_decompressor{});
+            case stuffit::compression_method::lz_huffman:
+                return decode(stuffit_method13_decompressor{});
+            case stuffit::compression_method::arsenic:
+                return decode(stuffit_arsenic_decompressor{});
+            case stuffit::compression_method::lzw:
+                return decode(stuffit_lzw_decompressor{});
             case stuffit::compression_method::deflate: {
-                // Method 14 in v5 format uses raw Deflate (RFC 1951)
+                byte_vector output(fork.uncompressed_size);
                 inflate_decompressor inflater;
                 auto result = inflater.decompress(compressed, output);
                 if (!result) return crate::make_unexpected(result.error());
-                if (*result != fork.uncompressed_size) {
-                    output.resize(*result);
-                }
-                break;
+                output.resize(*result);
+                return output;
             }
 
             case stuffit::compression_method::lzah:
@@ -486,8 +446,6 @@ namespace crate {
                     "Unknown compression method"
                 });
         }
-
-        return output;
     }
 
     // Public interface
@@ -498,8 +456,8 @@ namespace crate {
 
     stuffit_archive::~stuffit_archive() = default;
 
-    result_t <std::unique_ptr <stuffit_archive>> stuffit_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <stuffit_archive>(new stuffit_archive());
+    result_t<std::unique_ptr<stuffit_archive>> stuffit_archive::open(byte_span data) {
+        auto archive = std::unique_ptr<stuffit_archive>(new stuffit_archive());
         archive->pimpl_->data_ = data;
 
         auto result = archive->pimpl_->parse();
@@ -510,7 +468,7 @@ namespace crate {
         return archive;
     }
 
-    result_t <std::unique_ptr <stuffit_archive>> stuffit_archive::open(std::istream& stream) {
+    result_t<std::unique_ptr<stuffit_archive>> stuffit_archive::open(std::istream& stream) {
         auto data = read_stream(stream);
         if (!data) return crate::make_unexpected(data.error());
         auto archive = open(*data);

@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 #include <crate/test_config.hh>
-#include <array>
+#include "fixture_io.hh"
+#include <sstream>
 
 #ifdef CRATE_WITH_LIBARCHIVE
 #include <crate/formats/libarchive_archive.hh>
@@ -9,18 +10,52 @@ using namespace crate;
 
 namespace {
     // Use existing test data - libarchive can read many formats
-    const auto CAB_DIR = test::cab_dir();
     const auto ZIP_DIR = test::zip_dir();
 }
 
 TEST_SUITE("LibarchiveArchive - Basic") {
-    TEST_CASE("Invalid data does not crash") {
-        std::array<u8, 16> invalid_data = {0};
-        auto archive = libarchive_archive::open(invalid_data);
-        // libarchive may succeed (possibly finding entries) or fail — either is acceptable.
-        // This test verifies no crash on garbage input.
-        if (archive.has_value()) {
-            CHECK(archive.value()->files().size() >= 0);
+    TEST_CASE("Raw stream with no declared size") {
+        const byte_vector raw{'R', 'a', 'w', '!'};
+        auto archive = libarchive_archive::open(raw);
+        REQUIRE(archive);
+        REQUIRE((*archive)->files().size() == 1);
+        auto output = (*archive)->extract((*archive)->files().front());
+        REQUIRE(output);
+        CHECK(*output == raw);
+    }
+
+    TEST_CASE("Multiple entries and cache hits retain archive indices and bytes") {
+        auto verify = [](auto archive) {
+            REQUIRE(archive);
+            const auto& files = (*archive)->files();
+            REQUIRE(files.size() == 2);
+            CHECK(files[0].name == "same.txt");
+            CHECK(files[1].name == "same.txt");
+            const std::string expected[] = {"One", "Two"};
+            unsigned calls = 0;
+            (*archive)->set_byte_progress_callback([&](const file_entry& entry, size_t n, size_t total) {
+                ++calls;
+                CHECK(n == expected[entry.folder_index].size());
+                CHECK(n == total);
+            });
+            for (unsigned i : {1u, 0u, 1u}) {
+                CHECK(files[i].folder_index == i);
+                auto data = (*archive)->extract(files[i]);
+                REQUIRE(data);
+                CHECK(std::string(data->begin(), data->end()) == expected[i]);
+            }
+            auto invalid = files[0];
+            invalid.folder_index = 2;
+            CHECK_FALSE((*archive)->extract(invalid));
+            CHECK(calls == 3);
+        };
+        auto path = ZIP_DIR / "duplicate.zip";
+        auto bytes = test::read_file(path);
+        SUBCASE("Path") { verify(libarchive_archive::open(path)); }
+        SUBCASE("Memory") { verify(libarchive_archive::open(bytes)); }
+        SUBCASE("Borrowed seekable stream") {
+            std::istringstream stream(std::string(bytes.begin(), bytes.end()));
+            verify(libarchive_archive::open(stream));
         }
     }
 

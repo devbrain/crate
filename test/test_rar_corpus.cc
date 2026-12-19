@@ -1,3 +1,7 @@
+#include "fixture_io.hh"
+#include <crate/formats/rar_internal.hh>
+#include <crate/core/crc.hh>
+#include "temp_directory.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/rar.hh>
 #include <crate/compression/rar_ppm.hh>
@@ -16,75 +20,22 @@ namespace {
 
 const auto UNRAR_TEST_DIR = test::rar_dir();
 
-// Test metadata structure
-struct TestInfo {
-    int test_num;
-    std::string archive_name;
-    std::string description;
-    std::string password;  // Empty if no password needed
-    bool is_multivolume = false;
-    bool is_sfx = false;
-    bool has_symlinks = false;
-    bool has_hardlinks = false;
-    bool has_encrypted_header = false;
-    bool is_rar3 = false;  // RAR3 format (vs RAR5)
+constexpr const char* corpus[] = {
+    "unrar_test_01.rar", "unrar_test_02.rar", "unrar_test_03.rar", "unrar_test_04.rar",
+    "unrar_test_05.rar", "unrar_test_06.rar", "unrar_test_07.rar", "unrar_test_08.rar",
+    "unrar_test_09.rar", "unrar_test_10.rar", "unrar_test_11.rar", "unrar_test_12.rar",
+    "unrar_test_13.rar", "unrar_test_14.rar", "unrar_test_15.rar", "unrar_test_16.rar",
+    "unrar_test_17.part1.rar", "unrar_test_18.rar", "unrar_test_19.rar", "unrar_test_20.rar",
+    "unrar_test_21.rar", "unrar_test_22.rar", "unrar_test_23.rar", "unrar_test_24.rar",
+    "unrar_test_25.rar", "unrar_test_26.rar", "unrar_test_27.rar", "unrar_test_28.rar",
+    "unrar_test_29.rar", "unrar_test_30.rar", "unrar_test_31.rar", "unrar_test_32.rar",
+    "unrar_test_33.rar", "unrar_test_34.rar", "unrar_test_35.rar", "unrar_test_36.rar",
+    "unrar_test_37.rar", "unrar_test_38.rar", "unrar_test_39.rar", "unrar_test_40.rar",
+    "unrar_test_41.rar", "unrar_test_42.rar", "unrar_test_43.rar", "unrar_test_44.rar",
+    "unrar_test_45.rar", "unrar_test_46.rar", "unrar_test_47.rar", "unrar_test_54.exe",
+    "unrar_test_55.sfx", "unrar_test_56.sfx", "unrar_test_57.part1.rar", "unrar_test_58.part1.rar",
 };
-
-// All test cases from the corpus
-const std::vector<TestInfo> ALL_TESTS = {
-    {1, "unrar_test_01.rar", "Basic test - three files in root directory", "", false, false, false, false, false, false},
-    {2, "unrar_test_02.rar", "Basic test - three files in 'subdir' directory", "", false, false, false, false, false, false},
-    {3, "unrar_test_03.rar", "Basic test - files in root and subdir", "", false, false, false, false, false, false},
-    {4, "unrar_test_04.rar", "Two files encrypted with password 'qwerty'", "qwerty", false, false, false, false, false, false},
-    {5, "unrar_test_05.rar", "Two files encrypted with header encryption", "qwerty", false, false, false, false, true, false},
-    {6, "unrar_test_06.rar", "Comment added to archive", "", false, false, false, false, false, false},
-    {7, "unrar_test_07.rar", "Locked archive", "", false, false, false, false, false, false},
-    {8, "unrar_test_08.rar", "One file with full path", "", false, false, false, false, false, false},
-    {9, "unrar_test_09.rar", "Max compression level", "", false, false, false, false, false, false},
-    {10, "unrar_test_10.rar", "Three versions of the same file", "", false, false, false, false, false, false},
-    {11, "unrar_test_11.rar", "National characters in root dir", "", false, false, false, false, false, false},
-    {12, "unrar_test_12.rar", "National characters in subdir", "", false, false, false, false, false, false},
-    {13, "unrar_test_13.rar", "National chars in subdir with national char name", "", false, false, false, false, false, false},
-    {14, "unrar_test_14.rar", "Composite test (1+2+3+6+7+8+9+11+12+13)", "", false, false, false, false, false, false},
-    {15, "unrar_test_15.rar", "RAR5 with compression v4", "", false, false, false, false, false, false},
-    {16, "unrar_test_16.rar", "RAR 3.9.2 format", "", false, false, false, false, false, true},
-    {17, "unrar_test_17.part1.rar", "Multivolume RAR3", "", true, false, false, false, false, true},
-    {18, "unrar_test_18.rar", "Symbolic links to file in archive", "", false, false, true, false, false, false},
-    {19, "unrar_test_19.rar", "Encrypted with national char password", "żółć", false, false, false, false, false, false},
-    {20, "unrar_test_20.rar", "Archive comment with national chars", "", false, false, false, false, false, false},
-    {21, "unrar_test_21.rar", "Like 13 but RAR3", "", false, false, false, false, false, true},
-    {22, "unrar_test_22.rar", "Like 19 but RAR3", "żółć", false, false, false, false, false, true},
-    {23, "unrar_test_23.rar", "Like 18 but RAR3", "", false, false, true, false, false, true},
-    {24, "unrar_test_24.rar", "Symlink to file in subdir", "", false, false, true, false, false, false},
-    {25, "unrar_test_25.rar", "Symlink to /tmp/1.txt", "", false, false, true, false, false, false},
-    {26, "unrar_test_26.rar", "Symlink to ../2.txt", "", false, false, true, false, false, false},
-    {27, "unrar_test_27.rar", "Hard link", "", false, false, false, true, false, false},
-    {28, "unrar_test_28.rar", "Unix owner/group stored", "", false, false, false, false, false, false},
-    {29, "unrar_test_29.rar", "Identical files as RAR references", "", false, false, false, false, false, false},
-    {30, "unrar_test_30.rar", "Symbolic links with NLS", "", false, false, true, false, false, false},
-    {31, "unrar_test_31.rar", "Symlink with national characters", "", false, false, true, false, false, false},
-    {32, "unrar_test_32.rar", "Symlink to /tmp (absolute)", "", false, false, true, false, false, false},
-    {33, "unrar_test_33.rar", "One file, WinRAR", "", false, false, false, false, false, false},
-    {34, "unrar_test_34.rar", "Like 11, WinRAR", "", false, false, false, false, false, false},
-    {35, "unrar_test_35.rar", "Like 13 with comment, WinRAR", "", false, false, false, false, false, false},
-    {36, "unrar_test_36.rar", "NTFS junction point, WinRAR", "", false, false, true, false, false, false},
-    {37, "unrar_test_37.rar", "Hard link to file, WinRAR", "", false, false, false, true, false, false},
-    {38, "unrar_test_38.rar", "Symlink to file, WinRAR", "", false, false, true, false, false, false},
-    {39, "unrar_test_39.rar", "Junction to directory, WinRAR", "", false, false, true, false, false, false},
-    {40, "unrar_test_40.rar", "Symlink to directory, WinRAR", "", false, false, true, false, false, false},
-    {41, "unrar_test_41.rar", "Junction to dir with national chars, WinRAR", "", false, false, true, false, false, false},
-    {42, "unrar_test_42.rar", "Symlink to dir with national chars, WinRAR", "", false, false, true, false, false, false},
-    {43, "unrar_test_43.rar", "Junction to file with national chars, WinRAR", "", false, false, true, false, false, false},
-    {44, "unrar_test_44.rar", "Hardlink to file with national chars, WinRAR", "", false, false, false, true, false, false},
-    {45, "unrar_test_45.rar", "Symlink to file with national chars, WinRAR", "", false, false, true, false, false, false},
-    {46, "unrar_test_46.rar", "Symlink outside archive with national chars, WinRAR", "", false, false, true, false, false, false},
-    {47, "unrar_test_47.rar", "Symlink with national chars, RAR3", "", false, false, true, false, false, true},
-    {54, "unrar_test_54.exe", "Windows SFX archive", "", false, true, false, false, false, false},
-    {55, "unrar_test_55.sfx", "Linux SFX archive", "", false, true, false, false, false, false},
-    {56, "unrar_test_56.sfx", "Linux SFX with national chars", "", false, true, false, false, false, false},
-    {57, "unrar_test_57.part1.rar", "Multivolume RAR5 with recovery", "", true, false, false, false, false, false},
-    {58, "unrar_test_58.part1.rar", "Multivolume RAR5 with recovery", "", true, false, false, false, false, false},
-};
+static_assert(std::size(corpus) == 52);
 
 // Hardcoded reference data: expected {file_count, total_size, combined_md5}
 // Generated by extracting each archive with unrar and computing MD5 over
@@ -140,15 +91,14 @@ const std::map<std::string, ExpectedRef> REFERENCE_DATA = {
 };
 
 // Extract all regular files with crate and return map of filename -> data
-// Skips directory entries (zero-size) to match reference data from unrar
+// Skips directory entries to match reference data from unrar
 std::map<std::string, byte_vector> extract_with_crate(rar_archive& archive) {
     std::map<std::string, byte_vector> result;
     for (const auto& file : archive.files()) {
-        if (file.uncompressed_size == 0) continue;  // Skip directories
+        if (file.is_directory) continue;
         auto extracted = archive.extract(file);
-        if (extracted.has_value() && !extracted->empty()) {
-            result[file.name] = std::move(*extracted);
-        }
+        REQUIRE_MESSAGE(extracted.has_value(), file.name);
+        result[file.name] = std::move(*extracted);
     }
     return result;
 }
@@ -175,6 +125,15 @@ void verify_extraction(rar_archive& archive, const std::string& test_id) {
     const auto& ref = it->second;
 
     auto extracted = extract_with_crate(archive);
+    // The reference hashes regular files. Crate returns the link target
+    // as bytes for these two Windows symlinks. Check them separately.
+    if (test_id == "38" || test_id == "45") {
+        const auto link = extracted.find(test_id == "38" ? "0796.jpg" : "ąęćż_3.jpg");
+        REQUIRE(link != extracted.end());
+        const std::string target(link->second.begin(), link->second.end());
+        CHECK(target == (test_id == "38" ? "IMG_0796.jpeg" : "ąęćż.jpeg"));
+        extracted.erase(link);
+    }
     REQUIRE_FALSE(extracted.empty());
 
     size_t total = 0;
@@ -190,382 +149,25 @@ void verify_extraction(rar_archive& archive, const std::string& test_id) {
 
 } // anonymous namespace
 
-TEST_SUITE("RarArchive - Corpus Tests") {
-
-    // Test that corpus directory exists
-    TEST_CASE("Corpus directory exists") {
-        REQUIRE(std::filesystem::exists(UNRAR_TEST_DIR));
-        REQUIRE(std::filesystem::is_directory(UNRAR_TEST_DIR));
-    }
-
-    // Basic extraction tests (no encryption, no multivolume, no SFX)
-    TEST_CASE("Test 01 - Basic three files in root") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "01");
-    }
-
-    TEST_CASE("Test 02 - Three files in subdir") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_02.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "02");
-    }
-
-    TEST_CASE("Test 03 - Files in root and subdir") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_03.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "03");
-    }
-
-    TEST_CASE("Test 06 - Archive with comment") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_06.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "06");
-    }
-
-    TEST_CASE("Test 07 - Locked archive") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_07.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "07");
-    }
-
-    TEST_CASE("Test 08 - File with full path") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_08.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "08");
-    }
-
-    TEST_CASE("Test 09 - Max compression") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_09.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "09");
-    }
-
-    TEST_CASE("Test 10 - Multiple file versions") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_10.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "10");
-    }
-
-    TEST_CASE("Test 11 - National characters in root") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_11.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "11");
-    }
-
-    TEST_CASE("Test 12 - National characters in subdir") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_12.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "12");
-    }
-
-    TEST_CASE("Test 13 - National chars in subdir with national name") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_13.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "13");
-    }
-
-    TEST_CASE("Test 14 - Composite test") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_14.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "14");
-    }
-
-    TEST_CASE("Test 15 - RAR5 with compression v4") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_15.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "15");
-    }
-
-    TEST_CASE("Test 20 - Comment with national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_20.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "20");
-    }
-
-    TEST_CASE("Test 28 - Unix owner/group") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_28.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "28");
-    }
-
-    TEST_CASE("Test 29 - RAR references") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_29.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "29");
-    }
-
-    TEST_CASE("Test 33 - WinRAR basic") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_33.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "33");
-    }
-
-    TEST_CASE("Test 34 - WinRAR national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_34.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "34");
-    }
-
-    TEST_CASE("Test 35 - WinRAR with comment") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_35.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "35");
-    }
-}
-
-// RAR3 format tests
-TEST_SUITE("RarArchive - RAR3 Format") {
-
-    TEST_CASE("Test 16 - RAR 3.9.2 format") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_16.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "16");
-    }
-
-    TEST_CASE("Test 21 - RAR3 national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_21.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "21");
-    }
-
-    TEST_CASE("Test 23 - RAR3 symlinks") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_23.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "23");
-    }
-
-    TEST_CASE("Test 47 - RAR3 symlink national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_47.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "47");
-    }
-}
-
-// Symlink tests - extraction should work, symlinks are stored as regular entries
-TEST_SUITE("RarArchive - Symlinks") {
-
-    TEST_CASE("Test 18 - Symlinks to files in archive") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_18.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        CHECK(!(*archive)->files().empty());
-        verify_extraction(**archive, "18");
-    }
-
-    TEST_CASE("Test 24 - Symlink to file in subdir") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_24.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "24");
-    }
-
-    TEST_CASE("Test 27 - Hard link") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_27.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "27");
-    }
-
-    TEST_CASE("Test 30 - Symlinks with NLS") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_30.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "30");
-    }
-
-    TEST_CASE("Test 31 - Symlink with national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_31.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "31");
-    }
-}
-
-// WinRAR-specific tests with links and junctions
-TEST_SUITE("RarArchive - WinRAR Links") {
-
-    TEST_CASE("Test 36 - NTFS junction") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_36.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        // NTFS junction - may not have extractable regular files
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Test 37 - WinRAR hard link") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_37.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "37");
-    }
-
-    TEST_CASE("Test 38 - WinRAR symlink to file") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_38.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "38");
-    }
-
-    TEST_CASE("Test 39-46 - WinRAR junction/symlink variations") {
-        // Test all WinRAR link variations that have reference data
-        for (const auto& test_id : {"40", "42", "44", "45"}) {
-            int i = std::stoi(test_id);
-            auto path = UNRAR_TEST_DIR / ("unrar_test_" + std::to_string(i) + ".rar");
-            if (!std::filesystem::exists(path)) {
-                continue;
-            }
-
-            SUBCASE(("Test " + std::to_string(i)).c_str()) {
-                auto archive = rar_archive::open(path);
-                REQUIRE(archive.has_value());
-
-                verify_extraction(**archive, test_id);
-            }
-        }
-
-        // Archives with only junction/link entries (no regular file data)
-        for (int i : {36, 39, 41, 43, 46}) {
-            auto path = UNRAR_TEST_DIR / ("unrar_test_" + std::to_string(i) + ".rar");
-            if (!std::filesystem::exists(path)) {
-                continue;
-            }
-
-            SUBCASE(("Test " + std::to_string(i) + " (link-only)").c_str()) {
-                auto archive = rar_archive::open(path);
-                REQUIRE(archive.has_value());
-                CHECK(!(*archive)->files().empty());
-            }
+TEST_CASE("RAR corpus opens and matches independent extraction references") {
+    REQUIRE(std::filesystem::is_directory(UNRAR_TEST_DIR));
+    size_t checked = 0;
+    for (const std::string_view name : corpus) {
+        CAPTURE(name);
+        auto archive = rar_archive::open(UNRAR_TEST_DIR / name);
+        REQUIRE(archive);
+        const std::string id(name.substr(std::string_view("unrar_test_").size(), 2));
+        if (REFERENCE_DATA.contains(id)) {
+            REQUIRE_FALSE((*archive)->files().empty());
+            verify_extraction(**archive, id);
+            ++checked;
+        } else if (id == "36" || id == "39" || id == "41" || id == "43" || id == "46") {
+            CHECK_FALSE((*archive)->files().empty()); // Junction or link only
         }
     }
-
-    TEST_CASE("Test 44 - WinRAR hardlink with national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_44.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "44");
-    }
+    CHECK(checked == REFERENCE_DATA.size());
 }
 
-// Encrypted archive tests (expected to fail without password support)
 TEST_SUITE("RarArchive - Encrypted") {
 
     TEST_CASE("Test 04 - Password protected (qwerty)") {
@@ -651,39 +253,6 @@ TEST_SUITE("RarArchive - Multivolume") {
 }
 
 // SFX archive tests
-TEST_SUITE("RarArchive - SFX") {
-
-    TEST_CASE("Test 54 - Windows SFX") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_54.exe";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "54");
-    }
-
-    TEST_CASE("Test 55 - Linux SFX") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_55.sfx";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "55");
-    }
-
-    TEST_CASE("Test 56 - Linux SFX national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_56.sfx";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        verify_extraction(**archive, "56");
-    }
-}
-
 // External symlink tests - these may extract differently due to symlink handling
 TEST_SUITE("RarArchive - External Symlinks") {
 
@@ -725,92 +294,6 @@ TEST_SUITE("RarArchive - External Symlinks") {
 }
 
 // Summary statistics test
-TEST_SUITE("RarArchive - Corpus Summary") {
-
-    TEST_CASE("Corpus file count") {
-        int found = 0;
-
-        for (const auto& test : ALL_TESTS) {
-            auto path = UNRAR_TEST_DIR / test.archive_name;
-            if (std::filesystem::exists(path)) {
-                found++;
-            } else {
-                FAIL_CHECK("Missing corpus file: " << test.archive_name);
-            }
-        }
-
-        CHECK(found == 52);
-    }
-
-    TEST_CASE("Archive open statistics") {
-        int opened = 0;
-        int failed = 0;
-
-        for (const auto& test : ALL_TESTS) {
-            auto path = UNRAR_TEST_DIR / test.archive_name;
-            if (!std::filesystem::exists(path)) {
-                FAIL_CHECK("Missing corpus file: " << test.archive_name);
-                continue;
-            }
-
-            auto archive = rar_archive::open(path);
-            if (archive.has_value()) {
-                opened++;
-            } else {
-                FAIL_CHECK("Failed to open: " << test.archive_name << ": " << archive.error().message());
-                failed++;
-            }
-        }
-
-        CHECK(failed == 0);
-        CHECK(opened == 52);
-    }
-
-    TEST_CASE("Full extraction test - all basic RAR5 archives") {
-        std::vector<std::string> basic_tests = {
-            "01", "02", "03", "06", "07", "08", "09", "10",
-            "11", "12", "13", "14", "20", "28", "33", "34", "35"
-        };
-
-        int failed = 0;
-        std::vector<std::string> failures;
-
-        for (const auto& test_id : basic_tests) {
-            std::string archive_name = "unrar_test_" + test_id + ".rar";
-            auto path = UNRAR_TEST_DIR / archive_name;
-
-            if (!std::filesystem::exists(path)) {
-                FAIL_CHECK("Corpus file missing: " << archive_name);
-                continue;
-            }
-
-            auto it = REFERENCE_DATA.find(test_id);
-            REQUIRE(it != REFERENCE_DATA.end());
-            const auto& ref = it->second;
-
-            auto archive = rar_archive::open(path);
-            if (!archive.has_value()) {
-                failures.push_back("Test " + test_id + ": Failed to open");
-                failed++;
-                continue;
-            }
-
-            auto extracted = extract_with_crate(**archive);
-            std::string md5 = combined_md5(extracted);
-
-            if (extracted.size() != ref.file_count || md5 != ref.combined_md5) {
-                failures.push_back("Test " + test_id + ": MD5 mismatch or file count mismatch");
-                failed++;
-            }
-        }
-
-        (void)failures;  // Used for debugging
-        // All basic RAR5 tests should pass
-        CHECK(failed == 0);
-    }
-
-}
-
 // Multi-volume archive tests
 TEST_SUITE("RarArchive - Multivolume") {
     // Note: unrar_test_17 is RAR5 format, unrar_test_57 is RAR4 format (despite numbering)
@@ -873,16 +356,7 @@ TEST_SUITE("RarArchive - Multivolume") {
         auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
         REQUIRE(std::filesystem::exists(path));
 
-        // Read first volume manually
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        REQUIRE(file.is_open());
-        auto size = file.tellg();
-        REQUIRE(size >= 0);
-        size_t size_value = static_cast<size_t>(size);
-        file.seekg(0);
-        byte_vector first_vol(size_value);
-        file.read(reinterpret_cast<char*>(first_vol.data()),
-                  static_cast<std::streamsize>(size_value));
+        auto first_vol = ::test::read_file(path);
 
         // Track which volumes were requested
         std::vector<unsigned> requested_volumes;
@@ -898,22 +372,16 @@ TEST_SUITE("RarArchive - Multivolume") {
                 return {};
             }
 
-            std::ifstream vol_file(vol_path, std::ios::binary | std::ios::ate);
-            if (!vol_file) return {};
-            auto vol_size = vol_file.tellg();
-            if (vol_size < 0) return {};
-            size_t vol_size_value = static_cast<size_t>(vol_size);
-            vol_file.seekg(0);
-            byte_vector data(vol_size_value);
-            vol_file.read(reinterpret_cast<char*>(data.data()),
-                          static_cast<std::streamsize>(vol_size_value));
-            return data;
+            return ::test::read_file(vol_path);
         };
 
         auto archive = rar_archive::open(first_vol, provider);
         REQUIRE(archive.has_value());
 
-        CHECK(!requested_volumes.empty());
+        const std::vector<unsigned> expected{1, 2, 3, 4, 5};
+        CHECK(requested_volumes == expected);
+        REQUIRE((*archive)->files().size() == 1);
+        CHECK((*archive)->files().front().compressed_size == 140912);
         CHECK((*archive)->is_multivolume());
     }
 
@@ -941,33 +409,6 @@ TEST_SUITE("RarArchive - Multivolume") {
         }
     }
 
-    TEST_CASE("RAR5 multivolume - verify data gathering") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open with automatic volume loading
-        auto archive = rar_archive::open_multivolume(path);
-        REQUIRE(archive.has_value());
-        REQUIRE((*archive)->volume_count() == 6);
-
-        // Manually load each volume and check compressed data sizes
-        std::vector<size_t> vol_sizes;
-        for (unsigned v = 0; v < 6; v++) {
-            std::string vol_path = path.parent_path().string() + "/unrar_test_17.part"
-                                   + std::to_string(v + 1) + ".rar";
-            std::ifstream file(vol_path, std::ios::binary | std::ios::ate);
-            REQUIRE(file.is_open());
-            auto vol_size = file.tellg();
-            REQUIRE(vol_size >= 0);
-            vol_sizes.push_back(static_cast<size_t>(vol_size));
-        }
-
-        // Check all volumes were loaded
-        CHECK(vol_sizes.size() == 6);
-        size_t total = 0;
-        for (auto s : vol_sizes) total += s;
-        CHECK(total > 0);
-    }
 }
 
 // PPM infrastructure tests
@@ -1046,71 +487,164 @@ TEST_SUITE("RarArchive - PPM") {
 
 // Solid archive tests
 TEST_SUITE("RarArchive - Solid") {
-    TEST_CASE("RAR5 solid archive detection") {
-        auto path = std::filesystem::path(UNRAR_TEST_DIR) / "solid_test.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK((*archive)->is_solid());
-        CHECK((*archive)->version() == rar::V5);
-        CHECK((*archive)->files().size() == 3);
-    }
-
-    TEST_CASE("RAR5 solid archive extraction - sequential") {
-        auto path = std::filesystem::path(UNRAR_TEST_DIR) / "solid_test.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
+    TEST_CASE("RAR5 solid replay supports repeats, gaps and backwards reads") {
+        auto archive = rar_archive::open(UNRAR_TEST_DIR / "solid_test.rar");
+        REQUIRE(archive);
         REQUIRE((*archive)->is_solid());
-
         const auto& files = (*archive)->files();
         REQUIRE(files.size() == 3);
-
-        // Extract files in order (sequential is most efficient for solid)
-        for (size_t i = 0; i < files.size(); i++) {
+        for (unsigned i : {2u, 0u, 1u, 2u, 2u, 0u, 2u}) {
+            CAPTURE(i);
             auto result = (*archive)->extract(files[i]);
-            REQUIRE(result.has_value());
-            std::string content(result->begin(), result->end());
+            REQUIRE(result);
+            CHECK(std::string(result->begin(), result->end()) == "This is file " + std::to_string(i + 1) + "\n");
+        }
 
-            // Verify content matches expected pattern
-            CHECK(content.find("This is file") != std::string::npos);
+        auto damaged = test::read_file(UNRAR_TEST_DIR / "solid_test.rar");
+        damaged.at(files[1].folder_offset + 1) ^= 1; // RAR5 block checksum
+        auto retry = rar_archive::open(damaged);
+        REQUIRE(retry);
+        CHECK_FALSE((*retry)->extract(files[2]));
+        CHECK_FALSE((*retry)->extract(files[1]));
+        CHECK((*retry)->extract(files[0]));
+
+        auto bad_crc = test::read_file(UNRAR_TEST_DIR / "solid_test.rar");
+        bad_crc.at(39) ^= 1; // First file's unpacked CRC in this fixture
+        auto invalid = rar_archive::open(bad_crc);
+        REQUIRE(invalid);
+        for (const auto& file : (*invalid)->files()) {
+            auto result = (*invalid)->extract(file);
+            REQUIRE_FALSE(result);
+            CHECK(result.error().code() == error_code::InvalidChecksum);
         }
     }
 
-    TEST_CASE("RAR5 solid archive extraction - random order") {
-        auto path = std::filesystem::path(UNRAR_TEST_DIR) / "solid_test.rar";
-        REQUIRE(std::filesystem::exists(path));
+    TEST_CASE("RAR5 link targets are independent of extraction order") {
+        for (bool target_first : {true, false}) {
+            CAPTURE(target_first);
+            auto archive = rar_archive::open(UNRAR_TEST_DIR / "link_order.rar");
+            REQUIRE(archive);
+            const auto& files = (*archive)->files();
+            REQUIRE(files.size() == 10);
+            std::vector<u32> decoded;
+            (*archive)->set_byte_progress_callback([&](const file_entry& f, size_t, size_t) {
+                decoded.push_back(f.folder_index);
+            });
+            auto check = [&](size_t i, const char* expected) {
+                CAPTURE(i);
+                auto result = (*archive)->extract(files[i]);
+                REQUIRE(result);
+                CHECK(std::string(result->begin(), result->end()) == expected);
+            };
+            if (target_first) check(0, "one");
+            check(1, "two"); // Duplicate name. The first matching member is the target.
+            check(3, "one"); // File copy of a hard link
+            check(2, "one");
+            check(4, "five"); // Forward link
+            check(7, "a"); // Symbolic link
+            CHECK(decoded == (target_first ? std::vector<u32>{0, 1, 5} : std::vector<u32>{1, 0, 5}));
+            for (auto i : {6u, 8u}) { // Missing and cyclic targets
+                auto result = (*archive)->extract(files[i]);
+                REQUIRE_FALSE(result);
+                CHECK(result.error().code() == error_code::FileNotInArchive);
+            }
 
-        auto archive = rar_archive::open(path);
+            auto national = rar_archive::open(UNRAR_TEST_DIR / "unrar_test_44.rar");
+            REQUIRE(national);
+            const auto& names = (*national)->files();
+            REQUIRE(names.size() == 2);
+            auto first = (*national)->extract(names[target_first ? 0 : 1]);
+            auto second = (*national)->extract(names[target_first ? 1 : 0]);
+            REQUIRE(first);
+            REQUIRE(second);
+            CHECK(*first == *second);
+        }
+    }
+}
+
+TEST_CASE("RAR member flags agree with directory and encryption metadata") {
+    for (const auto* name : {"unrar_test_02.rar", "unrar_test_04.rar", "unrar_test_22.rar"}) {
+        CAPTURE(name);
+        auto archive = rar_archive::open(UNRAR_TEST_DIR / name);
         REQUIRE(archive.has_value());
-        REQUIRE((*archive)->is_solid());
-
+        const bool has_dir = std::string_view(name) == "unrar_test_02.rar";
+        CHECK((*archive)->has_encrypted_files() == !has_dir);
         const auto& files = (*archive)->files();
-        REQUIRE(files.size() >= 3);
-
-        // Extract file 3 first (should decompress files 1 and 2 internally)
-        auto result3 = (*archive)->extract(files[2]);
-        REQUIRE(result3.has_value());
-        std::string content3(result3->begin(), result3->end());
-        CHECK(content3.find("file 3") != std::string::npos);
-
-        // Now extract file 1 - should work from cache or re-decompress
-        auto result1 = (*archive)->extract(files[0]);
-        REQUIRE(result1.has_value());
-        std::string content1(result1->begin(), result1->end());
-        CHECK(content1.find("file 1") != std::string::npos);
+        REQUIRE_FALSE(files.empty());
+        size_t dirs = 0;
+        for (const auto& file : files) {
+            const bool dir = file.name == "subdir";
+            if (dir) ++dirs;
+            CHECK(file.directory() == dir);
+            CHECK(file.is_directory == dir);
+            CHECK(file.encrypted() == !has_dir);
+            CHECK(file.is_encrypted == !has_dir);
+        }
+        CHECK(dirs == (has_dir ? 1u : 0u));
     }
+}
 
-    TEST_CASE("RAR5 solid archive member solid_file flag") {
-        auto path = std::filesystem::path(UNRAR_TEST_DIR) / "solid_test.rar";
-        REQUIRE(std::filesystem::exists(path));
+TEST_CASE("RAR extracts subdirectories without losing file progress") {
+    auto archive = rar_archive::open(UNRAR_TEST_DIR / "unrar_test_02.rar");
+    REQUIRE(archive.has_value());
+    test::temp_directory tmp;
+    size_t count = 0;
+    (*archive)->set_progress_callback([&](const file_entry&, size_t index, size_t total) {
+        CHECK(index == ++count);
+        CHECK(total == 4);
+    });
+    REQUIRE((*archive)->extract_all(tmp.path).has_value());
+    CHECK(count == 4);
+    CHECK(std::filesystem::is_directory(tmp.path / "subdir"));
+    CHECK(std::filesystem::file_size(tmp.path / "subdir/IMG_0762.jpeg") == 84937);
+}
 
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        REQUIRE((*archive)->is_solid());
+TEST_CASE("RAR split members keep the first offset and report all available parts") {
+    auto open = [](const char* name) {
+        return rar_archive::open_multivolume(UNRAR_TEST_DIR / name).value();
+    };
+    auto complete = open("unrar_test_17.part1.rar");
+    REQUIRE(complete->files().size() == 1);
+    const auto& jpeg = complete->files().front();
+    CHECK(jpeg.name == "IMG_0758.jpeg");
+    CHECK(jpeg.folder_index == 0);
+    CHECK(jpeg.folder_offset == 67);
+    CHECK(jpeg.compressed_size == 25446 + 4 * 25445 + 13686);
+    CHECK(jpeg.uncompressed_size == 143984);
+    CHECK_FALSE(jpeg.is_directory);
+    CHECK_FALSE(jpeg.is_encrypted);
+    CHECK(eval_crc_32(complete->extract(jpeg).value()) == 2783234156u);
 
-        // Solid status is covered by is_solid() on the archive.
+    // Part 2 is absent in both sets. Never append part 3 across the gap.
+    for (bool v4 : {true, false}) {
+        auto partial = open(v4 ? "unrar_test_57.part1.rar" : "unrar_test_58.part1.rar");
+        REQUIRE(partial->volume_count() == 1);
+        REQUIRE(partial->files().size() == 1);
+        const auto& file = partial->files().front();
+        CHECK(file.name == "UnRAR-5.80.readme");
+        CHECK(file.compressed_size == (v4 ? 1911u : 1839u));
+        CHECK(file.uncompressed_size == 13842);
+        CHECK(file.folder_offset == (v4 ? 69u : 70u));
+        CHECK(file.attribs.archive == v4);
+        CHECK(file.datetime.date == (v4 ? 20531 : 0));
+        CHECK(file.datetime.time == (v4 ? 26671 : 0));
+        CHECK_FALSE(partial->extract(file).has_value());
     }
+}
+
+TEST_CASE("RAR5 and Quick Open variable integers share cursor and truncation semantics") {
+    auto check = [](const byte_vector& field, u64 expected, size_t consumed) {
+        size_t pos = 0;
+        CHECK(rar::read_vint(field, pos) == expected);
+        CHECK(pos == consumed);
+    };
+    check({}, 0, 0);
+    check({0, 1}, 0, 1);
+    check({127}, 127, 1);
+    check({0xac, 2}, 300, 2);
+    check({0xff, 0x81}, 0, 2);
+    check(byte_vector(11, 0x80), 0, 10);
+    auto highest = byte_vector(10, 0x80);
+    highest.back() = 1;
+    check(highest, u64{1} << 63, 10);
 }

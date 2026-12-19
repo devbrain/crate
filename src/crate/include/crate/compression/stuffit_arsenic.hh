@@ -100,7 +100,6 @@ private:
     i32 range_ = 0;
     i32 code_ = 0;
     int init_bits_read_ = 0;
-    bool decoder_initialized_ = false;
 
     // Models
     arsenic_model initial_model_;
@@ -137,8 +136,6 @@ private:
 
     // Header reading state
     int header_char_ = 0;
-    int bit_string_bits_remaining_ = 0;
-    int bit_string_value_ = 0;
 };
 
 }  // namespace crate

@@ -1,27 +1,11 @@
+#include "test_streaming.hh"
+#include "fixture_io.hh"
 #include <doctest/doctest.h>
 #include <crate/compression/diet.hh>
 #include <crate/test_config.hh>
-#include <array>
-#include <filesystem>
-#include <fstream>
 #include <vector>
 
 using namespace crate;
-
-namespace {
-
-std::vector<u8> read_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    return std::vector<u8>(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
-}
-
-} // anonymous namespace
 
 TEST_SUITE("DietDecompressor") {
     TEST_CASE("Basic functionality") {
@@ -30,8 +14,8 @@ TEST_SUITE("DietDecompressor") {
     }
 
     TEST_CASE("Decompress sprites.c") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
+        auto compressed = ::test::read_file(::test::diet_dir() / "sprites.c");
+        auto expected = ::test::read_file(::test::diet_dir() / "sprites.d");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -51,8 +35,8 @@ TEST_SUITE("DietDecompressor") {
     }
 
     TEST_CASE("Decompress with progress callback") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
+        auto compressed = ::test::read_file(::test::diet_dir() / "sprites.c");
+        auto expected = ::test::read_file(::test::diet_dir() / "sprites.d");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -77,8 +61,8 @@ TEST_SUITE("DietDecompressor") {
     }
 
     TEST_CASE("Reset and reuse") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
+        auto compressed = ::test::read_file(::test::diet_dir() / "sprites.c");
+        auto expected = ::test::read_file(::test::diet_dir() / "sprites.d");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -101,72 +85,17 @@ TEST_SUITE("DietDecompressor") {
         CHECK(output2 == expected);
     }
 
-    TEST_CASE("Streaming byte by byte") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
+    TEST_CASE("DIET resumes with split input and small output after reset") {
+        auto compressed = ::test::read_file(::test::diet_dir() / "sprites.c");
+        auto expected = ::test::read_file(::test::diet_dir() / "sprites.d");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
 
-        diet_decompressor decompressor;
-        std::vector<u8> output(expected.size() + 1024);
-        size_t in_pos = 0;
-        size_t out_pos = 0;
-
-        // Feed input in small chunks
-        while (in_pos < compressed.size()) {
-            size_t chunk_size = std::min<size_t>(100, compressed.size() - in_pos);
-            bool is_last = (in_pos + chunk_size >= compressed.size());
-
-            byte_span in_chunk(compressed.data() + in_pos, chunk_size);
-            mutable_byte_span out_chunk(output.data() + out_pos, output.size() - out_pos);
-
-            auto result = decompressor.decompress_some(in_chunk, out_chunk, is_last);
-            REQUIRE(result.has_value());
-
-            in_pos += result->bytes_read;
-            out_pos += result->bytes_written;
-
-            if (result->finished()) {
-                break;
-            }
-        }
-
-        CHECK(out_pos == expected.size());
-        output.resize(out_pos);
-        CHECK(output == expected);
-    }
-
-    TEST_CASE("Streaming small output buffer") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        diet_decompressor decompressor;
-        std::vector<u8> full_output;
-        size_t in_pos = 0;
-
-        while (true) {
-            std::array<u8, 128> small_out{};
-            byte_span remaining_input(compressed.data() + in_pos, compressed.size() - in_pos);
-
-            auto result = decompressor.decompress_some(remaining_input, small_out, true);
-            REQUIRE(result.has_value());
-
-            in_pos += result->bytes_read;
-            for (size_t i = 0; i < result->bytes_written; i++) {
-                full_output.push_back(small_out[i]);
-            }
-
-            if (result->finished()) {
-                break;
-            }
-        }
-
-        CHECK(full_output.size() == expected.size());
-        CHECK(full_output == expected);
+        diet_decompressor decoder;
+        CHECK(crate::test::decompress_chunked(decoder, compressed, 100, expected.size() + 1024) == expected);
+        decoder.reset();
+        CHECK(crate::test::decompress_chunked(decoder, compressed, compressed.size(), 128) == expected);
     }
 
     TEST_CASE("Empty input") {

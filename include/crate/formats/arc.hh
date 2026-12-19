@@ -6,21 +6,18 @@
 #include <memory>
 #include <crate/formats/archive.hh>
 
-
-
 namespace crate {
-
 
     class CRATE_EXPORT arc_archive : public archive {
         public:
             using archive::extract;
             ~arc_archive() override;
 
-            static result_t <std::unique_ptr <arc_archive>> open(byte_span data);
+            static result_t<std::unique_ptr<arc_archive>> open(byte_span data);
 
-            static result_t <std::unique_ptr <arc_archive>> open(const std::filesystem::path& path);
+            static result_t<std::unique_ptr<arc_archive>> open(const std::filesystem::path& path);
 
-            static result_t <std::unique_ptr <arc_archive>> open(std::istream& stream);
+            static result_t<std::unique_ptr<arc_archive>> open(std::istream& stream);
 
             [[nodiscard]] const std::vector <file_entry>& files() const override;
 
@@ -33,9 +30,10 @@ namespace crate {
 
             void_result_t parse();
 
+            friend struct archive_loader;
             struct impl;
 
-            std::unique_ptr<impl> m_pimpl;
+            std::unique_ptr<impl> pimpl_;
 
     };
 } // namespace crate

@@ -103,6 +103,7 @@ public:
 
 private:
     void init_state();
+    bool decode_symbol(const byte*& ptr, const byte* end, bool final);
 
     // State machine states
     enum class state : u8 {
@@ -151,7 +152,6 @@ private:
     state state_ = state::DECODE_TYPE;
 
     // Decoding state
-    u16 decoded_symbol_ = 0;
     u16 match_position_ = 0;
     u16 match_length_ = 0;
     u16 match_remaining_ = 0;
@@ -162,18 +162,13 @@ private:
         MAIN_NAVIGATE,
         MAIN_UPDATE,
         ESCAPE_UPDATE,
-        ESCAPE_NAVIGATE,
         ESCAPE_SYMBOL_UPDATE,
-        LOCALITY_BOOST,
-        FINAL_UPDATE
     };
     decode_phase phase_ = decode_phase::THRESHOLD;
 
     // Temporary values during decode
     u16 threshold_ = 0;
     u16 main_total_ = 0;
-    u16 combined_total_ = 0;
-    size_t nav_symbol_ = 0;
     u16 nav_lt_ = 0;
     u16 nav_freq_ = 0;
     size_t code_value_ = 0;

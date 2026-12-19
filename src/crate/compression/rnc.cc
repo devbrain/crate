@@ -1,52 +1,16 @@
 #include <crate/compression/rnc.hh>
+#include <crate/core/crc.hh>
 #include <cstring>
 
 namespace crate {
 
 namespace rnc {
 
-// RNC CRC-16 table (same polynomial as in reference implementation)
-const std::array<u16, 256> crc_table = {{
-    0x0000, 0xC0C1, 0xC181, 0x0140, 0xC301, 0x03C0, 0x0280, 0xC241,
-    0xC601, 0x06C0, 0x0780, 0xC741, 0x0500, 0xC5C1, 0xC481, 0x0440,
-    0xCC01, 0x0CC0, 0x0D80, 0xCD41, 0x0F00, 0xCFC1, 0xCE81, 0x0E40,
-    0x0A00, 0xCAC1, 0xCB81, 0x0B40, 0xC901, 0x09C0, 0x0880, 0xC841,
-    0xD801, 0x18C0, 0x1980, 0xD941, 0x1B00, 0xDBC1, 0xDA81, 0x1A40,
-    0x1E00, 0xDEC1, 0xDF81, 0x1F40, 0xDD01, 0x1DC0, 0x1C80, 0xDC41,
-    0x1400, 0xD4C1, 0xD581, 0x1540, 0xD701, 0x17C0, 0x1680, 0xD641,
-    0xD201, 0x12C0, 0x1380, 0xD341, 0x1100, 0xD1C1, 0xD081, 0x1040,
-    0xF001, 0x30C0, 0x3180, 0xF141, 0x3300, 0xF3C1, 0xF281, 0x3240,
-    0x3600, 0xF6C1, 0xF781, 0x3740, 0xF501, 0x35C0, 0x3480, 0xF441,
-    0x3C00, 0xFCC1, 0xFD81, 0x3D40, 0xFF01, 0x3FC0, 0x3E80, 0xFE41,
-    0xFA01, 0x3AC0, 0x3B80, 0xFB41, 0x3900, 0xF9C1, 0xF881, 0x3840,
-    0x2800, 0xE8C1, 0xE981, 0x2940, 0xEB01, 0x2BC0, 0x2A80, 0xEA41,
-    0xEE01, 0x2EC0, 0x2F80, 0xEF41, 0x2D00, 0xEDC1, 0xEC81, 0x2C40,
-    0xE401, 0x24C0, 0x2580, 0xE541, 0x2700, 0xE7C1, 0xE681, 0x2640,
-    0x2200, 0xE2C1, 0xE381, 0x2340, 0xE101, 0x21C0, 0x2080, 0xE041,
-    0xA001, 0x60C0, 0x6180, 0xA141, 0x6300, 0xA3C1, 0xA281, 0x6240,
-    0x6600, 0xA6C1, 0xA781, 0x6740, 0xA501, 0x65C0, 0x6480, 0xA441,
-    0x6C00, 0xACC1, 0xAD81, 0x6D40, 0xAF01, 0x6FC0, 0x6E80, 0xAE41,
-    0xAA01, 0x6AC0, 0x6B80, 0xAB41, 0x6900, 0xA9C1, 0xA881, 0x6840,
-    0x7800, 0xB8C1, 0xB981, 0x7940, 0xBB01, 0x7BC0, 0x7A80, 0xBA41,
-    0xBE01, 0x7EC0, 0x7F80, 0xBF41, 0x7D00, 0xBDC1, 0xBC81, 0x7C40,
-    0xB401, 0x74C0, 0x7580, 0xB541, 0x7700, 0xB7C1, 0xB681, 0x7640,
-    0x7200, 0xB2C1, 0xB381, 0x7340, 0xB101, 0x71C0, 0x7080, 0xB041,
-    0x5000, 0x90C1, 0x9181, 0x5140, 0x9301, 0x53C0, 0x5280, 0x9241,
-    0x9601, 0x56C0, 0x5780, 0x9741, 0x5500, 0x95C1, 0x9481, 0x5440,
-    0x9C01, 0x5CC0, 0x5D80, 0x9D41, 0x5F00, 0x9FC1, 0x9E81, 0x5E40,
-    0x5A00, 0x9AC1, 0x9B81, 0x5B40, 0x9901, 0x59C0, 0x5880, 0x9841,
-    0x8801, 0x48C0, 0x4980, 0x8941, 0x4B00, 0x8BC1, 0x8A81, 0x4A40,
-    0x4E00, 0x8EC1, 0x8F81, 0x4F40, 0x8D01, 0x4DC0, 0x4C80, 0x8C41,
-    0x4400, 0x84C1, 0x8581, 0x4540, 0x8701, 0x47C0, 0x4680, 0x8641,
-    0x8201, 0x42C0, 0x4380, 0x8341, 0x4100, 0x81C1, 0x8081, 0x4040
-}};
+// Retain the exported table for existing consumers.
+const std::array<u16, 256> crc_table = detail::CRC16_IBM_TABLE;
 
 u16 calculate_crc(byte_span data) {
-    u16 crc = 0;
-    for (auto b : data) {
-        crc = static_cast<u16>((crc >> 8) ^ crc_table[(crc ^ static_cast<u8>(b)) & 0xFF]);
-    }
-    return crc;
+    return eval_crc16_ibm(data);
 }
 
 }  // namespace rnc
@@ -109,7 +73,6 @@ struct rnc_decompressor::impl {
     u32 unpacked_size_ = 0;
     u32 packed_size_ = 0;
     u16 unpacked_crc_ = 0;
-    u16 packed_crc_ = 0;
 
     // Bit buffer - Method 1 uses 32-bit LSB-first, Method 2 uses 8-bit MSB-first
     u32 bit_buffer_ = 0;
@@ -143,14 +106,9 @@ struct rnc_decompressor::impl {
     u32 literal_count_ = 0;
 
     // CRC calculation
-    u16 computed_crc_ = 0;
-
-    // For tracking packed data position for CRC verification
-    size_t packed_data_start_ = 0;
-    size_t packed_bytes_read_ = 0;
+    crc_16_ibm computed_crc_;
 
     // Encryption key (not fully supported, just parsed)
-    bool locked_ = false;
     bool key_required_ = false;
 
     impl() : window_(WINDOW_SIZE, 0) {}
@@ -162,7 +120,6 @@ struct rnc_decompressor::impl {
         unpacked_size_ = 0;
         packed_size_ = 0;
         unpacked_crc_ = 0;
-        packed_crc_ = 0;
         bit_buffer_ = 0;
         bits_left_ = 0;
         m1_data_ = nullptr;
@@ -176,17 +133,8 @@ struct rnc_decompressor::impl {
         match_offset_ = 0;
         match_count_ = 0;
         literal_count_ = 0;
-        computed_crc_ = 0;
-        packed_data_start_ = 0;
-        packed_bytes_read_ = 0;
-        locked_ = false;
+        computed_crc_.reset();
         key_required_ = false;
-    }
-
-    // Update CRC for output bytes
-    void update_output_crc(u8 b) {
-        computed_crc_ = static_cast<u16>(
-            (computed_crc_ >> 8) ^ rnc::crc_table[(computed_crc_ ^ b) & 0xFF]);
     }
 
     // Write byte to output and history
@@ -196,7 +144,7 @@ struct rnc_decompressor::impl {
         }
         window_[window_pos_++ & (WINDOW_SIZE - 1)] = value;
         total_output_++;
-        update_output_crc(value);
+        computed_crc_.update(value);
     }
 
     // Get byte from history
@@ -394,12 +342,8 @@ struct rnc_decompressor::impl {
 
                     unpacked_crc_ = static_cast<u16>(
                         (static_cast<u16>(header_buf_[12]) << 8) | header_buf_[13]);
-                    packed_crc_ = static_cast<u16>(
-                        (static_cast<u16>(header_buf_[14]) << 8) | header_buf_[15]);
-
-                    // Bytes 16-17 are leeway and chunks_count (not needed for decompression)
-
-                    packed_data_start_ = static_cast<size_t>(in_ptr - input.data());
+                    // Header bytes 14–17 contain the packed CRC, leeway and chunk
+                    // count. This decoder verifies the unpacked CRC at completion.
 
                     // Method 0 is stored (uncompressed)
                     if (method_ == 0) {
@@ -423,13 +367,13 @@ struct rnc_decompressor::impl {
                     m1_data_size_ = packed_size_;
 
                     // Read initial bits (lock flag, key flag)
-                    locked_ = m1_read_bits(1) != 0;
+                    (void)m1_read_bits(1); // Consume the lock flag.
                     key_required_ = m1_read_bits(1) != 0;
                     state_ = state::M1_READ_RAW_TABLE;
                 } else {
                     // Method 2
                     if (!m2_ensure_bits(in_ptr, in_end, 2)) goto need_input;
-                    locked_ = m2_read_bits(1) != 0;
+                    (void)m2_read_bits(1); // Consume the lock flag.
                     key_required_ = m2_read_bits(1) != 0;
                     state_ = state::M2_DECODE_SYMBOL;
                 }
@@ -778,7 +722,7 @@ struct rnc_decompressor::impl {
         }
 
         // Verify unpacked CRC
-        if (computed_crc_ != unpacked_crc_) {
+        if (computed_crc_.finalize() != unpacked_crc_) {
             return crate::make_unexpected(error(
                 error_code::InvalidChecksum,
                 "RNC unpacked CRC mismatch"

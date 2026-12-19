@@ -1,3 +1,4 @@
+#include "temp_directory.hh"
 #include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/zip.hh>
@@ -263,5 +264,69 @@ TEST_SUITE("ZipArchive - record boundaries") {
                 CHECK((*arc)->extract(entries[1])->empty());
             }
         }
+    }
+}
+
+namespace {
+    byte_vector directory_zip(bool parent_first) {
+        byte_vector data, directory;
+        std::array<std::string_view, 4> names{"folder/", "folder/example.txt", "empty/", "zero"};
+        if (!parent_first) std::swap(names[0], names[1]);
+        for (const auto name : names) {
+            const bool payload = name == "folder/example.txt";
+            const auto local = data.size();
+            const auto entry = directory.size();
+            data.resize(local + 30);
+            directory.resize(entry + 46);
+            test::put_le(data, local, 0x04034b50);
+            test::put_le(directory, entry, 0x02014b50);
+            test::put_le(directory, entry + 42, local);
+            test::put_le(data, local + 26, name.size(), 2);
+            test::put_le(directory, entry + 28, name.size(), 2);
+            data.insert(data.end(), name.begin(), name.end());
+            directory.insert(directory.end(), name.begin(), name.end());
+            if (payload) {
+                data.push_back('a');
+                test::put_le(data, local + 14, 0xe8b7be43);
+                test::put_le(directory, entry + 16, 0xe8b7be43);
+                data[local + 18] = data[local + 22] = 1;
+                directory[entry + 20] = directory[entry + 24] = 1;
+            }
+        }
+        const auto start = data.size();
+        data.insert(data.end(), directory.begin(), directory.end());
+        const auto end = data.size();
+        data.resize(end + 22);
+        test::put_le(data, end, 0x06054b50);
+        data[end + 8] = data[end + 10] = 4;
+        test::put_le(data, end + 12, directory.size());
+        test::put_le(data, end + 16, start);
+        return data;
+    }
+}
+
+TEST_CASE("ZIP extracts explicit directories and empty files in either order") {
+    for (bool first : {true, false}) {
+        const auto data = directory_zip(first);
+        auto archive = zip_archive::open(data);
+        REQUIRE(archive.has_value());
+        auto& arc = **archive;
+        const auto& entries = arc.files();
+        REQUIRE(entries.size() == 4);
+        const auto& dir = entries[first ? 0 : 1];
+        CHECK(dir.directory());
+        CHECK_FALSE(entries[3].directory());
+        test::temp_directory tmp;
+        REQUIRE(arc.extract(dir, tmp.path / "direct").has_value());
+        CHECK(std::filesystem::is_directory(tmp.path / "direct"));
+        for (int i = 0; i < 2; ++i) {
+            REQUIRE(arc.extract_all(tmp.path).has_value());
+            CHECK(std::filesystem::is_directory(tmp.path / "empty"));
+            REQUIRE(std::filesystem::is_regular_file(tmp.path / "zero"));
+            CHECK(std::filesystem::file_size(tmp.path / "zero") == 0);
+            std::ifstream child(tmp.path / "folder/example.txt");
+            CHECK(child.get() == 'a');
+        }
+        CHECK_FALSE(arc.extract(dir, tmp.path / "zero").has_value());
     }
 }

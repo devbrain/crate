@@ -1,10 +1,11 @@
 #include <crate/formats/ace.hh>
+#include <crate/core/archive_input.hh>
 #include <cstring>
+#include <bstream/span_reader.hh>
 #include <crate/core/crc.hh>
 #include <crate/compression/ace_lz.hh>
 
 namespace crate {
-
 
     namespace ace {
         constexpr u8 SIGNATURE[7] = {'*', '*', 'A', 'C', 'E', '*', '*'};
@@ -18,18 +19,12 @@ namespace crate {
             LZ77_V2 = 2 // ACE 2.0 blocked LZ77
         };
 
-        enum quality : u8 { FASTEST = 0, FAST = 1, NORMAL = 2, GOOD = 3, BEST = 4 };
-
         // Header flags (common)
         constexpr u16 FLAG_ADDSIZE = 0x0001; // ADDSIZE field present
         constexpr u16 FLAG_COMMENT = 0x0002; // Comment present (main) / passwd (file)
 
         // Main header flags
-        [[maybe_unused]] constexpr u16 FLAG_SFX = 0x0200; // Self-extracting archive
-        [[maybe_unused]] constexpr u16 FLAG_MULTIVOLUME = 0x0800; // Multi-volume archive
         constexpr u16 FLAG_AV_STRING = 0x1000; // AV string present
-        [[maybe_unused]] constexpr u16 FLAG_RECOVERY = 0x2000; // Recovery record present
-        [[maybe_unused]] constexpr u16 FLAG_LOCKED = 0x4000; // Archive is locked
         constexpr u16 FLAG_SOLID = 0x8000; // Solid archive
 
         // File header flags
@@ -53,9 +48,6 @@ namespace crate {
         };
 
         struct file_header {
-            u16 crc = 0;
-            u16 size = 0;
-            u8 type = 0;
             u16 flags = 0;
             u32 pack_size = 0;
             u32 orig_size = 0;
@@ -82,7 +74,6 @@ namespace crate {
         }
     } // namespace ace
 
-
     struct ace_archive::impl {
         byte_vector data_;
         ace::main_header main_header_;
@@ -91,61 +82,39 @@ namespace crate {
     };
 
     ace_archive::ace_archive()
-        : m_pimpl(std::make_unique<impl>()) {
+        : pimpl_(std::make_unique<impl>()) {
 
     }
 
     ace_archive::~ace_archive() = default;
 
-    result_t <std::unique_ptr <ace_archive>> ace_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <ace_archive>(new ace_archive());
-        archive->m_pimpl->data_.assign(data.begin(), data.end());
-
-        auto result = archive->parse();
-        if (!result)
-            return crate::make_unexpected(result.error());
-
-        return archive;
+    result_t<std::unique_ptr<ace_archive>> ace_archive::open(byte_span data) {
+        return archive_loader::open<ace_archive>(byte_vector(data.begin(), data.end()));
     }
 
-    result_t <std::unique_ptr <ace_archive>> ace_archive::open(const std::filesystem::path& path) {
-        auto file = file_input_stream::open(path);
-        if (!file)
-            return crate::make_unexpected(file.error());
-
-        auto size = file->size();
-        if (!size)
-            return crate::make_unexpected(size.error());
-
-        byte_vector data(*size);
-        auto read = file->read(data);
-        if (!read)
-            return crate::make_unexpected(read.error());
-
-        return open(data);
+    result_t<std::unique_ptr<ace_archive>> ace_archive::open(const std::filesystem::path& path) {
+        return archive_loader::open<ace_archive>(detail::read_file(path));
     }
 
-    result_t <std::unique_ptr <ace_archive>> ace_archive::open(std::istream& stream) {
-        auto data = read_stream(stream);
-        if (!data) return crate::make_unexpected(data.error());
-        return open(*data);
+    result_t<std::unique_ptr<ace_archive>> ace_archive::open(std::istream& stream) {
+        return archive_loader::open<ace_archive>(read_stream(stream));
     }
 
     const std::vector <file_entry>& ace_archive::files() const {
-        return m_pimpl->files_;
+        return pimpl_->files_;
     }
 
     result_t <byte_vector> ace_archive::extract(const file_entry& entry) {
-        if (entry.folder_index >= m_pimpl->members_.size()) {
+        if (entry.folder_index >= pimpl_->members_.size()) {
             return crate::make_unexpected(error{error_code::FileNotInArchive});
         }
 
-        const auto& member = m_pimpl->members_[entry.folder_index];
+        const auto& member = pimpl_->members_[entry.folder_index];
 
         // Check if solid archive - requires sequential decompression
         // For solid archives, we can only extract if this is the first file
         // (or we've extracted all previous files in order)
-        if ((m_pimpl->main_header_.flags & ace::FLAG_SOLID) && entry.folder_index > 0) {
+        if ((pimpl_->main_header_.flags & ace::FLAG_SOLID) && entry.folder_index > 0) {
             // Check if this file depends on previous files (SOLID flag per file)
             if (member.flags & ace::FLAG_SOLID_FILE) {
                 return crate::make_unexpected(
@@ -163,11 +132,11 @@ namespace crate {
             return crate::make_unexpected(error{error_code::UnsupportedCompression, "ACE multi-volume files not supported"});
         }
 
-        if (entry.folder_offset + member.pack_size > m_pimpl->data_.size()) {
+        if (entry.folder_offset + member.pack_size > pimpl_->data_.size()) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
 
-        byte_span compressed(m_pimpl->data_.data() + entry.folder_offset, member.pack_size);
+        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.pack_size);
         byte_vector output;
 
         switch (member.compression) {
@@ -182,7 +151,6 @@ namespace crate {
                     size_t dic_bits = 10 + member.params;
                     decompressor.set_dictionary_size(size_t{1} << dic_bits);
                 }
-                decompressor.set_expected_output_size(member.orig_size);
                 memory_input_stream input(compressed);
                 vector_output_stream output_stream(member.orig_size);
                 auto result = decompressor.decompress_stream(input, output_stream, member.orig_size);
@@ -234,209 +202,98 @@ namespace crate {
         if (!main_result)
             return crate::make_unexpected(main_result.error());
 
-        // Parse file headers
-        while (pos < m_pimpl->data_.size()) {
-            // Check if we have enough for block header
-            if (pos + 7 > m_pimpl->data_.size())
-                break;
+        // The first incomplete or unrecognized trailing block ends the listing.
+        bstream::span_reader input(pimpl_->data_, bstream::endian::little);
+        input.skip(pos);
+        while (input.remaining() >= 7) {
+            const auto crc = input.read<u16>();
+            const auto size = input.read<u16>();
+            if (size < 3 || size > input.remaining()) break;
+            const auto bytes = input.read_span(size);
+            if (ace::ace_crc16(bytes) != crc) break;
 
-            u16 crc = read_u16_le(m_pimpl->data_.data() + pos);
-            u16 size = read_u16_le(m_pimpl->data_.data() + pos + 2);
-            u8 type = m_pimpl->data_[pos + 4];
-            u16 flags = read_u16_le(m_pimpl->data_.data() + pos + 5);
-
-            if (size == 0)
-                break;
-
-            // Verify CRC of header
-            if (pos + 4 + size > m_pimpl->data_.size())
-                break;
-            byte_span header_data(m_pimpl->data_.data() + pos + 4, size);
-            u16 calc_crc = ace::ace_crc16(header_data);
-            if (calc_crc != crc) {
-                // CRC mismatch, might be end of archive
-                break;
-            }
-
+            bstream::span_reader block(bytes, bstream::endian::little);
+            const auto type = block.read<u8>();
+            const auto flags = block.read<u16>();
+            size_t packed = 0;
             if (type == ace::FILE_HEADER) {
-                auto file_result = parse_file_header(pos);
-                if (!file_result)
-                    break;
+                if (block.remaining() < 28) break;
+                ace::file_header member;
+                member.flags = flags;
+                member.pack_size = block.read<u32>();
+                member.orig_size = block.read<u32>();
+                member.datetime.time = block.read<u16>();
+                member.datetime.date = block.read<u16>();
+                member.attributes = block.read<u32>();
+                member.file_crc = block.read<u32>();
+                member.compression = block.read<u8>();
+                member.quality = block.read<u8>();
+                member.params = block.read<u16>();
+                block.skip(2); // Reserved
+                const auto length = block.read<u16>();
+                if (length > block.remaining()) break;
+                member.name = block.read_fixed_string(length, false);
+                packed = member.pack_size;
+
+                file_entry entry;
+                entry.name = member.name;
+                entry.uncompressed_size = member.orig_size;
+                entry.compressed_size = packed;
+                entry.datetime = member.datetime;
+                entry.folder_index = static_cast<u32>(pimpl_->members_.size());
+                entry.folder_offset = input.tell();
+                pimpl_->files_.push_back(std::move(entry));
+                pimpl_->members_.push_back(std::move(member));
             } else if (type == ace::RECOVERY_RECORD) {
-                // Skip recovery record
-                size_t block_size = 4 + size;
                 if (flags & ace::FLAG_ADDSIZE) {
-                    if (pos + 7 + 4 > m_pimpl->data_.size())
-                        break;
-                    u32 addsize = read_u32_le(m_pimpl->data_.data() + pos + 7);
-                    block_size += addsize;
+                    if (block.remaining() < 4) break;
+                    packed = block.read<u32>();
                 }
-                pos += block_size;
             } else {
                 break;
             }
+            if (packed > input.remaining()) break;
+            input.skip(packed);
         }
 
         return {};
     }
 
     size_t ace_archive::find_signature() const {
-        for (size_t i = ace::SIG_OFFSET; i + 7 <= m_pimpl->data_.size(); i++) {
-            if (std::memcmp(m_pimpl->data_.data() + i, ace::SIGNATURE, 7) == 0) {
+        for (size_t i = ace::SIG_OFFSET; i + 7 <= pimpl_->data_.size(); i++) {
+            if (std::memcmp(pimpl_->data_.data() + i, ace::SIGNATURE, 7) == 0) {
                 return i;
             }
         }
         return std::string::npos;
     }
 
-    void_result_t ace_archive::parse_main_header(size_t& pos) {
-        if (pos + 7 > m_pimpl->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
+    void_result_t ace_archive::parse_main_header(size_t& pos) try {
+        bstream::span_reader input(pimpl_->data_, bstream::endian::little);
+        input.skip(pos);
+        auto& header = pimpl_->main_header_;
+        header.crc = input.read<u16>();
+        header.size = input.read<u16>();
+        auto fields = input.subreader(header.size);
+        header.type = fields.read<u8>();
+        if (header.type != ace::MAIN_HEADER) {
+            return make_unexpected(error{error_code::InvalidSignature, "Expected ACE main header"});
         }
-
-        m_pimpl->main_header_.crc = read_u16_le(m_pimpl->data_.data() + pos);
-        m_pimpl->main_header_.size = read_u16_le(m_pimpl->data_.data() + pos + 2);
-        m_pimpl->main_header_.type = m_pimpl->data_[pos + 4];
-        m_pimpl->main_header_.flags = read_u16_le(m_pimpl->data_.data() + pos + 5);
-
-        if (m_pimpl->main_header_.type != ace::MAIN_HEADER) {
-            return crate::make_unexpected(error{error_code::InvalidSignature, "Expected ACE main header"});
+        header.flags = fields.read<u16>();
+        fields.skip(sizeof(ace::SIGNATURE));
+        header.ver_extract = fields.read<u8>();
+        header.ver_created = fields.read<u8>();
+        header.host_created = fields.read<u8>();
+        header.volume_num = fields.read<u8>();
+        header.creation_time = fields.read<u32>();
+        if (header.flags & (ace::FLAG_AV_STRING | ace::FLAG_COMMENT)) {
+            fields.skip(8); // Reserved before optional strings
+            if (header.flags & ace::FLAG_AV_STRING) header.av_string = fields.read_pascal_string();
+            if (header.flags & ace::FLAG_COMMENT) header.comment = fields.read_pascal_string<u16>();
         }
-
-        size_t header_end = pos + 4 + m_pimpl->main_header_.size;
-        if (header_end > m_pimpl->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        // Skip signature (7 bytes)
-        size_t field_pos = pos + 7 + 7;
-
-        if (field_pos + 8 > header_end) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        m_pimpl->main_header_.ver_extract = m_pimpl->data_[field_pos++];
-        m_pimpl->main_header_.ver_created = m_pimpl->data_[field_pos++];
-        m_pimpl->main_header_.host_created = m_pimpl->data_[field_pos++];
-        m_pimpl->main_header_.volume_num = m_pimpl->data_[field_pos++];
-        m_pimpl->main_header_.creation_time = read_u32_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 4;
-
-        // Skip reserved bytes (8 bytes in ACE 2.0)
-        field_pos += 8;
-
-        // AV string if present
-        if (m_pimpl->main_header_.flags & ace::FLAG_AV_STRING) {
-            if (field_pos >= header_end) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-            u8 av_len = m_pimpl->data_[field_pos++];
-            if (field_pos + av_len > header_end) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-            m_pimpl->main_header_.av_string.assign(reinterpret_cast <const char*>(m_pimpl->data_.data() + field_pos), av_len);
-            field_pos += av_len;
-        }
-
-        // Comment if present
-        if (m_pimpl->main_header_.flags & ace::FLAG_COMMENT) {
-            if (field_pos + 2 > header_end) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-            u16 comment_len = read_u16_le(m_pimpl->data_.data() + field_pos);
-            field_pos += 2;
-            if (field_pos + comment_len > header_end) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-            m_pimpl->main_header_.comment.assign(reinterpret_cast <const char*>(m_pimpl->data_.data() + field_pos), comment_len);
-            field_pos += comment_len;
-        }
-
-        pos = header_end;
+        pos = input.tell();
         return {};
-    }
-
-    void_result_t ace_archive::parse_file_header(size_t& pos) {
-        if (pos + 7 > m_pimpl->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        ace::file_header member;
-        member.crc = read_u16_le(m_pimpl->data_.data() + pos);
-        member.size = read_u16_le(m_pimpl->data_.data() + pos + 2);
-        member.type = m_pimpl->data_[pos + 4];
-        member.flags = read_u16_le(m_pimpl->data_.data() + pos + 5);
-
-        size_t header_end = pos + 4 + member.size;
-        if (header_end > m_pimpl->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        size_t field_pos = pos + 7;
-
-        if (field_pos + 20 > header_end) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        member.pack_size = read_u32_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 4;
-        member.orig_size = read_u32_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 4;
-
-        u32 ftime = read_u32_le(m_pimpl->data_.data() + field_pos);
-        member.datetime.time = static_cast <u16>(ftime & 0xFFFF);
-        member.datetime.date = static_cast <u16>((ftime >> 16) & 0xFFFF);
-        field_pos += 4;
-
-        member.attributes = read_u32_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 4;
-        member.file_crc = read_u32_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 4;
-
-        if (field_pos + 4 > header_end) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        // TECH info - compression type and quality
-        u32 tech = read_u32_le(m_pimpl->data_.data() + field_pos);
-        member.compression = static_cast <u8>(tech & 0xFF);
-        member.quality = static_cast <u8>((tech >> 8) & 0xFF);
-        member.params = static_cast <u16>((tech >> 16) & 0xFFFF);
-        field_pos += 4;
-
-        // Reserved (2 bytes)
-        field_pos += 2;
-
-        if (field_pos + 2 > header_end) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        // Filename
-        u16 fname_len = read_u16_le(m_pimpl->data_.data() + field_pos);
-        field_pos += 2;
-
-        if (field_pos + fname_len > header_end) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        member.name.assign(reinterpret_cast <const char*>(m_pimpl->data_.data() + field_pos), fname_len);
-        field_pos += fname_len;
-
-        // Data follows the header
-        size_t data_offset = header_end;
-
-        file_entry entry;
-        entry.name = member.name;
-        entry.uncompressed_size = member.orig_size;
-        entry.compressed_size = member.pack_size;
-        entry.datetime = member.datetime;
-        entry.folder_index = static_cast <u32>(m_pimpl->members_.size());
-        entry.folder_offset = data_offset;
-
-        m_pimpl->files_.push_back(entry);
-        m_pimpl->members_.push_back(member);
-
-        pos = header_end + member.pack_size;
-        return {};
+    } catch (const bstream::eof_error&) {
+        return make_unexpected(error{error_code::TruncatedArchive});
     }
 } // namespace crate

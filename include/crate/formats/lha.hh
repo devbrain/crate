@@ -27,7 +27,8 @@ namespace crate {
 
             void_result_t parse();
 
+            friend struct archive_loader;
             struct impl;
-            std::unique_ptr<impl> m_pimpl;
+            std::unique_ptr<impl> pimpl_;
     };
 } // namespace crate

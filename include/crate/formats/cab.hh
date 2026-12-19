@@ -10,11 +10,11 @@ namespace crate {
             // Destructor (required for PIMPL)
             ~cab_archive() override;
 
-            static result_t <std::unique_ptr <cab_archive>> open(byte_span data);
+            static result_t<std::unique_ptr<cab_archive>> open(byte_span data);
 
-            static result_t <std::unique_ptr <cab_archive>> open(const std::filesystem::path& path);
+            static result_t<std::unique_ptr<cab_archive>> open(const std::filesystem::path& path);
 
-            static result_t <std::unique_ptr <cab_archive>> open(std::istream& stream);
+            static result_t<std::unique_ptr<cab_archive>> open(std::istream& stream);
 
             const std::vector <file_entry>& files() const override;
 
@@ -34,7 +34,8 @@ namespace crate {
             result_t <byte_vector> decompress_folder(u32 folder_index, size_t max_size);
 
             // PIMPL for internal implementation details
+            friend struct archive_loader;
             struct impl;
-            mutable std::unique_ptr <impl> pimpl_;
+            mutable std::unique_ptr<impl> pimpl_;
     };
 } // namespace crate

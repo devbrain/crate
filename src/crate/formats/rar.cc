@@ -1,4 +1,5 @@
 #include <crate/formats/rar.hh>
+#include <crate/formats/rar_internal.hh>
 #include <crate/compression/rar_unpack.hh>
 #include <crate/crypto/rar_crypt.hh>
 #include <crate/core/crc.hh>
@@ -6,8 +7,9 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
+#include <crate/core/archive_input.hh>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -80,28 +82,18 @@ namespace {
                     }
                 }
 
-                if (!std::filesystem::exists(vol_path)) {
-                    return {};
-                }
-
-                std::ifstream file(vol_path, std::ios::binary | std::ios::ate);
-                if (!file) return {};
-
-                auto size = file.tellg();
-                file.seekg(0);
-
-                if (size <= 0) return {};
-                size_t size_value = static_cast <size_t>(size);
-                byte_vector data(size_value);
-                file.read(reinterpret_cast <char*>(data.data()),
-                          static_cast <std::streamsize>(size_value));
-                return data;
+                auto data = detail::read_file(vol_path);
+                return data ? std::move(*data) : byte_vector{};
             };
         }
     }
 
 // PIMPL implementation struct for rar_archive
 struct rar_archive::impl {
+    static result_t<std::unique_ptr<rar_archive>> open_owned(
+        result_t<byte_vector> data, rar::volume_provider provider = {});
+
+    void add_member(rar::file_info member);
     std::vector <byte_vector> volumes_;
     unsigned current_volume_ = 0;
     rar::volume_provider volume_provider_;
@@ -116,15 +108,71 @@ struct rar_archive::impl {
     bool is_solid_ = false;
     std::string comment_;
 
-    std::unordered_map <std::string, byte_vector> extracted_cache_;
+    // Links resolve to the first matching raw member name in archive order.
+    std::unordered_map<size_t, size_t> link_targets_;
+    std::unordered_map<size_t, std::optional<byte_vector>> referenced_;
+    void index_links();
+    void_result_t verify_crc(const rar::file_info& member, byte_span unpacked) const;
+    bool stored(const rar::file_info& member) const {
+        return version_ == rar::V5 ? member.method == 0 : member.method == rar::STORE;
+    }
     std::string password_;
 
     std::mutex solid_mutex;
-    std::unique_ptr<rar_29_decompressor> solid_decomp_v4;
-    std::unique_ptr<rar5_decompressor> solid_decomp_v5;
+    std::unique_ptr<decompressor> solid_decoder;
     int solid_last_extracted = -1;
     std::unique_ptr<crypto::rar_decryptor> decryptor;
 };
+
+void rar_archive::impl::add_member(rar::file_info member) {
+    const rar::file_part part{member.start_volume, member.data_pos, member.compressed_size};
+    if (member.continued_from_prev) {
+        for (size_t i = 0; i < members_.size(); ++i) {
+            auto& previous = members_[i];
+            if (!previous.continued_to_next || previous.filename != member.filename) continue;
+            previous.parts.push_back(part);
+            previous.compressed_size += part.compressed_size;
+            previous.continued_to_next = member.continued_to_next;
+            files_[i].compressed_size = previous.compressed_size;
+            return;
+        }
+    }
+    if (member.continued_to_next || member.continued_from_prev) member.parts.push_back(part);
+
+    file_entry entry;
+    entry.name = sanitize_path(member.filename);
+    entry.is_directory = member.is_directory;
+    entry.is_encrypted = member.is_encrypted;
+    entry.uncompressed_size = member.original_size;
+    entry.compressed_size = member.compressed_size;
+    entry.datetime = member.datetime;
+    entry.folder_index = static_cast<u32>(members_.size());
+    entry.folder_offset = member.data_pos;
+    if (version_ == rar::V4 && (member.host_os == rar::OS_DOS || member.host_os == rar::OS_OS2 ||
+                               member.host_os == rar::OS_WINDOWS)) {
+        entry.attribs.readonly = member.attribs & 0x01;
+        entry.attribs.hidden = member.attribs & 0x02;
+        entry.attribs.system = member.attribs & 0x04;
+        entry.attribs.archive = member.attribs & 0x20;
+    }
+    files_.push_back(std::move(entry));
+    members_.push_back(std::move(member));
+}
+
+void rar_archive::impl::index_links() {
+    std::unordered_map<std::string_view, size_t> names;
+    for (size_t i = 0; i < members_.size(); ++i) {
+        const auto& m = members_[i];
+        if (m.redir_type != rar::REDIR_HARDLINK && m.redir_type != rar::REDIR_FILECOPY) continue;
+        if (names.empty()) {
+            for (size_t j = 0; j < members_.size(); ++j) names.try_emplace(members_[j].filename, j);
+        }
+        const auto target = names.find(m.redir_target);
+        const auto index = target == names.end() ? members_.size() : target->second;
+        link_targets_.emplace(i, index);
+        if (index < members_.size()) referenced_.try_emplace(index);
+    }
+}
 
 rar_archive::rar_archive() : pimpl_(std::make_unique<impl>()) {}
 const byte_vector& rar_archive::data() const {
@@ -195,99 +243,94 @@ void_result_t rar_archive::gather_compressed_data(const rar::file_info& member, 
     out.assign(start, end);
     return {};
 }
+namespace {
+    std::unique_ptr<decompressor> make_decoder(rar::version version, bool solid) {
+        if (version == rar::V5) {
+            auto decoder = std::make_unique<rar5_decompressor>();
+            decoder->set_solid_mode(solid);
+            return decoder;
+        }
+        if (version == rar::V4) {
+            auto decoder = std::make_unique<rar_29_decompressor>();
+            decoder->reset();
+            decoder->set_solid_mode(solid);
+            return decoder;
+        }
+        return std::make_unique<rar_15_decompressor>();
+    }
+
+    void_result_t decode_member(decompressor& decoder, byte_span compressed, mutable_byte_span output) {
+        auto result = decoder.decompress(compressed, output);
+        if (!result) return make_unexpected(result.error());
+        if (*result != output.size()) {
+            return make_unexpected(error{error_code::CorruptData, "Decompressed size mismatch"});
+        }
+        return {};
+    }
+}
+
+void_result_t rar_archive::impl::verify_crc(const rar::file_info& member, byte_span unpacked) const {
+    if (version_ == rar::OLD) return {}; // Old RAR uses a different 16-bit checksum.
+    // A split RAR5 member records the CRC of its first packed part. Its
+    // volume and range were checked when gathering the compressed data.
+    if (version_ == rar::V5 && !member.parts.empty()) {
+        const auto& first = member.parts.front();
+        unpacked = byte_span(volumes_[first.volume_num]).subspan(
+            static_cast<size_t>(first.data_pos), static_cast<size_t>(first.compressed_size));
+    }
+    const auto actual = eval_crc_32(unpacked);
+    if (actual == member.crc) return {};
+    char msg[64];
+    snprintf(msg, sizeof(msg), "CRC mismatch: got %08x expected %08x", actual, member.crc);
+    return make_unexpected(error{error_code::InvalidChecksum, msg});
+}
+
 void_result_t rar_archive::decompress_solid(int file_index, byte_span compressed, mutable_byte_span output) const {
-    std::lock_guard<std::mutex> lock(pimpl_->solid_mutex);
-
-    // Handle backward seek: if we're extracting a file before our current position,
-    // we need to reset the decompressor and start from the beginning
-    if (file_index <= pimpl_->solid_last_extracted) {
-        // Reset the decompressor state
-        pimpl_->solid_decomp_v5.reset();
-        pimpl_->solid_decomp_v4.reset();
-        pimpl_->solid_last_extracted = -1;
+    std::lock_guard lock(pimpl_->solid_mutex);
+    auto& last = pimpl_->solid_last_extracted;
+    const auto& members = pimpl_->members_;
+    // Only replay missing members of this solid group. Keep the decoder local
+    // until every decode succeeds so a failed replay cannot leave partial state.
+    int start = file_index;
+    while (start > 0 && start != last + 1) {
+        const auto& current = members[static_cast<size_t>(start)];
+        if (!current.is_directory && !pimpl_->stored(current) && !current.solid_file) break;
+        --start;
     }
-
-    // Process any missing preceding files to build up the dictionary
-    for (int i = pimpl_->solid_last_extracted + 1; i < file_index; i++) {
-        const auto& prev_member = pimpl_->members_[static_cast<size_t>(i)];
-
-        // Skip directories and stored files don't affect dictionary
-        if (prev_member.is_directory)
-            continue;
-
-        bool prev_stored = (pimpl_->version_ == rar::V5) ? (prev_member.method == 0) : (prev_member.method == rar::STORE);
-        if (prev_stored)
-            continue;
-
-        // Skip encrypted files - we can't process them
-        if (prev_member.is_encrypted) {
-            return crate::make_unexpected(
-                error{error_code::UnsupportedCompression, "Cannot extract solid archive: preceding file is encrypted"});
-        }
-
-        // Gather compressed data for preceding file
-        byte_vector prev_compressed;
-        auto gather_result = gather_compressed_data(prev_member, prev_compressed);
-        if (!gather_result) {
-            return crate::make_unexpected(gather_result.error());
-        }
-
-        // Decompress to build dictionary (output is discarded)
-        // Guard against archive bombs
-        if (prev_member.original_size > MAX_EXTRACTION_SIZE) {
-            return crate::make_unexpected(error{error_code::AllocationLimitExceeded,
-                "Previous file in solid archive exceeds maximum allowed size"});
-        }
-        byte_vector dummy(prev_member.original_size);
-        result_t<size_t> result;
-
-        if (pimpl_->version_ == rar::V5) {
-            if (!pimpl_->solid_decomp_v5) {
-                pimpl_->solid_decomp_v5 = std::make_unique<rar5_decompressor>(false);
-                pimpl_->solid_decomp_v5->set_solid_mode(true);
-            }
-            result = pimpl_->solid_decomp_v5->decompress(byte_span(prev_compressed), dummy);
-        } else if (pimpl_->version_ == rar::V4) {
-            if (!pimpl_->solid_decomp_v4) {
-                pimpl_->solid_decomp_v4 = std::make_unique<rar_29_decompressor>();
-                pimpl_->solid_decomp_v4->set_solid_mode(true);
-            }
-            result = pimpl_->solid_decomp_v4->decompress(byte_span(prev_compressed), dummy);
-        }
-
-        if (!result) {
-            return crate::make_unexpected(result.error());
-        }
+    const auto& first = members[static_cast<size_t>(start)];
+    auto decoder = std::move(pimpl_->solid_decoder);
+    if (start != last + 1 || (!first.solid_file && !first.is_directory && !pimpl_->stored(first))) {
+        decoder.reset();
     }
-
-    // Now decompress the target file
-    result_t<size_t> result;
-
-    if (pimpl_->version_ == rar::V5) {
-        if (!pimpl_->solid_decomp_v5) {
-            pimpl_->solid_decomp_v5 = std::make_unique<rar5_decompressor>(false);
-            pimpl_->solid_decomp_v5->set_solid_mode(true);
+    last = -1;
+    if (!decoder) decoder = make_decoder(pimpl_->version_, true);
+    auto decode = [&](const rar::file_info& member, byte_span packed, mutable_byte_span bytes) {
+        auto status = decode_member(*decoder, packed, bytes);
+        return status ? pimpl_->verify_crc(member, bytes) : status;
+    };
+    for (int i = start; i < file_index; ++i) {
+        const auto& prev = members[static_cast<size_t>(i)];
+        if (prev.is_directory || pimpl_->stored(prev)) continue;
+        if (prev.is_encrypted) {
+            return make_unexpected(error{error_code::UnsupportedCompression, "Encrypted solid predecessor"});
         }
-        result = pimpl_->solid_decomp_v5->decompress(compressed, output);
-    } else if (pimpl_->version_ == rar::V4) {
-        if (!pimpl_->solid_decomp_v4) {
-            pimpl_->solid_decomp_v4 = std::make_unique<rar_29_decompressor>();
-            pimpl_->solid_decomp_v4->set_solid_mode(true);
+        if (prev.original_size > MAX_EXTRACTION_SIZE) {
+            return make_unexpected(error{error_code::AllocationLimitExceeded});
         }
-        result = pimpl_->solid_decomp_v4->decompress(compressed, output);
+        byte_vector packed;
+        auto status = gather_compressed_data(prev, packed);
+        if (!status) return status;
+        byte_vector discarded(prev.original_size);
+        status = decode(prev, packed, discarded);
+        if (!status) return status;
     }
-
-    if (!result) {
-        return crate::make_unexpected(result.error());
-    }
-
-    if (*result != output.size()) {
-        return crate::make_unexpected(error{error_code::CorruptData, "Decompressed size mismatch"});
-    }
-
-    pimpl_->solid_last_extracted = file_index;
+    auto status = decode(members[static_cast<size_t>(file_index)], compressed, output);
+    if (!status) return status;
+    last = file_index;
+    pimpl_->solid_decoder = std::move(decoder);
     return {};
 }
+
 void_result_t rar_archive::parse_remaining_volumes() {
     if (!pimpl_->volume_provider_) {
         // No provider - check if any files need more volumes
@@ -449,8 +492,6 @@ void_result_t rar_archive::parse_old() {
 
         pos += 2;  // attributes
 
-        member.method = rar::STORE + vol[pos + 1];  // Approximate
-
         u8 fn_len = vol[pos++];
         member.method = vol[pos++];
 
@@ -461,19 +502,8 @@ void_result_t rar_archive::parse_old() {
 
         member.data_pos = pos;
 
-        // Add file entry
-        file_entry entry;
-        entry.name = sanitize_path(member.filename);
-        entry.uncompressed_size = member.original_size;
-        entry.compressed_size = member.compressed_size;
-        entry.datetime = member.datetime;
-        entry.folder_index = static_cast<u32>(pimpl_->members_.size());
-        entry.folder_offset = member.data_pos;
-
-        pimpl_->files_.push_back(entry);
-        pimpl_->members_.push_back(member);
-
         pos += member.compressed_size;
+        pimpl_->add_member(std::move(member));
     }
 
     return {};
@@ -579,13 +609,13 @@ std::string rar_archive::decode_unicode_filename(const char* name, size_t name_s
     return result;
 }
 void_result_t rar_archive::parse_v4() {
-    return parse_v4_impl(pimpl_->sfx_offset_ + 7, false);
+    return parse_v4_impl(pimpl_->sfx_offset_ + 7);
 }
 void_result_t rar_archive::parse_v4_volume() {
     // Skip signature (7 bytes)
-    return parse_v4_impl(7, true);
+    return parse_v4_impl(7);
 }
-void_result_t rar_archive::parse_v4_impl(size_t start_pos, bool) {
+void_result_t rar_archive::parse_v4_impl(size_t start_pos) {
     const auto& vol = data();
     size_t pos = start_pos;
 
@@ -673,30 +703,14 @@ void_result_t rar_archive::parse_v4_impl(size_t start_pos, bool) {
             if (!has_bytes(vol.size(), pos, fn_len))
                 break;
 
-            // Handle filename encoding
-            if (flags & rar::LHD_UNICODE) {
-                // Unicode encoded filename: ASCII/UTF-8 name + null + encoded data
-                const char* name_ptr = reinterpret_cast<const char*>(vol.data() + pos);
-                size_t ascii_len = strnlen(name_ptr, fn_len);
-
-                // Check if the name before null is already valid UTF-8
-                // Modern RAR versions may store UTF-8 directly
-                if (is_valid_utf8(name_ptr, ascii_len)) {
-                    // Already UTF-8, use directly
-                    member.filename = std::string(name_ptr, ascii_len);
-                } else if (ascii_len < fn_len) {
-                    // OEM name with encoded Unicode data - decode it
-                    member.filename = decode_unicode_filename(name_ptr, ascii_len, vol.data() + pos + ascii_len + 1,
-                                                              fn_len - ascii_len - 1);
-                } else {
-                    // No Unicode data, use ASCII as-is
-                    member.filename = std::string(name_ptr, ascii_len);
-                }
+            const char* name = reinterpret_cast<const char*>(vol.data() + pos);
+            const size_t plain_len = strnlen(name, fn_len);
+            // The optional suffix encodes Unicode for a legacy OEM name.
+            if ((flags & rar::LHD_UNICODE) && plain_len < fn_len && !is_valid_utf8(name, plain_len)) {
+                member.filename = decode_unicode_filename(name, plain_len, vol.data() + pos + plain_len + 1,
+                                                          fn_len - plain_len - 1);
             } else {
-                // Plain ASCII/OEM filename - truncate at null if present
-                const char* name_ptr = reinterpret_cast<const char*>(vol.data() + pos);
-                size_t name_len = strnlen(name_ptr, fn_len);
-                member.filename = std::string(name_ptr, name_len);
+                member.filename.assign(name, plain_len);
             }
             pos += fn_len;
 
@@ -710,7 +724,6 @@ void_result_t rar_archive::parse_v4_impl(size_t start_pos, bool) {
             // Read encryption salt if present (RAR4: 8 bytes)
             if ((flags & rar::LHD_SALT) && pos + 8 <= block_start + size1) {
                 std::memcpy(member.salt.data(), vol.data() + pos, 8);
-                pos += 8;
             }
 
             if (member.continued_from_prev || member.continued_to_next) {
@@ -730,59 +743,8 @@ void_result_t rar_archive::parse_v4_impl(size_t start_pos, bool) {
             member.data_pos = pos;
 
             if (type == rar::FILE_HEADER) {
-                bool added_to_existing = false;
-
-                // Check if this is a continuation of a previous file
-                if (member.continued_from_prev && !pimpl_->members_.empty()) {
-                    // Find the file this continues (by name)
-                    for (auto& prev : pimpl_->members_) {
-                        if (prev.filename == member.filename && prev.continued_to_next) {
-                            // Add this part to the previous file
-                            rar::file_part part;
-                            part.volume_num = pimpl_->current_volume_;
-                            part.data_pos = pos;
-                            part.compressed_size = part_compressed_size;
-                            prev.parts.push_back(part);
-                            prev.compressed_size += part_compressed_size;
-                            // Update continued_to_next based on this part
-                            prev.continued_to_next = member.continued_to_next;
-                            added_to_existing = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (!added_to_existing) {
-                    // Create first part if this is a split file
-                    if (member.continued_to_next || member.continued_from_prev) {
-                        rar::file_part part;
-                        part.volume_num = pimpl_->current_volume_;
-                        part.data_pos = pos;
-                        part.compressed_size = part_compressed_size;
-                        member.parts.push_back(part);
-                    }
-                    member.compressed_size = part_compressed_size;
-
-                    file_entry entry;
-                    entry.name = sanitize_path(member.filename);
-                    entry.uncompressed_size = member.original_size;
-                    entry.compressed_size = part_compressed_size;
-                    entry.datetime = member.datetime;
-                    entry.folder_index = static_cast<u32>(pimpl_->members_.size());
-                    entry.folder_offset = member.data_pos;
-
-                    // Set attributes
-                    if (member.host_os == rar::OS_DOS || member.host_os == rar::OS_OS2 ||
-                        member.host_os == rar::OS_WINDOWS) {
-                        entry.attribs.readonly = member.attribs & 0x01;
-                        entry.attribs.hidden = member.attribs & 0x02;
-                        entry.attribs.system = member.attribs & 0x04;
-                        entry.attribs.archive = member.attribs & 0x20;
-                    }
-
-                    pimpl_->files_.push_back(entry);
-                    pimpl_->members_.push_back(member);
-                }
+                member.compressed_size = part_compressed_size;
+                pimpl_->add_member(std::move(member));
             }
 
             pos += part_compressed_size;
@@ -793,33 +755,6 @@ void_result_t rar_archive::parse_v4_impl(size_t start_pos, bool) {
     }
 
     return {};
-}
-u64 rar_archive::read_vint(const byte_vector& vol, size_t& pos) {
-    u64 value = 0;
-    unsigned shift = 0;
-    constexpr unsigned MAX_VINT_BYTES = 10;  // 70 bits max, but we only use 64
-    unsigned bytes_read = 0;
-
-    while (pos < vol.size()) {
-        if (bytes_read >= MAX_VINT_BYTES) {
-            // Malformed vint: too many continuation bytes
-            return 0;
-        }
-        u8 b = vol[pos++];
-        bytes_read++;
-
-        // Only use the lower bits that fit in u64
-        if (shift < 64) {
-            value |= static_cast<u64>(b & 0x7F) << shift;
-        }
-
-        if ((b & 0x80) == 0) {
-            return value;  // End of vint
-        }
-        shift += 7;
-    }
-    // Ran out of buffer before finding end marker
-    return 0;
 }
 void_result_t rar_archive::parse_v5() {
     return parse_v5_impl(pimpl_->sfx_offset_ + 8);
@@ -837,23 +772,23 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
         pos += 4;
         (void)crc;
 
-        u64 hdr_size = read_vint(vol, pos);
+        u64 hdr_size = rar::read_vint(vol, pos);
         if (hdr_size == 0 || hdr_size > vol.size() - pos)
             break;
 
         size_t hdr_start = pos;
 
-        auto type = static_cast<unsigned>(read_vint(vol, pos));
-        auto hdr_flags = static_cast<unsigned>(read_vint(vol, pos));
+        auto type = static_cast<unsigned>(rar::read_vint(vol, pos));
+        auto hdr_flags = static_cast<unsigned>(rar::read_vint(vol, pos));
 
         u64 extra_size = 0;
         u64 data_size = 0;
 
         if (hdr_flags & 0x1) {
-            extra_size = read_vint(vol, pos);
+            extra_size = rar::read_vint(vol, pos);
         }
         if (hdr_flags & 0x2) {
-            data_size = read_vint(vol, pos);
+            data_size = rar::read_vint(vol, pos);
         }
 
         if (type == rar::V5_EOA) {
@@ -862,7 +797,7 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
 
         // Type 1 = Archive header (contains solid flag)
         if (type == rar::V5_ARCHIVE) {
-            auto archive_flags = static_cast<unsigned>(read_vint(vol, pos));
+            auto archive_flags = static_cast<unsigned>(rar::read_vint(vol, pos));
             if (archive_flags & rar::AFL_SOLID) {
                 pimpl_->is_solid_ = true;
             }
@@ -883,20 +818,18 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
             rar::file_info member;
             member.start_volume = pimpl_->current_volume_;
 
-            auto file_flags = static_cast<unsigned>(read_vint(vol, pos));
-            member.original_size = read_vint(vol, pos);
-            member.attribs = static_cast<u32>(read_vint(vol, pos));
+            auto file_flags = static_cast<unsigned>(rar::read_vint(vol, pos));
+            member.original_size = rar::read_vint(vol, pos);
+            member.attribs = static_cast<u32>(rar::read_vint(vol, pos));
 
             // mtime and CRC are fixed 4-byte values, NOT vints!
             if (file_flags & 0x2) {
                 // Unix timestamp (4 bytes)
                 if (pos + 4 > vol.size())
                     break;
-                u32 mtime = read_u32_le(vol.data() + pos);
+                // RAR5 stores Unix time. There is no agreed local time zone
+                // for conversion to the public DOS date, so leave it unset.
                 pos += 4;
-                // Convert Unix timestamp to DOS datetime
-                // (simplified - just store raw for now)
-                (void)mtime;
             }
             if (file_flags & 0x4) {
                 // CRC32 (4 bytes)
@@ -908,19 +841,18 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
                 pos += 4;
             }
 
-            auto cmpr_info = static_cast<unsigned>(read_vint(vol, pos));
+            auto cmpr_info = static_cast<unsigned>(rar::read_vint(vol, pos));
             member.method = (cmpr_info >> 7) & 0x07;
 
-            member.host_os = static_cast<u8>(read_vint(vol, pos));
+            member.host_os = static_cast<u8>(rar::read_vint(vol, pos));
 
-            u64 name_len = read_vint(vol, pos);
+            u64 name_len = rar::read_vint(vol, pos);
             if (name_len > vol.size() || !has_bytes(vol.size(), pos, static_cast<size_t>(name_len)))
                 break;
             member.filename =
                 std::string(reinterpret_cast<const char*>(vol.data() + pos), static_cast<size_t>(name_len));
             pos += static_cast<size_t>(name_len);
 
-            u64 part_compressed_size = data_size;
             member.is_directory = (file_flags & 0x1) != 0;  // Bit 0 is directory flag
 
             // Split flags are in header flags, not file flags
@@ -931,21 +863,18 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
                 pimpl_->has_split_files_ = true;
             }
 
-            // In RAR5 solid archives, all files after the first depend on previous dictionary
-            if (pimpl_->is_solid_ && !pimpl_->members_.empty()) {
-                member.solid_file = true;
-            }
+            member.solid_file = (cmpr_info & 0x40) != 0;
 
             // Parse extra area for redirection info
             if (extra_size > 0) {
                 size_t extra_end = pos + extra_size;
                 while (pos < extra_end && pos < vol.size()) {
-                    u64 record_size = read_vint(vol, pos);
+                    u64 record_size = rar::read_vint(vol, pos);
                     size_t record_end = pos + record_size;
                     if (record_end > extra_end || record_end > vol.size())
                         break;
 
-                    u64 record_type = read_vint(vol, pos);
+                    u64 record_type = rar::read_vint(vol, pos);
 
                     // Type 0x01 = File encryption
                     if (record_type == 0x01) {
@@ -958,7 +887,7 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
                             (void)enc_version;  // Currently only version 0
 
                             // Flags (vint)
-                            u64 enc_flags = read_vint(vol, pos);
+                            u64 enc_flags = rar::read_vint(vol, pos);
 
                             // KDF count (1 byte, log2 of iterations)
                             if (pos < record_end) {
@@ -988,13 +917,13 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
 
                     // Type 0x05 = File system redirection (symlinks, hardlinks)
                     if (record_type == 0x05) {
-                        u64 redir_type = read_vint(vol, pos);
+                        u64 redir_type = rar::read_vint(vol, pos);
                         member.redir_type = static_cast<rar::redirection_type>(redir_type);
 
-                        u64 flags = read_vint(vol, pos);
+                        u64 flags = rar::read_vint(vol, pos);
                         (void)flags;  // Not used for now
 
-                        u64 target_len = read_vint(vol, pos);
+                        u64 target_len = rar::read_vint(vol, pos);
                         if (pos + target_len <= record_end) {
                             member.redir_target =
                                 std::string(reinterpret_cast<const char*>(vol.data() + pos), target_len);
@@ -1041,49 +970,8 @@ void_result_t rar_archive::parse_v5_impl(size_t start_pos) {
             }
 
             if (type == rar::V5_FILE) {
-                bool added_to_existing = false;
-
-                // Check if this is a continuation of a previous file
-                if (member.continued_from_prev && !pimpl_->members_.empty()) {
-                    // Find the file this continues (by name)
-                    for (auto& prev : pimpl_->members_) {
-                        if (prev.filename == member.filename && prev.continued_to_next) {
-                            // Add this part to the previous file
-                            rar::file_part part;
-                            part.volume_num = pimpl_->current_volume_;
-                            part.data_pos = pos;
-                            part.compressed_size = part_compressed_size;
-                            prev.parts.push_back(part);
-                            prev.compressed_size += part_compressed_size;
-                            // Update continued_to_next based on this part
-                            prev.continued_to_next = member.continued_to_next;
-                            added_to_existing = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (!added_to_existing) {
-                    // Create first part if this is a split file
-                    if (member.continued_to_next || member.continued_from_prev) {
-                        rar::file_part part;
-                        part.volume_num = pimpl_->current_volume_;
-                        part.data_pos = pos;
-                        part.compressed_size = part_compressed_size;
-                        member.parts.push_back(part);
-                    }
-                    member.compressed_size = part_compressed_size;
-
-                    file_entry entry;
-                    entry.name = sanitize_path(member.filename);
-                    entry.uncompressed_size = member.original_size;
-                    entry.compressed_size = part_compressed_size;
-                    entry.folder_index = static_cast<u32>(pimpl_->members_.size());
-                    entry.folder_offset = member.data_pos;
-
-                    pimpl_->files_.push_back(entry);
-                    pimpl_->members_.push_back(member);
-                }
+                member.compressed_size = data_size;
+                pimpl_->add_member(std::move(member));
             }
 
             pos += data_size;
@@ -1130,19 +1018,19 @@ void_result_t rar_archive::parse_qo_data(byte_span qo_data) {
         pos += 4;
         (void)crc;  // Could verify CRC here
 
-        u64 struct_size = read_vint_from_span(qo_data, pos);
+        u64 struct_size = rar::read_vint(qo_data, pos);
         if (struct_size == 0 || pos + struct_size > qo_data.size())
             break;
 
         size_t struct_end = pos + struct_size;
 
-        u64 flags = read_vint_from_span(qo_data, pos);
+        u64 flags = rar::read_vint(qo_data, pos);
         (void)flags;  // Currently always 0
 
-        u64 offset = read_vint_from_span(qo_data, pos);
+        u64 offset = rar::read_vint(qo_data, pos);
         (void)offset;  // Offset to original header (for verification)
 
-        u64 data_size = read_vint_from_span(qo_data, pos);
+        u64 data_size = rar::read_vint(qo_data, pos);
         if (pos + data_size > struct_end)
             break;
 
@@ -1155,96 +1043,45 @@ void_result_t rar_archive::parse_qo_data(byte_span qo_data) {
 
     return {};
 }
-u64 rar_archive::read_vint_from_span(byte_span data, size_t& pos) {
-    u64 value = 0;
-    unsigned shift = 0;
-    constexpr unsigned MAX_VINT_BYTES = 10;
-    unsigned bytes_read = 0;
-
-    while (pos < data.size()) {
-        if (bytes_read >= MAX_VINT_BYTES) {
-            return 0;  // Malformed vint
-        }
-        u8 byte_value = data[pos++];
-        bytes_read++;
-
-        if (shift < 64) {
-            value |= static_cast<u64>(byte_value & 0x7F) << shift;
-        }
-
-        if ((byte_value & 0x80) == 0) {
-            return value;
-        }
-        shift += 7;
-    }
-
-    return 0;  // Buffer underflow
-}
 
 rar_archive::~rar_archive() = default;
-result_t<std::unique_ptr<rar_archive>> rar_archive::open(byte_span data) {
+result_t<std::unique_ptr<rar_archive>> rar_archive::impl::open_owned(
+    result_t<byte_vector> data, rar::volume_provider provider
+) {
+    if (!data) return make_unexpected(data.error());
     auto archive = std::unique_ptr<rar_archive>(new rar_archive());
-    archive->pimpl_->volumes_.emplace_back(data.begin(), data.end());
-
-    auto result = archive->detect_and_parse();
-    if (!result)
-        return crate::make_unexpected(result.error());
-
-    return archive;
-}
-result_t<std::unique_ptr<rar_archive>> rar_archive::open(const std::filesystem::path& path) {
-    auto file = file_input_stream::open(path);
-    if (!file)
-        return crate::make_unexpected(file.error());
-
-    auto size = file->size();
-    if (!size)
-        return crate::make_unexpected(size.error());
-
-    byte_vector data(*size);
-    auto read = file->read(data);
-    if (!read)
-        return crate::make_unexpected(read.error());
-
-    return open(data);
-}
-result_t<std::unique_ptr<rar_archive>> rar_archive::open(std::istream& stream) {
-    auto data = read_stream(stream);
-    if (!data) return crate::make_unexpected(data.error());
-    return open(*data);
-}
-result_t<std::unique_ptr<rar_archive>> rar_archive::open(byte_span first_volume, rar::volume_provider provider) {
-    auto archive = std::unique_ptr<rar_archive>(new rar_archive());
-    archive->pimpl_->volumes_.emplace_back(first_volume.begin(), first_volume.end());
+    archive->pimpl_->volumes_.push_back(std::move(*data));
     archive->pimpl_->volume_provider_ = std::move(provider);
-
     auto result = archive->detect_and_parse();
-    if (!result)
-        return crate::make_unexpected(result.error());
-
-    // Parse additional volumes if needed
-    auto mv_result = archive->parse_remaining_volumes();
-    if (!mv_result)
-        return crate::make_unexpected(mv_result.error());
-
+    if (!result) return make_unexpected(result.error());
+    if (archive->pimpl_->volume_provider_) {
+        result = archive->parse_remaining_volumes();
+        if (!result) return make_unexpected(result.error());
+    }
+    archive->pimpl_->index_links();
     return archive;
 }
-result_t<std::unique_ptr<rar_archive>> rar_archive::open_multivolume(const std::filesystem::path& path) {
-    auto file = file_input_stream::open(path);
-    if (!file)
-        return crate::make_unexpected(file.error());
 
-    auto size = file->size();
-    if (!size)
-        return crate::make_unexpected(size.error());
-
-    byte_vector data(*size);
-    auto read = file->read(data);
-    if (!read)
-        return crate::make_unexpected(read.error());
-
-    return open(data, rar::make_file_volume_provider(path));
+result_t<std::unique_ptr<rar_archive>> rar_archive::open(byte_span data) {
+    return impl::open_owned(byte_vector(data.begin(), data.end()));
 }
+
+result_t<std::unique_ptr<rar_archive>> rar_archive::open(const std::filesystem::path& path) {
+    return impl::open_owned(detail::read_file(path));
+}
+
+result_t<std::unique_ptr<rar_archive>> rar_archive::open(std::istream& stream) {
+    return impl::open_owned(read_stream(stream));
+}
+
+result_t<std::unique_ptr<rar_archive>> rar_archive::open(byte_span first_volume, rar::volume_provider provider) {
+    return impl::open_owned(byte_vector(first_volume.begin(), first_volume.end()), std::move(provider));
+}
+
+result_t<std::unique_ptr<rar_archive>> rar_archive::open_multivolume(const std::filesystem::path& path) {
+    return impl::open_owned(detail::read_file(path), rar::make_file_volume_provider(path));
+}
+
 const std::vector<file_entry>& rar_archive::files() const {
     return pimpl_->files_;
 }
@@ -1265,27 +1102,19 @@ result_t<byte_vector> rar_archive::extract(const file_entry& entry) {
         }
     }
 
-    // Handle hard links and file copies
-    if (member.redir_type == rar::REDIR_HARDLINK || member.redir_type == rar::REDIR_FILECOPY) {
-        // Look up the target file in cache
-        auto it = pimpl_->extracted_cache_.find(member.redir_target);
-        if (it != pimpl_->extracted_cache_.end()) {
-            return it->second;
-        }
-        // Target not in cache - try to extract it first
-        for (size_t i = 0; i < pimpl_->files_.size(); i++) {
-            if (pimpl_->members_[i].filename == member.redir_target) {
-                auto target_result = extract(pimpl_->files_[i]);
-                if (target_result) {
-                    // Cache it and return
-                    pimpl_->extracted_cache_[member.redir_target] = *target_result;
-                    return target_result;
-                }
-                return target_result;  // Return the error
+    if (pimpl_->link_targets_.contains(entry.folder_index)) {
+        size_t index = entry.folder_index;
+        for (size_t depth = 0; depth <= pimpl_->link_targets_.size(); ++depth) {
+            const auto link = pimpl_->link_targets_.find(index);
+            if (link == pimpl_->link_targets_.end()) {
+                const auto& cached = pimpl_->referenced_.at(index);
+                if (cached) return *cached;
+                return extract(pimpl_->files_[index]);
             }
+            index = link->second;
+            if (index >= pimpl_->files_.size()) break;
         }
-        return crate::make_unexpected(
-            error{error_code::FileNotInArchive, "Hard link target not found: " + member.redir_target});
+        return make_unexpected(error{error_code::FileNotInArchive, "Missing or cyclic RAR link target"});
     }
 
     // Handle symlinks - return the target path as content
@@ -1325,110 +1154,24 @@ result_t<byte_vector> rar_archive::extract(const file_entry& entry) {
     byte_vector output(member.original_size);
     byte_span compressed(compressed_data);
 
-    // Check if file is stored (uncompressed)
-    // RAR4: method 0x30 is store
-    // RAR5: method 0 is store
-    bool is_stored = (pimpl_->version_ == rar::V5) ? (member.method == 0) : (member.method == rar::STORE);
-
-    if (is_stored) {
-        // Stored (uncompressed) - data is already gathered
-        std::copy_n(compressed_data.data(), member.original_size, output.begin());
-        // Update solid tracking even for stored files
-        if (pimpl_->is_solid_) {
-            std::lock_guard<std::mutex> lock(pimpl_->solid_mutex);
-            pimpl_->solid_last_extracted = static_cast<int>(entry.folder_index);
-        }
+    const bool stored = pimpl_->stored(member);
+    if (!stored && pimpl_->is_solid_ && pimpl_->version_ != rar::OLD) {
+        auto status = decompress_solid(static_cast<int>(entry.folder_index), compressed, output);
+        if (!status) return make_unexpected(status.error());
     } else {
-        // For solid archives, we need to process files in order
-        int file_index = static_cast<int>(entry.folder_index);
-
-        if (pimpl_->is_solid_ && member.solid_file) {
-            // This file depends on the previous file's dictionary
-            // We need to decompress any missing preceding files first
-            auto solid_result = decompress_solid(file_index, compressed, output);
-            if (!solid_result) {
-                return crate::make_unexpected(solid_result.error());
-            }
+        if (stored) {
+            if (compressed.size() < output.size()) return make_unexpected(error{error_code::TruncatedArchive});
+            std::copy_n(compressed.data(), output.size(), output.begin());
         } else {
-            // Non-solid file or first file in solid archive - use fresh decompressor
-            result_t<size_t> result;
-
-            if (pimpl_->version_ == rar::V5) {
-                // RAR 5.x uses method 1-5 for compression
-                rar5_decompressor decomp(false);
-                result = decomp.decompress(compressed, output);
-            } else if (pimpl_->version_ == rar::V4) {
-                // RAR 4.x uses method 29 (v3.x compression)
-                rar_29_decompressor decomp;
-                result = decomp.decompress(compressed, output);
-            } else {
-                // Old RAR format (< v1.50) uses LZ77 + adaptive Huffman
-                rar_15_decompressor decomp;
-                result = decomp.decompress(compressed, output);
-            }
-
-            if (!result) {
-                return crate::make_unexpected(result.error());
-            }
-
-            if (*result != member.original_size) {
-                return crate::make_unexpected(error{error_code::CorruptData, "Decompressed size mismatch"});
-            }
-
-            // For solid archives, initialize the shared decompressor from first file
-            if (pimpl_->is_solid_ && !member.solid_file) {
-                std::lock_guard<std::mutex> lock(pimpl_->solid_mutex);
-                // This is the first file - initialize solid decompressor
-                if (pimpl_->version_ == rar::V5) {
-                    pimpl_->solid_decomp_v5 = std::make_unique<rar5_decompressor>(false);
-                    pimpl_->solid_decomp_v5->set_solid_mode(true);
-                    // Re-decompress to initialize the dictionary
-                    byte_vector dummy(member.original_size);
-                    (void)pimpl_->solid_decomp_v5->decompress(compressed, dummy);
-                } else if (pimpl_->version_ == rar::V4) {
-                    pimpl_->solid_decomp_v4 = std::make_unique<rar_29_decompressor>();
-                    pimpl_->solid_decomp_v4->set_solid_mode(true);
-                    // Re-decompress to initialize the dictionary
-                    byte_vector dummy(member.original_size);
-                    (void)pimpl_->solid_decomp_v4->decompress(compressed, dummy);
-                }
-                pimpl_->solid_last_extracted = file_index;
-            }
+            auto status = decode_member(*make_decoder(pimpl_->version_, false), compressed, output);
+            if (!status) return make_unexpected(status.error());
         }
+        auto status = pimpl_->verify_crc(member, output);
+        if (!status) return make_unexpected(status.error());
     }
 
-    // Verify CRC
-    // Note: Old RAR format (< v1.50) uses a different 16-bit checksum algorithm
-    // that's incompatible with CRC32, so we skip CRC verification for old RAR
-    if (pimpl_->version_ != rar::OLD) {
-        if (pimpl_->version_ == rar::V5 && !member.parts.empty()) {
-            // RAR5 multivolume: CRC is of first part's packed data
-            const auto& first_part = member.parts[0];
-            if (first_part.volume_num < pimpl_->volumes_.size()) {
-                const auto& vol = pimpl_->volumes_[first_part.volume_num];
-                if (first_part.data_pos + first_part.compressed_size <= vol.size()) {
-                    byte_span first_data(vol.data() + first_part.data_pos, first_part.compressed_size);
-                    u32 crc = eval_crc_32(first_data);
-                    if (crc != member.crc) {
-                        char msg[64];
-                        snprintf(msg, sizeof(msg), "CRC mismatch: got %08x expected %08x", crc, member.crc);
-                        return crate::make_unexpected(error{error_code::InvalidChecksum, msg});
-                    }
-                }
-            }
-        } else {
-            // RAR4 or RAR5 single-volume: CRC is of unpacked data
-            u32 crc = eval_crc_32(output);
-            if (crc != member.crc) {
-                char msg[64];
-                snprintf(msg, sizeof(msg), "CRC mismatch: got %08x expected %08x", crc, member.crc);
-                return crate::make_unexpected(error{error_code::InvalidChecksum, msg});
-            }
-        }
-    }
-
-    // Cache the result for potential hard link references
-    pimpl_->extracted_cache_[member.filename] = output;
+    auto target = pimpl_->referenced_.find(entry.folder_index);
+    if (target != pimpl_->referenced_.end() && !target->second) target->second = output;
 
     // Report byte-level progress
     if (byte_progress_cb_) {
@@ -1438,6 +1181,7 @@ result_t<byte_vector> rar_archive::extract(const file_entry& entry) {
     return output;
 }
 void_result_t rar_archive::extract(const file_entry& entry, const std::filesystem::path& dest) {
+    if (entry.is_directory) return archive::extract(entry, dest);
     auto data = extract(entry);
     if (!data)
         return crate::make_unexpected(data.error());

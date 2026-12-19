@@ -30,9 +30,11 @@ namespace crate {
     /// Common on classic Macintosh systems.
     class CRATE_EXPORT stuffit_archive : public archive {
         public:
-            static result_t <std::unique_ptr <stuffit_archive>> open(byte_span data);
+            /// Borrows the input bytes for the archive lifetime.
+            static result_t<std::unique_ptr<stuffit_archive>> open(byte_span data);
 
-            static result_t <std::unique_ptr <stuffit_archive>> open(std::istream& stream);
+            /// Owns the bytes read from the current stream position.
+            static result_t<std::unique_ptr<stuffit_archive>> open(std::istream& stream);
 
             ~stuffit_archive() override;
 
@@ -47,6 +49,6 @@ namespace crate {
         private:
             stuffit_archive();
             struct impl;
-            std::unique_ptr <impl> pimpl_;
+            std::unique_ptr<impl> pimpl_;
     };
 } // namespace crate

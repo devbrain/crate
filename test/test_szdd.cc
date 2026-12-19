@@ -306,73 +306,22 @@ TEST_SUITE("SzddFullStreaming") {
         CHECK(output.data() == expected);
     }
 
-    TEST_CASE("Full streaming - standard header with chunked input") {
-        // LZSS: all 8 literals "ABCDEFGH"
-        std::vector<u8> lzss_content = {0xFF, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
-        auto data = make_szdd_data(lzss_content, 8);
-        std::vector<u8> expected = {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
-
-        // Test various chunk sizes
-        for (size_t chunk_size : {size_t(1), size_t(2), size_t(3), size_t(5), size_t(7), size_t(10), size_t(14), size_t(15), size_t(20)}) {
-            CAPTURE(chunk_size);
-            szdd_decompressor dec;
-            byte_vector output(expected.size() + 16);
-            size_t in_pos = 0;
-            size_t out_pos = 0;
-
-            while (in_pos < data.size()) {
-                size_t chunk = std::min(chunk_size, data.size() - in_pos);
-                bool is_last = (in_pos + chunk >= data.size());
-
-                byte_span in_chunk{data.data() + in_pos, chunk};
-                mutable_byte_span out_chunk{output.data() + out_pos, output.size() - out_pos};
-
-                auto result = dec.decompress_some(in_chunk, out_chunk, is_last);
-                REQUIRE(result.has_value());
-
-                in_pos += result->bytes_read;
-                out_pos += result->bytes_written;
-
-                if (result->finished()) break;
+    TEST_CASE("Standard and QBasic headers resume across chunk boundaries") {
+        auto check = [](const byte_vector& data, const byte_vector& expected, std::initializer_list<size_t> steps) {
+            szdd_decompressor decoder;
+            for (auto step : steps) {
+                CAPTURE(step);
+                decoder.reset();
+                CHECK(decompress_chunked(decoder, data, step, 16) == expected);
             }
-
-            output.resize(out_pos);
-            CHECK(output == expected);
+        };
+        SUBCASE("Standard") {
+            check(make_szdd_data({0xff, 'A','B','C','D','E','F','G','H'}, 8),
+                  {'A','B','C','D','E','F','G','H'}, {1, 2, 3, 5, 7, 10, 14, 15, 20});
         }
-    }
-
-    TEST_CASE("Full streaming - QBasic header with chunked input") {
-        // LZSS: all 8 literals
-        std::vector<u8> lzss_content = {0xFF, 'Q', 'B', 'A', 'S', 'I', 'C', '!', '!'};
-        auto data = make_qbasic_szdd_data(lzss_content, 8);
-        std::vector<u8> expected = {'Q', 'B', 'A', 'S', 'I', 'C', '!', '!'};
-
-        // Test various chunk sizes including split across header
-        for (size_t chunk_size : {size_t(1), size_t(2), size_t(3), size_t(5), size_t(7), size_t(11), size_t(12), size_t(15)}) {
-            CAPTURE(chunk_size);
-            szdd_decompressor dec;
-            byte_vector output(expected.size() + 16);
-            size_t in_pos = 0;
-            size_t out_pos = 0;
-
-            while (in_pos < data.size()) {
-                size_t chunk = std::min(chunk_size, data.size() - in_pos);
-                bool is_last = (in_pos + chunk >= data.size());
-
-                byte_span in_chunk{data.data() + in_pos, chunk};
-                mutable_byte_span out_chunk{output.data() + out_pos, output.size() - out_pos};
-
-                auto result = dec.decompress_some(in_chunk, out_chunk, is_last);
-                REQUIRE(result.has_value());
-
-                in_pos += result->bytes_read;
-                out_pos += result->bytes_written;
-
-                if (result->finished()) break;
-            }
-
-            output.resize(out_pos);
-            CHECK(output == expected);
+        SUBCASE("QBasic") {
+            check(make_qbasic_szdd_data({0xff, 'Q','B','A','S','I','C','!','!'}, 8),
+                  {'Q','B','A','S','I','C','!','!'}, {1, 2, 3, 5, 7, 11, 12, 15});
         }
     }
 

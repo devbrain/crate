@@ -94,7 +94,6 @@ namespace crate {
         header.data_offset = read_u16_le(p);
         p += 2;
         header.flags = read_u16_le(p);
-        p += 2;
 
         size_t pos = 14;
 
@@ -167,7 +166,6 @@ namespace crate {
                     });
                 }
                 header.extension = std::string(reinterpret_cast<const char*>(data.data() + pos), ext_len);
-                pos += ext_len;
             }
         }
 

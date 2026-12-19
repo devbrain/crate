@@ -1,27 +1,14 @@
+#include "test_streaming.hh"
+#include "fixture_io.hh"
+#include <crate/core/crc.hh>
 #include <doctest/doctest.h>
 #include <crate/compression/rnc.hh>
 #include <crate/test_config.hh>
-#include <array>
-#include <filesystem>
-#include <fstream>
+#include <algorithm>
+#include <string>
 #include <vector>
 
 using namespace crate;
-
-namespace {
-
-std::vector<u8> read_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    return std::vector<u8>(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
-}
-
-} // anonymous namespace
 
 TEST_SUITE("RncDecompressor") {
     TEST_CASE("Basic functionality") {
@@ -30,51 +17,47 @@ TEST_SUITE("RncDecompressor") {
         CHECK(decompressor.supports_streaming());
     }
 
-    TEST_CASE("Decompress method 1") {
-        auto compressed = read_file(test::rnc_dir() / "test_method1.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_output.txt");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        INFO("Compressed size: " << compressed.size());
-        INFO("Expected size: " << expected.size());
-
-        rnc_decompressor decompressor;
-        std::vector<u8> output(expected.size() + 1024);
-
-        auto result = decompressor.decompress(compressed, output);
-        REQUIRE(result.has_value());
-        CHECK(*result == expected.size());
-
-        output.resize(*result);
-        CHECK(output == expected);
-    }
-
-    TEST_CASE("Decompress method 2") {
-        auto compressed = read_file(test::rnc_dir() / "test_method2.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_output.txt");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        INFO("Compressed size: " << compressed.size());
-        INFO("Expected size: " << expected.size());
-
-        rnc_decompressor decompressor;
-        std::vector<u8> output(expected.size() + 1024);
-
-        auto result = decompressor.decompress(compressed, output);
-        REQUIRE(result.has_value());
-        CHECK(*result == expected.size());
-
-        output.resize(*result);
-        CHECK(output == expected);
+    TEST_CASE("RNC methods preserve header splits, consumed bytes and unpacked checksums") {
+        const auto expected = ::test::read_file(::test::rnc_dir() / "expected_output.txt");
+        REQUIRE(expected.size() == 163);
+        for (unsigned method : {1u, 2u}) {
+            CAPTURE(method);
+            auto data = ::test::read_file(::test::rnc_dir() / ("test_method" + std::to_string(method) + ".rnc"));
+            REQUIRE(data.size() >= 19);
+            rnc_decompressor decoder;
+            byte_vector output(expected.size() + 1024);
+            for (size_t split : {0u, 1u, 17u, 18u, 19u}) {
+                CAPTURE(split);
+                decoder.reset();
+                size_t consumed = 0;
+                if (split) {
+                    auto start = decoder.decompress_some(byte_span(data).first(split), output, false);
+                    REQUIRE(start);
+                    CHECK(start->bytes_written == 0);
+                    REQUIRE(start->bytes_read <= split);
+                    consumed = start->bytes_read;
+                }
+                auto result = decoder.decompress_some(byte_span(data).subspan(consumed), output, true);
+                REQUIRE(result);
+                CHECK(result->finished());
+                CHECK(consumed + result->bytes_read == (method == 1 ? 128 : 120));
+                REQUIRE(result->bytes_written == expected.size());
+                CHECK(std::equal(expected.begin(), expected.end(), output.begin()));
+            }
+            decoder.reset();
+            data[14] ^= 1; // Packed CRC is ignored by both methods.
+            REQUIRE(decoder.decompress(data, output));
+            decoder.reset();
+            data[12] ^= 1;
+            auto invalid = decoder.decompress(data, output);
+            REQUIRE_FALSE(invalid);
+            CHECK(invalid.error().code() == error_code::InvalidChecksum);
+        }
     }
 
     TEST_CASE("Reset and reuse") {
-        auto compressed = read_file(test::rnc_dir() / "test_method1.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_output.txt");
+        auto compressed = ::test::read_file(::test::rnc_dir() / "test_method1.rnc");
+        auto expected = ::test::read_file(::test::rnc_dir() / "expected_output.txt");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -97,73 +80,17 @@ TEST_SUITE("RncDecompressor") {
         CHECK(output2 == expected);
     }
 
-    TEST_CASE("Method 2 streaming small input chunks") {
-        // Note: Method 1 requires all input upfront, so we test method 2 for streaming
-        auto compressed = read_file(test::rnc_dir() / "test_method2.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_output.txt");
+    TEST_CASE("RNC resumes with split input and small output after reset") {
+        auto compressed = ::test::read_file(::test::rnc_dir() / "test_method2.rnc");
+        auto expected = ::test::read_file(::test::rnc_dir() / "expected_output.txt");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
 
-        rnc_decompressor decompressor;
-        std::vector<u8> output(expected.size() + 1024);
-        size_t in_pos = 0;
-        size_t out_pos = 0;
-
-        // Feed input in small chunks
-        while (in_pos < compressed.size()) {
-            size_t chunk_size = std::min<size_t>(32, compressed.size() - in_pos);
-            bool is_last = (in_pos + chunk_size >= compressed.size());
-
-            byte_span in_chunk(compressed.data() + in_pos, chunk_size);
-            mutable_byte_span out_chunk(output.data() + out_pos, output.size() - out_pos);
-
-            auto result = decompressor.decompress_some(in_chunk, out_chunk, is_last);
-            REQUIRE(result.has_value());
-
-            in_pos += result->bytes_read;
-            out_pos += result->bytes_written;
-
-            if (result->finished()) {
-                break;
-            }
-        }
-
-        CHECK(out_pos == expected.size());
-        output.resize(out_pos);
-        CHECK(output == expected);
-    }
-
-    TEST_CASE("Method 2 streaming small output buffer") {
-        auto compressed = read_file(test::rnc_dir() / "test_method2.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_output.txt");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        rnc_decompressor decompressor;
-        std::vector<u8> full_output;
-        size_t in_pos = 0;
-
-        while (true) {
-            std::array<u8, 64> small_out{};
-            byte_span remaining_input(compressed.data() + in_pos, compressed.size() - in_pos);
-
-            auto result = decompressor.decompress_some(remaining_input, small_out, true);
-            REQUIRE(result.has_value());
-
-            in_pos += result->bytes_read;
-            for (size_t i = 0; i < result->bytes_written; i++) {
-                full_output.push_back(small_out[i]);
-            }
-
-            if (result->finished()) {
-                break;
-            }
-        }
-
-        CHECK(full_output.size() == expected.size());
-        CHECK(full_output == expected);
+        rnc_decompressor decoder;
+        CHECK(crate::test::decompress_chunked(decoder, compressed, 32, expected.size() + 1024) == expected);
+        decoder.reset();
+        CHECK(crate::test::decompress_chunked(decoder, compressed, compressed.size(), 64) == expected);
     }
 
     TEST_CASE("Invalid signature") {
@@ -199,6 +126,15 @@ TEST_SUITE("RncDecompressor") {
         // "123456789" — standard CRC-16/ARC check value
         std::vector<byte> digits = {0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39};
         CHECK(rnc::calculate_crc(digits) == 0xBB3D);
+        CHECK(eval_crc16_ibm({}) == 0);
+        CHECK(eval_crc16_ibm(digits) == 0xBB3D);
+        CHECK(rnc::crc_table == detail::CRC16_IBM_TABLE);
+        for (size_t split = 0; split <= digits.size(); ++split) {
+            crc_16_ibm crc;
+            crc.update(byte_span(digits).first(split));
+            crc.update(byte_span(digits).subspan(split));
+            CHECK(crc.finalize() == 0xBB3D);
+        }
 
         // Single byte 0xFF
         std::vector<byte> ff = {0xFF};
@@ -206,8 +142,8 @@ TEST_SUITE("RncDecompressor") {
     }
 
     TEST_CASE("Decompress large method 1") {
-        auto compressed = read_file(test::rnc_dir() / "test_large_m1.rnc");
-        auto expected = read_file(test::rnc_dir() / "expected_large.txt");
+        auto compressed = ::test::read_file(::test::rnc_dir() / "test_large_m1.rnc");
+        auto expected = ::test::read_file(::test::rnc_dir() / "expected_large.txt");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());

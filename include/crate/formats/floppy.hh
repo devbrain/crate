@@ -38,7 +38,7 @@ private:
     floppy_image();
 
     struct impl;
-    std::unique_ptr<impl> impl_;
+    std::unique_ptr<impl> pimpl_;
 };
 
 } // namespace crate

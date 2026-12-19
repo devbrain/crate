@@ -23,11 +23,8 @@ bool rar5_filter_processor::apply_filters(u8* data, size_t size, u64 file_pos) c
                     applied = true;
                     break;
                 case rar_filter_type::E8:
-                    apply_e8_filter(data + offset, length, filter.block_start);
-                    applied = true;
-                    break;
                 case rar_filter_type::E8E9:
-                    apply_e8e9_filter(data + offset, length, filter.block_start);
+                    apply_x86_filter(data + offset, length, filter.block_start, filter.type == rar_filter_type::E8E9);
                     applied = true;
                     break;
                 case rar_filter_type::ARM:
@@ -65,61 +62,16 @@ void rar5_filter_processor::apply_delta_filter(u8* data, size_t size, u8 channel
 
     std::memcpy(data, temp.data(), size);
 }
-void rar5_filter_processor::apply_e8_filter(u8* data, size_t size, u64 file_pos) {
-    if (size < 5)
-        return;
-
-    for (size_t i = 0; i <= size - 5; i++) {
-        if (data[i] == 0xE8) {
-            // Read absolute address (little-endian)
-            i32 addr = static_cast<i32>(data[i + 1]) | (static_cast<i32>(data[i + 2]) << 8) |
-                       (static_cast<i32>(data[i + 3]) << 16) | (static_cast<i32>(data[i + 4]) << 24);
-
-            // Convert back to relative
-            // During compression: relative -> absolute (addr + file_pos + i + 5)
-            // During decompression: absolute -> relative (addr - file_pos - i - 5)
-            i64 cur_pos = static_cast<i64>(file_pos) + static_cast<i64>(i) + 5;
-
-            // Only transform if address is within a reasonable range
-            // This prevents false positives
-            if (addr >= -static_cast<i64>(cur_pos) && addr < (0x01000000 - cur_pos)) {
-                addr -= static_cast<i32>(cur_pos);
-
-                // Write back relative address
-                data[i + 1] = static_cast<u8>(addr);
-                data[i + 2] = static_cast<u8>(addr >> 8);
-                data[i + 3] = static_cast<u8>(addr >> 16);
-                data[i + 4] = static_cast<u8>(addr >> 24);
-            }
-
-            i += 4;  // Skip the address bytes
+void rar5_filter_processor::apply_x86_filter(u8* data, size_t size, u64 file_pos, bool include_jumps) {
+    for (size_t i = 0; i + 5 <= size; ++i) {
+        if (data[i] != 0xe8 && !(include_jumps && data[i] == 0xe9)) continue;
+        const auto address = static_cast<i32>(read_u32_le(data + i + 1));
+        const auto position = static_cast<i64>(file_pos + i + 5);
+        if (address >= -position && address < 0x01000000 - position) {
+            const auto relative = static_cast<u32>(address - position);
+            for (unsigned j = 0; j < 4; ++j) data[i + 1 + j] = static_cast<u8>(relative >> (8 * j));
         }
-    }
-}
-void rar5_filter_processor::apply_e8e9_filter(u8* data, size_t size, u64 file_pos) {
-    if (size < 5)
-        return;
-
-    for (size_t i = 0; i <= size - 5; i++) {
-        if (data[i] == 0xE8 || data[i] == 0xE9) {
-            // Read absolute address (little-endian)
-            i32 addr = static_cast<i32>(data[i + 1]) | (static_cast<i32>(data[i + 2]) << 8) |
-                       (static_cast<i32>(data[i + 3]) << 16) | (static_cast<i32>(data[i + 4]) << 24);
-
-            // Convert back to relative
-            i64 cur_pos = static_cast<i64>(file_pos) + static_cast<i64>(i) + 5;
-
-            if (addr >= -static_cast<i64>(cur_pos) && addr < (0x01000000 - cur_pos)) {
-                addr -= static_cast<i32>(cur_pos);
-
-                data[i + 1] = static_cast<u8>(addr);
-                data[i + 2] = static_cast<u8>(addr >> 8);
-                data[i + 3] = static_cast<u8>(addr >> 16);
-                data[i + 4] = static_cast<u8>(addr >> 24);
-            }
-
-            i += 4;
-        }
+        i += 4; // Skip operand bytes, even if the address was outside the range.
     }
 }
 void rar5_filter_processor::apply_arm_filter(u8* data, size_t size, u64 file_pos) {

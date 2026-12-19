@@ -1,10 +1,12 @@
+#include "fixture_io.hh"
+#include "binary_fixture.hh"
+#include <crate/core/crc.hh>
 #include "test_streaming.hh"
 #include <crate/compression/ace_lz.hh>
 #include <doctest/doctest.h>
 #include <crate/formats/ace.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 using namespace crate;
@@ -13,18 +15,6 @@ namespace {
     const auto CORPUS_DIR = ::test::ace_dir();
     const auto LICENSE_FILE = ::test::testdata_dir() / "LICENSE";
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
-    bool compare_data(const byte_vector& expected, const byte_vector& actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        return std::memcmp(expected.data(), actual.data(), expected.size()) == 0;
-    }
 }
 
 TEST_SUITE("AceArchive - Basic") {
@@ -46,7 +36,8 @@ TEST_SUITE("AceArchive - Basic") {
             '*', '*', 'A', 'C', 'E', '*', '*'
         };
         auto archive = ace_archive::open(ace_data);
-        // May fail due to incomplete header
+        REQUIRE_FALSE(archive.has_value());
+        CHECK(archive.error().code() == error_code::TruncatedArchive);
     }
 }
 
@@ -59,13 +50,13 @@ TEST_SUITE("AceArchive - Corpus") {
         REQUIRE(archive.has_value());
 
         auto& files = (*archive)->files();
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
 
         for (const auto& entry : files) {
             auto actual = (*archive)->extract(entry);
             REQUIRE(actual.has_value());
             if (entry.name == "LICENSE" && std::filesystem::exists(LICENSE_FILE)) {
-                CHECK(compare_data(expected, *actual));
+                CHECK(expected == *actual);
             }
         }
     }
@@ -78,29 +69,32 @@ TEST_SUITE("AceArchive - Corpus") {
         REQUIRE(archive.has_value());
 
         auto& files = (*archive)->files();
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
 
         for (const auto& entry : files) {
             auto actual = (*archive)->extract(entry);
             REQUIRE(actual.has_value());
             if (entry.name == "LICENSE" && std::filesystem::exists(LICENSE_FILE)) {
-                CHECK(compare_data(expected, *actual));
+                CHECK(expected == *actual);
             }
         }
     }
 }
 
 TEST_CASE("ACE LICENSE at every split") {
-    const auto expected = read_file(LICENSE_FILE);
+    const auto expected = ::test::read_file(LICENSE_FILE);
     REQUIRE(expected.size() == 11357);
     for (auto name : {"license1.ace", "license2.ace"}) {
         CAPTURE(std::string(name));
-        auto data = read_file(CORPUS_DIR / name);
+        auto data = ::test::read_file(CORPUS_DIR / name);
         auto archive = ace_archive::open(data);
         REQUIRE(archive.has_value());
         REQUIRE((*archive)->files().size() == 1);
         const auto& entry = (*archive)->files().front();
         REQUIRE(entry.compressed_size == 3952);
+        CHECK(entry.folder_offset == 95);
+        CHECK(entry.uncompressed_size == expected.size());
+        CHECK(entry.name == "LICENSE");
         REQUIRE(entry.folder_offset + entry.compressed_size <= data.size());
         auto payload = byte_span(data).subspan(entry.folder_offset, entry.compressed_size);
         ace_lz_decompressor decoder;
@@ -158,4 +152,31 @@ TEST_CASE("ACE zero run, tree headers and delta fields resume at word boundaries
     bits(0, 11);
     ace_lz_decompressor decoder;
     crate::test::check_splits(decoder, bytes, {'A'});
+}
+
+TEST_CASE("ACE header lengths delimit optional strings and CRC-checked file blocks") {
+    const auto data = ::test::read_file(CORPUS_DIR / "license1.ace");
+    REQUIRE(data.size() >= 95);
+    auto main = byte_vector(data.begin(), data.begin() + 53);
+    main[5] |= 2; // A length-prefixed comment follows the authenticity string.
+    auto missing = ace_archive::open(main);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code() == error_code::TruncatedArchive);
+    main.insert(main.end(), {2, 0, 'o', 'k'});
+    ::test::put_le(main, 2, main.size() - 4, 2);
+    main.insert(main.end(), data.begin() + 53, data.end());
+    auto archive = ace_archive::open(main).value();
+    REQUIRE(archive->files().size() == 1);
+    CHECK(archive->files().front().folder_offset == 99);
+
+    // ACE stores the low 16 bits of the unfinalized CRC-32.
+    const auto file_header = byte_span(data).subspan(57, 38);
+    CHECK((~eval_crc_32(file_header) & 0xffff) == 0x36db);
+    auto invalid = data;
+    invalid[53] ^= 1;
+    CHECK(ace_archive::open(invalid).value()->files().empty());
+    invalid = data;
+    ::test::put_le(invalid, 86, 8, 2); // Name crosses the end of its block.
+    ::test::put_le(invalid, 53, ~eval_crc_32(byte_span(invalid).subspan(57, 38)), 2);
+    CHECK(ace_archive::open(invalid).value()->files().empty());
 }

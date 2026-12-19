@@ -1,3 +1,4 @@
+#include "fixture_io.hh"
 // Tests for progress callbacks in decompressors and archive formats
 #include <doctest/doctest.h>
 #include <crate/test_config.hh>
@@ -23,600 +24,140 @@
 #include <crate/formats/floppy.hh>
 
 #include <filesystem>
-#include <fstream>
 #include <vector>
-#include <atomic>
+#include <algorithm>
 
 using namespace crate;
 
 namespace {
 
-std::vector<u8> read_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    return std::vector<u8>(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
-}
-
 // Helper to track progress callback invocations
-struct progress_tracker {
-    std::atomic<size_t> call_count{0};
-    std::atomic<size_t> last_bytes_written{0};
-    std::atomic<size_t> last_total_expected{0};
-
-    void reset() {
-        call_count = 0;
-        last_bytes_written = 0;
-        last_total_expected = 0;
-    }
-
-    auto make_decompressor_callback() {
-        return [this](size_t bytes_written, size_t total_expected) {
-            call_count++;
-            last_bytes_written = bytes_written;
-            last_total_expected = total_expected;
-        };
-    }
-};
-
-// Helper to track archive byte progress
-struct archive_progress_tracker {
-    std::atomic<size_t> call_count{0};
-    std::atomic<size_t> last_bytes_written{0};
-    std::atomic<size_t> last_total_expected{0};
-    std::string last_filename;
-
-    void reset() {
-        call_count = 0;
-        last_bytes_written = 0;
-        last_total_expected = 0;
-        last_filename.clear();
-    }
-
-    auto make_callback() {
-        return [this](const file_entry& entry, size_t bytes_written, size_t total_expected) {
-            call_count++;
-            last_bytes_written = bytes_written;
-            last_total_expected = total_expected;
-            last_filename = entry.name;
-        };
-    }
-};
-
-} // anonymous namespace
-
-// =============================================================================
-// DECOMPRESSOR PROGRESS CALLBACK TESTS
-// =============================================================================
-
-TEST_SUITE("Progress - Explode Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::pkware_dir() / "large.imploded");
-        auto expected = read_file(test::pkware_dir() / "large.decomp");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        progress_tracker tracker;
-        explode_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        std::vector<u8> output(expected.size() + 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
+template<class Decoder>
+void check_progress(byte_span compressed, const byte_vector& expected) {
+    REQUIRE_FALSE(compressed.empty());
+    REQUIRE_FALSE(expected.empty());
+    size_t calls = 0, last = 0;
+    Decoder decoder;
+    decoder.set_progress_callback([&](size_t written, size_t total) {
+        CHECK(written >= last);
+        CHECK((total == 0 || total >= written));
+        last = written;
+        ++calls;
+    });
+    byte_vector output(expected.size() + 1024);
+    auto result = decoder.decompress(compressed, output);
+    REQUIRE(result);
+    REQUIRE(*result == expected.size());
+    output.resize(*result);
+    CHECK(output == expected);
+    CHECK(calls > 0);
+    CHECK(last == *result);
 }
 
-TEST_SUITE("Progress - Inflate Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::testdata_dir() / "gz" / "LICENSE.gz");
-
-        REQUIRE(!compressed.empty());
-
-        REQUIRE(compressed.size() >= 18);
-
-        // Find the start of deflate data (after gzip header)
-        size_t header_end = 10;
-        if (compressed[3] & 0x08) {  // FNAME flag
-            while (header_end < compressed.size() && compressed[header_end] != 0) header_end++;
-            header_end++;
-        }
-
-        byte_span deflate_data(compressed.data() + header_end,
-                               compressed.size() - header_end - 8);  // -8 for trailer
-
-        progress_tracker tracker;
-        inflate_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        std::vector<u8> output(64 * 1024);  // 64KB should be enough
-        auto result = decompressor.decompress(deflate_data, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
+template<class Archive>
+void check_archive_progress(const std::filesystem::path& path) {
+    CAPTURE(path);
+    // StuffIt borrows its input span until extraction completes.
+    const auto bytes = ::test::read_file(path);
+    auto archive = Archive::open(bytes);
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    auto selected = std::find_if(files.begin(), files.end(), [](const file_entry& entry) {
+        return !entry.is_directory && entry.uncompressed_size > 0;
+    });
+    REQUIRE(selected != files.end());
+    CAPTURE(selected->name);
+    size_t calls = 0, last = 0;
+    (*archive)->set_byte_progress_callback([&](const file_entry& entry, size_t written, size_t total) {
+        CHECK(entry.name == selected->name);
+        CHECK(written >= last);
+        CHECK(total == selected->uncompressed_size);
+        ++calls;
+        last = written;
+    });
+    auto data = (*archive)->extract(*selected);
+    REQUIRE(data);
+    CHECK(calls > 0);
+    CHECK(last == data->size());
+    CHECK(last == selected->uncompressed_size);
 }
-
-TEST_SUITE("Progress - Diet Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::diet_dir() / "sprites.c");
-        auto expected = read_file(test::diet_dir() / "sprites.d");
-
-        REQUIRE(!compressed.empty());
-        REQUIRE(!expected.empty());
-
-        progress_tracker tracker;
-        diet_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        std::vector<u8> output(expected.size() + 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
-}
-
-// =============================================================================
-// ARCHIVE BYTE PROGRESS CALLBACK TESTS
-// =============================================================================
-
-TEST_SUITE("Progress - ARJ Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::arj_dir() / "method1.arj";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = arj_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - CAB Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::cab_dir() / "simple.cab";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = cab_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - LHA Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::lha_dir() / "lha_os2_208" / "lh5.lzh";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = lha_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - ARC Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::arc_dir() / "crunch.arc";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = arc_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - ZOO Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::zoo_dir() / "default.zoo";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zoo_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - HA Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::ha_dir() / "asc.ha";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = ha_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - HYP Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::hyp_dir() / "license.hyp";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = hyp_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - ACE Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::ace_dir() / "license1.ace";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = ace_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - StuffIt Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto data = read_file(archive_path);
-        auto archive = stuffit_archive::open(data);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        // Find first non-directory file
-        const file_entry* test_entry = nullptr;
-        for (const auto& entry : (*archive)->files()) {
-            if (!entry.is_directory && entry.uncompressed_size > 0) {
-                test_entry = &entry;
-                break;
-            }
-        }
-
-        REQUIRE(test_entry != nullptr);
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        auto result = (*archive)->extract(*test_entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - RAR Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::rar_dir() / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = rar_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        const auto& entry = (*archive)->files()[0];
-        auto result = (*archive)->extract(entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - CHM Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        // Use a CVE test file that should be parseable
-        auto archive_path = test::chm_dir() / "cve-2015-4468-namelen-bounds.chm";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = chm_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        // Find first non-directory file with content
-        const file_entry* test_entry = nullptr;
-        for (const auto& entry : (*archive)->files()) {
-            if (!entry.is_directory && entry.uncompressed_size > 0) {
-                test_entry = &entry;
-                break;
-            }
-        }
-
-        REQUIRE(test_entry != nullptr);
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        auto result = (*archive)->extract(*test_entry);
-
-        // CVE sample may fail extraction — verify callback only on success
-        if (result.has_value()) {
-            CHECK(tracker.call_count > 0);
-            CHECK(tracker.last_bytes_written == result->size());
-        } else {
-            CHECK(result.error().code() != error_code::Success);
-        }
-    }
-}
-
-TEST_SUITE("Progress - ZIP Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::testdata_dir() / "zip" / "test.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        // Find first non-directory file with content
-        const file_entry* test_entry = nullptr;
-        for (const auto& entry : (*archive)->files()) {
-            if (!entry.is_directory && entry.uncompressed_size > 0) {
-                test_entry = &entry;
-                break;
-            }
-        }
-
-        REQUIRE(test_entry != nullptr);
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        auto result = (*archive)->extract(*test_entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
-
-TEST_SUITE("Progress - Floppy Image") {
-    TEST_CASE("Byte progress callback during extraction") {
-        auto archive_path = test::floppy_dir() / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = floppy_image::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        // Find first file with content
-        const file_entry* test_entry = nullptr;
-        for (const auto& entry : (*archive)->files()) {
-            if (!entry.is_directory && entry.uncompressed_size > 0) {
-                test_entry = &entry;
-                break;
-            }
-        }
-
-        REQUIRE(test_entry != nullptr);
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        auto result = (*archive)->extract(*test_entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
 }
 
 #ifdef CRATE_WITH_LIBARCHIVE
 #include <crate/formats/libarchive_archive.hh>
-
-TEST_SUITE("Progress - libarchive Archive") {
-    TEST_CASE("Byte progress callback during extraction") {
-        // Use any archive that libarchive can read
-        auto archive_path = test::testdata_dir() / "zip" / "test.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = libarchive_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-
-        // Find first non-directory file with content
-        const file_entry* test_entry = nullptr;
-        for (const auto& entry : (*archive)->files()) {
-            if (!entry.is_directory && entry.uncompressed_size > 0) {
-                test_entry = &entry;
-                break;
-            }
-        }
-
-        REQUIRE(test_entry != nullptr);
-
-        archive_progress_tracker tracker;
-        (*archive)->set_byte_progress_callback(tracker.make_callback());
-
-        auto result = (*archive)->extract(*test_entry);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == result->size());
-    }
-}
 #endif
-
 #ifdef CRATE_WITH_ZSTD
 #include <crate/compression/zstd.hh>
-
-TEST_SUITE("Progress - Zstd Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::testdata_dir() / "zstd" / "LICENSE.zst");
-
-        REQUIRE(!compressed.empty());
-
-        progress_tracker tracker;
-        zstd_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        // Allocate reasonable output buffer (LICENSE file is typically < 64KB)
-        std::vector<u8> output(256 * 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
-}
 #endif
-
 #ifdef CRATE_WITH_BROTLI
 #include <crate/compression/brotli.hh>
-
-TEST_SUITE("Progress - Brotli Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::testdata_dir() / "brotli" / "LICENSE.br");
-
-        REQUIRE(!compressed.empty());
-
-        progress_tracker tracker;
-        brotli_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        // Allocate reasonable output buffer (LICENSE file is typically < 64KB)
-        std::vector<u8> output(256 * 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
-}
 #endif
-
 #ifdef CRATE_WITH_BZIP2
 #include <crate/compression/bzip2.hh>
-
-TEST_SUITE("Progress - Bzip2 Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::testdata_dir() / "bzip2" / "LICENSE.bz2");
-
-        REQUIRE(!compressed.empty());
-
-        progress_tracker tracker;
-        bzip2_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        // Allocate reasonable output buffer (LICENSE file is typically < 64KB)
-        std::vector<u8> output(256 * 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
-}
 #endif
-
 #ifdef CRATE_WITH_XZ
 #include <crate/compression/xz.hh>
-
-TEST_SUITE("Progress - XZ Decompressor") {
-    TEST_CASE("Progress callback is called during decompression") {
-        auto compressed = read_file(test::testdata_dir() / "xz" / "LICENSE.xz");
-
-        REQUIRE(!compressed.empty());
-
-        progress_tracker tracker;
-        xz_decompressor decompressor;
-        decompressor.set_progress_callback(tracker.make_decompressor_callback());
-
-        // Allocate reasonable output buffer (LICENSE file is typically < 64KB)
-        std::vector<u8> output(256 * 1024);
-        auto result = decompressor.decompress(compressed, output);
-
-        REQUIRE(result.has_value());
-        CHECK(tracker.call_count > 0);
-        CHECK(tracker.last_bytes_written == *result);
-    }
-}
 #endif
+
+TEST_CASE("Archive byte progress identifies the member and its final size") {
+    check_archive_progress<arj_archive>(test::arj_dir() / "method1.arj");
+    check_archive_progress<cab_archive>(test::cab_dir() / "simple.cab");
+    check_archive_progress<lha_archive>(test::lha_dir() / "lha_os2_208" / "lh5.lzh");
+    check_archive_progress<arc_archive>(test::arc_dir() / "crunch.arc");
+    check_archive_progress<zoo_archive>(test::zoo_dir() / "default.zoo");
+    check_archive_progress<ha_archive>(test::ha_dir() / "asc.ha");
+    check_archive_progress<hyp_archive>(test::hyp_dir() / "license.hyp");
+    check_archive_progress<ace_archive>(test::ace_dir() / "license1.ace");
+    check_archive_progress<stuffit_archive>(test::stuffit_dir() / "testfile.stuffit45_dlx.mac9.sit");
+    check_archive_progress<rar_archive>(test::rar_dir() / "unrar_test_01.rar");
+    check_archive_progress<chm_archive>(test::chm_dir() / "main.chm");
+    check_archive_progress<zip_archive>(test::testdata_dir() / "zip" / "test.zip");
+    check_archive_progress<floppy_image>(test::floppy_dir() / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img");
+#ifdef CRATE_WITH_LIBARCHIVE
+    check_archive_progress<libarchive_archive>(test::testdata_dir() / "zip" / "test.zip");
+#endif
+}
+
+TEST_CASE("A malformed CHM member cannot report successful progress") {
+    auto archive = chm_archive::open(test::chm_dir() / "cve-2015-4468-namelen-bounds.chm");
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    auto it = std::find_if(files.begin(), files.end(), [](const auto& f) { return f.name == "#IDXHDR"; });
+    REQUIRE(it != files.end());
+    unsigned calls = 0;
+    (*archive)->set_byte_progress_callback([&](const file_entry&, size_t, size_t) { ++calls; });
+    auto result = (*archive)->extract(*it);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code() == error_code::UnsupportedCompression);
+    CHECK(calls == 0);
+}
+
+TEST_CASE("Decompressor byte progress reaches the reference size") {
+    check_progress<explode_decompressor>(::test::read_file(test::pkware_dir() / "large.imploded"),
+                                         ::test::read_file(test::pkware_dir() / "large.decomp"));
+    check_progress<diet_decompressor>(::test::read_file(test::diet_dir() / "sprites.c"),
+                                      ::test::read_file(test::diet_dir() / "sprites.d"));
+    const auto root = test::testdata_dir();
+    const auto license = ::test::read_file(root / "LICENSE");
+    auto compressed = ::test::read_file(root / "gz" / "LICENSE.gz");
+    REQUIRE(compressed.size() >= 18);
+    size_t start = 10;
+    if (compressed[3] & 8) {
+        while (start < compressed.size() && compressed[start] != 0) ++start;
+        ++start;
+    }
+    REQUIRE(start <= compressed.size() - 8);
+    check_progress<inflate_decompressor>(byte_span(compressed).subspan(start, compressed.size() - start - 8), license);
+#ifdef CRATE_WITH_ZSTD
+    check_progress<zstd_decompressor>(::test::read_file(root / "zstd" / "LICENSE.zst"), license);
+#endif
+#ifdef CRATE_WITH_BROTLI
+    check_progress<brotli_decompressor>(::test::read_file(root / "brotli" / "LICENSE.br"), license);
+#endif
+#ifdef CRATE_WITH_BZIP2
+    check_progress<bzip2_decompressor>(::test::read_file(root / "bzip2" / "LICENSE.bz2"), license);
+#endif
+#ifdef CRATE_WITH_XZ
+    check_progress<xz_decompressor>(::test::read_file(root / "xz" / "LICENSE.xz"), license);
+#endif
+}

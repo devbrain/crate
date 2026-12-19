@@ -1,3 +1,4 @@
+#include "fixture_io.hh"
 #include "test_streaming.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/arj.hh>
@@ -9,7 +10,6 @@
 #include "md5_update.hh"
 #include <array>
 #include <cstring>
-#include <fstream>
 #include <filesystem>
 
 using namespace crate;
@@ -160,7 +160,6 @@ TEST_SUITE("ArjArchive - Path Sanitization") {
     }
 }
 
-
 TEST_SUITE("ArjArchive - Corpus") {
     const auto CORPUS_DIR = ::test::arj_dir();
 
@@ -180,13 +179,6 @@ TEST_SUITE("ArjArchive - Corpus") {
         return hex;
     }
 
-    byte_vector read_reference_file() {
-        auto ref_path = ::test::testdata_dir() / "LICENSE";
-        std::ifstream file(ref_path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
     TEST_CASE("Method 0 - Stored") {
         auto archive_path = CORPUS_DIR / "stored.arj";
         REQUIRE(std::filesystem::exists(archive_path));
@@ -204,7 +196,7 @@ TEST_SUITE("ArjArchive - Corpus") {
         CHECK(actual->size() == LICENSE_SIZE);
         CHECK(compute_md5(*actual) == LICENSE_MD5);
 
-        auto ref = read_reference_file();
+        auto ref = ::test::read_file(::test::testdata_dir() / "LICENSE");
         REQUIRE(ref.size() == LICENSE_SIZE);
         CHECK(std::memcmp(actual->data(), ref.data(), ref.size()) == 0);
     }
@@ -302,8 +294,7 @@ TEST_SUITE("ArjArchive - Corpus") {
 }
 
 TEST_CASE("ARJ basic and extended headers keep their record bounds") {
-    std::ifstream file(::test::arj_dir() / "stored.arj", std::ios::binary);
-    byte_vector data(std::istreambuf_iterator<char>(file), {});
+    byte_vector data = ::test::read_file(::test::arj_dir() / "stored.arj");
     REQUIRE(data.size() > 120);
     const auto ext = 8 + read_u16_le(data.data() + 2);
     SUBCASE("Prefixed input keeps the signature error") {
@@ -337,13 +328,11 @@ TEST_CASE("ARJ basic and extended headers keep their record bounds") {
 }
 
 TEST_CASE("ARJ methods 1-4 reproduce LICENSE in tiny chunks") {
-    std::ifstream reference(::test::testdata_dir() / "LICENSE", std::ios::binary);
-    const byte_vector expected(std::istreambuf_iterator<char>(reference), {});
+    const byte_vector expected = ::test::read_file(::test::testdata_dir() / "LICENSE");
     REQUIRE(expected.size() == 11357);
     for (int method = 1; method <= 4; ++method) {
         CAPTURE(method);
-        std::ifstream file(::test::arj_dir() / ("method" + std::to_string(method) + ".arj"), std::ios::binary);
-        const byte_vector data(std::istreambuf_iterator<char>(file), {});
+        const byte_vector data = ::test::read_file(::test::arj_dir() / ("method" + std::to_string(method) + ".arj"));
         const auto arc = arj_archive::open(data);
         REQUIRE(arc.has_value());
         REQUIRE((*arc)->files().size() == 1);
@@ -364,4 +353,48 @@ TEST_CASE("ARJ methods 1-4 reproduce LICENSE in tiny chunks") {
         const auto cut = decoder.decompress_some(payload.first(2), out, true);
         CHECK((!cut || cut->finished()));
     }
+}
+
+TEST_CASE("LZH block boundaries do not terminate a full output chunk") {
+    // LH5 block with single-symbol code length, literal and offset trees.
+    auto encode = [](std::initializer_list<std::pair<unsigned, char>> blocks) {
+        byte_vector data;
+        unsigned pos = 0;
+        auto bits = [&](unsigned value, unsigned count) {
+            while (count--) {
+                if (pos % 8 == 0) data.push_back(0);
+                data.back() |= static_cast<byte>(((value >> count) & 1) << (7 - pos % 8));
+                ++pos;
+            }
+        };
+        for (auto [n, c] : blocks) {
+            bits(n, 16);
+            bits(0, 19);
+            bits(static_cast<unsigned>(c), 9);
+            bits(0, 8);
+        }
+        return data;
+    };
+    lzh_decompressor decoder(lzh_format::LH5);
+    for (unsigned count : {32766u, 32767u, 32768u}) {
+        CAPTURE(count);
+        auto data = encode({{32768,'A'}, {count,'B'}, {1,'C'}});
+        byte_vector expected(32768, 'A');
+        expected.insert(expected.end(), count, 'B');
+        expected.push_back('C');
+        memory_input_stream input(data);
+        vector_output_stream output;
+        decoder.reset();
+        const auto result = decoder.decompress_stream(input, output, expected.size());
+        REQUIRE(result.has_value());
+        CHECK(*result == expected.size());
+        CHECK(output.data() == expected);
+        decoder.reset();
+        byte_vector whole(expected.size());
+        REQUIRE(decoder.decompress(data, whole).has_value());
+        CHECK(whole == expected);
+    }
+    decoder.reset();
+    auto data = encode({{1,'A'}, {1,'B'}});
+    CHECK(crate::test::decompress_chunked(decoder, data, data.size(), 1) == byte_vector{'A','B'});
 }

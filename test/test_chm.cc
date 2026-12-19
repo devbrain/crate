@@ -1,9 +1,11 @@
+#include "temp_directory.hh"
+#include "fixture_io.hh"
 #include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/chm.hh>
 #include <crate/test_config.hh>
+#include <algorithm>
 #include <array>
-#include <fstream>
 #include <iterator>
 
 using namespace crate;
@@ -398,229 +400,28 @@ TEST_SUITE("ChmArchive - Functional Tests") {
     }
 }
 
-// Helper to read reference file
-static byte_vector read_reference_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return {};
-    return byte_vector((std::istreambuf_iterator<char>(file)), {});
-}
-
-TEST_SUITE("ChmArchive - Content Validation") {
-    TEST_CASE("Validate #SYSTEM content from main.chm") {
-        auto chm_path = test::chm_dir() / "main.chm";
-        auto ref_path = test::chm_dir() / "reference" / "main" / "SYSTEM";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        // Find and extract #SYSTEM
-        for (const auto& f : files) {
-            if (f.name == "#SYSTEM" && f.folder_index == 0) {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find #SYSTEM file");
-    }
-
-    TEST_CASE("Validate #SYSTEM content from second.chm") {
-        auto chm_path = test::chm_dir() / "second.chm";
-        auto ref_path = test::chm_dir() / "reference" / "second" / "SYSTEM";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "#SYSTEM" && f.folder_index == 0) {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find #SYSTEM file");
-    }
-
-    TEST_CASE("Validate #SYSTEM content from putty.chm") {
-        auto chm_path = test::chm_dir() / "putty.chm";
-        auto ref_path = test::chm_dir() / "reference" / "putty" / "SYSTEM";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "#SYSTEM" && f.folder_index == 0) {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find #SYSTEM file");
-    }
-
-    // Tests for LZX-compressed section 1 content (will pass when LZX is implemented)
-    TEST_CASE("Validate main.hhc content (LZX compressed)") {
-        auto chm_path = test::chm_dir() / "main.chm";
-        auto ref_path = test::chm_dir() / "reference" / "main" / "main.hhc";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "main.hhc") {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find main.hhc file");
-    }
-
-    TEST_CASE("Validate second.hhc content (LZX compressed)") {
-        auto chm_path = test::chm_dir() / "second.chm";
-        auto ref_path = test::chm_dir() / "reference" / "second" / "second.hhc";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "second.hhc") {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find second.hhc file");
-    }
-
-    TEST_CASE("Validate chm.css content (LZX compressed)") {
-        auto chm_path = test::chm_dir() / "putty.chm";
-        auto ref_path = test::chm_dir() / "reference" / "putty" / "chm.css";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "chm.css") {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find chm.css file");
-    }
-
-    TEST_CASE("Validate index.html content (LZX compressed)") {
-        auto chm_path = test::chm_dir() / "putty.chm";
-        auto ref_path = test::chm_dir() / "reference" / "putty" / "index.html";
-        REQUIRE(std::filesystem::exists(chm_path));
-        REQUIRE(std::filesystem::exists(ref_path));
-
-        auto data = read_chm_file(chm_path);
-        REQUIRE(!data.empty());
-
-        auto result = chm_archive::open(data);
-        REQUIRE(result.has_value());
-
-        auto& archive = *result;
-        const auto& files = archive->files();
-
-        for (const auto& f : files) {
-            if (f.name == "index.html") {
-                auto extract_result = archive->extract(f);
-                REQUIRE(extract_result.has_value());
-
-                auto reference = read_reference_file(ref_path);
-                REQUIRE(!reference.empty());
-                CHECK(extract_result->size() == reference.size());
-                CHECK(*extract_result == reference);
-                return;
-            }
-        }
-        FAIL("Did not find index.html file");
+TEST_CASE("CHM stored and LZX members match independent reference bytes") {
+    struct sample { const char* archive; const char* member; const char* reference; };
+    const sample cases[] = {
+        {"main", "#SYSTEM", "SYSTEM"}, {"second", "#SYSTEM", "SYSTEM"}, {"putty", "#SYSTEM", "SYSTEM"},
+        {"main", "main.hhc", "main.hhc"}, {"second", "second.hhc", "second.hhc"},
+        {"putty", "chm.css", "chm.css"}, {"putty", "index.html", "index.html"}
+    };
+    for (auto c : cases) {
+        const auto path = test::chm_dir() / (std::string(c.archive) + ".chm");
+        CAPTURE(path);
+        CAPTURE(std::string(c.member));
+        auto archive = chm_archive::open(path);
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
+        auto it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return f.name == c.member; });
+        REQUIRE(it != files.end());
+        CHECK(it->folder_index == (c.member[0] == '#' ? 0 : 1));
+        auto actual = (*archive)->extract(*it);
+        REQUIRE(actual);
+        auto expected = ::test::read_file(test::chm_dir() / "reference" / c.archive / c.reference);
+        REQUIRE_FALSE(expected.empty());
+        CHECK(*actual == expected);
     }
 }
 
@@ -654,6 +455,25 @@ TEST_CASE("PMGL entries stop before the quick reference area") {
         data[pos++] = offset;
         data[pos++] = length;
     };
+    SUBCASE("Two entries with the same normalized name") {
+        add("/same", 0, 78, 1);
+        add("//same", 0, 79, 1);
+        test::put_le(data, chunk + 4, chunk + 128 - pos);
+        data[chunk + 128 + 78] = 'a';
+        data[chunk + 128 + 79] = 'b';
+        auto archive = chm_archive::open(data);
+        REQUIRE(archive.has_value());
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == 2);
+        for (size_t i = 0; i < files.size(); ++i) {
+            auto entry = files[i];
+            REQUIRE(entry.name == "same");
+            auto result = (*archive)->extract(entry);
+            REQUIRE(result.has_value());
+            CHECK(*result == byte_vector{static_cast<byte>('a' + i)});
+        }
+        return;
+    }
     add("/x", 1, 0, 3);
     add("ControlData", 0, 0, 23);
     add("ResetTable", 0, 24, 47);
@@ -675,5 +495,54 @@ TEST_CASE("PMGL entries stop before the quick reference area") {
         REQUIRE((*archive)->files().size() == 1);
         CHECK((*archive)->files()[0].name == "x");
         CHECK((*archive)->extract((*archive)->files()[0]).error().code() == error_code::UnsupportedCompression);
+    }
+}
+
+TEST_CASE("CHM resolves copied entries after name normalization") {
+    auto data = ::test::read_file(test::chm_dir() / "main.chm");
+    const std::string_view original = "/main.hhc";
+    auto pos = std::search(data.begin(), data.end(), original.begin(), original.end());
+    REQUIRE(pos != data.end());
+    std::copy_n("/a//b.hhc", original.size(), pos);
+    auto archive = chm_archive::open(data);
+    REQUIRE(archive.has_value());
+    const auto& files = (*archive)->files();
+    auto it = std::find_if(files.begin(), files.end(), [](const auto& f) { return f.name == "a/b.hhc"; });
+    REQUIRE(it != files.end());
+    auto entry = *it;
+    REQUIRE(entry.folder_index == 1);
+    CHECK(entry.folder_offset == 0);
+    CHECK(entry.uncompressed_size == 684);
+    auto result = (*archive)->extract(entry);
+    REQUIRE(result.has_value());
+    CHECK(*result == ::test::read_file(test::chm_dir() / "reference/main/main.hhc"));
+    entry.name = "missing";
+    test::temp_directory dir;
+    const auto dest = dir.path / entry.name;
+    auto missing = (*archive)->extract(entry, dest);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code() == error_code::FileNotInArchive);
+    CHECK_FALSE(std::filesystem::exists(dest));
+}
+
+TEST_CASE("CHM bulk extraction preserves file order and contents") {
+    auto archive = chm_archive::open(test::chm_dir() / "main.chm");
+    REQUIRE(archive.has_value());
+    test::temp_directory dir;
+    const auto& files = (*archive)->files();
+    size_t calls = 0;
+    (*archive)->set_progress_callback([&](const file_entry& file, size_t current, size_t total) {
+        CHECK(total == files.size());
+        REQUIRE(calls < total);
+        CHECK(current == calls + 1);
+        CHECK(file.name == files[calls].name);
+        ++calls;
+    });
+    REQUIRE((*archive)->extract_all(dir.path).has_value());
+    REQUIRE(calls == files.size());
+    for (const auto& file : files) {
+        auto bytes = (*archive)->extract(file);
+        REQUIRE(bytes.has_value());
+        CHECK(::test::read_file(dir.path / file.name) == *bytes);
     }
 }

@@ -151,21 +151,21 @@ namespace crate {
             ~rar_archive() override;
 
             // Open a single-volume archive from memory
-            static result_t <std::unique_ptr <rar_archive>> open(byte_span data);
+            static result_t<std::unique_ptr<rar_archive>> open(byte_span data);
 
             // Open a single-volume archive from file
-            static result_t <std::unique_ptr <rar_archive>> open(const std::filesystem::path& path);
+            static result_t<std::unique_ptr<rar_archive>> open(const std::filesystem::path& path);
 
             // Open a single-volume archive from a stream
-            static result_t <std::unique_ptr <rar_archive>> open(std::istream& stream);
+            static result_t<std::unique_ptr<rar_archive>> open(std::istream& stream);
 
             // Open a multi-volume archive with custom volume provider
             // The provider is called to get subsequent volumes when needed
-            static result_t <std::unique_ptr <rar_archive>> open(byte_span first_volume,
+            static result_t<std::unique_ptr<rar_archive>> open(byte_span first_volume,
                                                                  rar::volume_provider provider);
 
             // Open a multi-volume archive from file path (auto-detects volume naming)
-            static result_t <std::unique_ptr <rar_archive>> open_multivolume(const std::filesystem::path& path);
+            static result_t<std::unique_ptr<rar_archive>> open_multivolume(const std::filesystem::path& path);
 
             const std::vector <file_entry>& files() const override;
 
@@ -237,12 +237,7 @@ namespace crate {
             void_result_t parse_v4_volume();
 
             // Internal v4 parser
-            void_result_t parse_v4_impl(size_t start_pos, bool is_continuation = false);
-
-            // Read RAR5 vint (variable-length integer)
-            // Returns 0 on error (caller should check pos advancement)
-            // A valid vint can be at most 10 bytes (70 bits, but we only use 64)
-            static u64 read_vint(const byte_vector& vol, size_t& pos);
+            void_result_t parse_v4_impl(size_t start_pos);
 
             // Parse RAR v5 format (5.0+) - first volume
             void_result_t parse_v5();
@@ -260,12 +255,8 @@ namespace crate {
             // Parse Quick Open (QO) cache structures to extract file headers
             static void_result_t parse_qo_data(byte_span qo_data);
 
-            // Helper to read vint from a ByteSpan
-            // Returns 0 on error (malformed vint or buffer underflow)
-            static u64 read_vint_from_span(byte_span data, size_t& pos);
-
             // PIMPL for internal implementation details
             struct impl;
-            mutable std::unique_ptr <impl> pimpl_;
+            mutable std::unique_ptr<impl> pimpl_;
     };
 } // namespace crate

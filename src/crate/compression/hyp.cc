@@ -1,4 +1,5 @@
 #include <crate/compression/hyp.hh>
+#include <crate/core/decode_cursor.hh>
 #include <algorithm>
 
 namespace crate {
@@ -36,7 +37,6 @@ void hp_decompressor::init_state() {
     low_tsi_ = 2 * 255;
     lastposition_ = BASE_LASTPOSITION;
     huff_max_ = 2;
-    huff_max_index_ = 2;
     maxlocal_ = 0;
     maxlocal255_ = 0;
     local_offset_ = 0;
@@ -109,82 +109,17 @@ bool hp_decompressor::try_read_bits(u8 count, u16& out) {
 }
 
 // String buffer operations
-u16 hp_decompressor::read_str(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < str_ind_buf_.size()) ? str_ind_buf_[idx] : 0;
-}
-
-void hp_decompressor::write_str(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < str_ind_buf_.size()) {
-        str_ind_buf_[idx] = value;
+namespace {
+    // HYP tables use byte offsets into arrays of 16-bit words.
+    u16 read_word(std::span<const u16> words, u16 offset) {
+        const size_t index = offset / 2;
+        return index < words.size() ? words[index] : 0;
     }
-}
 
-// Huffman tree operations
-u16 hp_decompressor::get_sohn(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < sohn_.size()) ? sohn_[idx] : 0;
-}
-
-void hp_decompressor::set_sohn(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < sohn_.size()) sohn_[idx] = value;
-}
-
-u16 hp_decompressor::get_vater(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < vater_.size()) ? vater_[idx] : 0;
-}
-
-void hp_decompressor::set_vater(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < vater_.size()) vater_[idx] = value;
-}
-
-u16 hp_decompressor::get_the_freq(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < the_freq_.size()) ? the_freq_[idx] : 0;
-}
-
-void hp_decompressor::set_the_freq(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < the_freq_.size()) the_freq_[idx] = value;
-}
-
-u16 hp_decompressor::get_freq(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < frequencys_.size()) ? frequencys_[idx] : 0;
-}
-
-void hp_decompressor::set_freq(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < frequencys_.size()) frequencys_[idx] = value;
-}
-
-u16 hp_decompressor::get_nvalue(u16 offset) const {
-    size_t idx = offset >> 1;
-    return (idx < nvalue_.size()) ? nvalue_[idx] : 0;
-}
-
-void hp_decompressor::set_nvalue(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < nvalue_.size()) nvalue_[idx] = value;
-}
-
-void hp_decompressor::set_nindex(u16 offset, u16 value) {
-    size_t idx = offset >> 1;
-    if (idx < nindex_.size()) nindex_[idx] = value;
-}
-
-u16 hp_decompressor::get_nfreq(u16 freq_even) const {
-    size_t slot = freq_even / 2;
-    return (slot < NFREQ_TABLE_LEN) ? nfreq_[slot] : 0;
-}
-
-void hp_decompressor::set_nfreq(u16 freq_even, u16 value) {
-    size_t slot = freq_even / 2;
-    if (slot < NFREQ_TABLE_LEN) nfreq_[slot] = value;
+    void write_word(std::span<u16> words, u16 offset, u16 value) {
+        const size_t index = offset / 2;
+        if (index < words.size()) words[index] = value;
+    }
 }
 
 u16 hp_decompressor::get_nfreqmax(u16 freq_even) const {
@@ -203,7 +138,7 @@ void hp_decompressor::markiere(u16 di, size_t& counter) {
     size_t idx = di >> 1;
     if (idx >= new_index_.size() || new_index_[idx] != 0) return;
 
-    u16 si = read_str(di);
+    u16 si = read_word(str_ind_buf_, di);
     if (si >= 512) {
         if (si >= 2) markiere(si - 2, counter);
         if (si != di) markiere(si, counter);
@@ -235,13 +170,13 @@ void hp_decompressor::clear_when_full() {
         if (new_index_[idx] == 0) continue;
 
         new_index_[idx] = bx;
-        u16 si = read_str(di_iter);
+        u16 si = read_word(str_ind_buf_, di_iter);
         if (si >= 512) {
             size_t map_idx = si >> 1;
             si = (map_idx < new_index_.size()) ? new_index_[map_idx] : 0;
         }
 
-        write_str(bx, si);
+        write_word(str_ind_buf_, bx, si);
         bx += 2;
     }
 }
@@ -299,7 +234,6 @@ void hp_decompressor::init_huff_tables() {
     the_freq_[0] = 2;
     vater_[0] = 0;
     huff_max_ = 2;
-    huff_max_index_ = 2;
     frequencys_[0] = 0;
 
     u16 count = (char_offset_ / 2);
@@ -314,26 +248,26 @@ void hp_decompressor::ninsert() {
     u16 di = huff_max_;
     u16 parent = di - 2;
 
-    set_vater(di, parent);
-    set_vater(di + 2, parent);
-    set_the_freq(di + 2, 2);
+    write_word(vater_, di, parent);
+    write_word(vater_, di + 2, parent);
+    write_word(the_freq_, di + 2, 2);
 
     u16 leaf_marker = nfreq_[3] + 1;
-    set_sohn(di + 2, leaf_marker);
+    write_word(sohn_, di + 2, leaf_marker);
 
-    u16 old_child = get_sohn(parent);
-    set_sohn(parent, di);
-    set_sohn(di, old_child);
+    u16 old_child = read_word(sohn_, parent);
+    write_word(sohn_, parent, di);
+    write_word(sohn_, di, old_child);
 
     if (old_child != 0) {
-        set_freq(old_child - 1, di);
+        write_word(frequencys_, old_child - 1, di);
     }
 
-    u16 parent_freq = get_the_freq(parent);
-    set_the_freq(di, parent_freq);
+    u16 parent_freq = read_word(the_freq_, parent);
+    write_word(the_freq_, di, parent_freq);
 
     u16 leaf_slot = di + 2;
-    set_freq(nfreq_[3], leaf_slot);
+    write_word(frequencys_, nfreq_[3], leaf_slot);
 
     nfreq_[3] += 2;
     huff_max_ = leaf_slot + 2;
@@ -345,40 +279,40 @@ void hp_decompressor::inc_frequency_ientry(u16 di) {
     u16 limit = 2 * MAX_REC_FREQUENCY;
 
     while (true) {
-        u16 freq = get_the_freq(di);
+        u16 freq = read_word(the_freq_, di);
         if (freq >= limit) return;
 
         u16 si = get_nfreqmax(freq);
         set_nfreqmax(freq, si + 2);
 
         if (di != si) {
-            u16 bx_child = get_sohn(di);
-            set_vater(bx_child, si);
-            set_vater(bx_child + 2, si);
+            u16 bx_child = read_word(sohn_, di);
+            write_word(vater_, bx_child, si);
+            write_word(vater_, bx_child + 2, si);
             inc_frequency_entry_swap(di, si, bx_child);
         }
 
-        set_the_freq(si, get_the_freq(si) + 2);
-        di = get_vater(si);
+        write_word(the_freq_, si, read_word(the_freq_, si) + 2);
+        di = read_word(vater_, si);
         if (si == 0) return;
     }
 }
 
 void hp_decompressor::inc_posfreq(u16 si) {
-    u16 bx = get_freq(si);
-    u16 di = get_nfreq(bx + 2);
+    u16 bx = read_word(frequencys_, si);
+    u16 di = read_word(nfreq_, bx + 2);
 
-    u16 item = get_nvalue(si);
-    set_nindex(item, di);
+    u16 item = read_word(nvalue_, si);
+    write_word(nindex_, item, di);
 
-    u16 swapped = get_nvalue(di);
-    set_nvalue(di, item);
+    u16 swapped = read_word(nvalue_, di);
+    write_word(nvalue_, di, item);
     item = swapped;
 
-    set_nindex(item, si);
-    set_nvalue(si, item);
+    write_word(nindex_, item, si);
+    write_word(nvalue_, si, item);
 
-    bx = get_freq(di);
+    bx = read_word(frequencys_, di);
     if (bx == 2 * MAX_FREQ) {
         ninsert();
         u16 di_next = huff_max_ - 2;
@@ -387,49 +321,49 @@ void hp_decompressor::inc_posfreq(u16 si) {
     }
 
     bx += 2;
-    set_freq(di, bx);
+    write_word(frequencys_, di, bx);
     di += 2;
-    set_nfreq(bx, di);
+    write_word(nfreq_, bx, di);
 }
 
 void hp_decompressor::inc_frequency_entry_swap(u16 di, u16 si, u16 bx) {
-    u16 old = get_sohn(si);
-    set_sohn(si, bx);
+    u16 old = read_word(sohn_, si);
+    write_word(sohn_, si, bx);
     bx = old;
 
     if (bx & 1) {
-        set_freq(bx - 1, di);
+        write_word(frequencys_, bx - 1, di);
     } else {
-        set_vater(bx, di);
-        set_vater(bx + 2, di);
+        write_word(vater_, bx, di);
+        write_word(vater_, bx + 2, di);
     }
 
-    set_sohn(di, bx);
+    write_word(sohn_, di, bx);
 }
 
 void hp_decompressor::inc_frequency(u16 di) {
     u16 limit = 2 * MAX_REC_FREQUENCY;
 
     while (true) {
-        u16 freq = get_the_freq(di);
+        u16 freq = read_word(the_freq_, di);
         if (freq >= limit) return;
 
         u16 si = get_nfreqmax(freq);
         set_nfreqmax(freq, si + 2);
 
         if (di != si) {
-            u16 bx_child = get_sohn(di);
+            u16 bx_child = read_word(sohn_, di);
             if (bx_child & 1) {
-                set_freq(bx_child - 1, si);
+                write_word(frequencys_, bx_child - 1, si);
             } else {
-                set_vater(bx_child, si);
-                set_vater(bx_child + 2, si);
+                write_word(vater_, bx_child, si);
+                write_word(vater_, bx_child + 2, si);
             }
             inc_frequency_entry_swap(di, si, bx_child);
         }
 
-        set_the_freq(si, get_the_freq(si) + 2);
-        di = get_vater(si);
+        write_word(the_freq_, si, read_word(the_freq_, si) + 2);
+        di = read_word(vater_, si);
         if (si == 0) return;
     }
 }
@@ -441,10 +375,10 @@ bool hp_decompressor::try_decode_huff_entry(u16& out) {
     }
 
     while (true) {
-        u16 child = get_sohn(hd_si_);
+        u16 child = read_word(sohn_, hd_si_);
         if (child & 1) {
             u16 leaf = child - 1;
-            u16 freq_ptr = get_freq(leaf);
+            u16 freq_ptr = read_word(frequencys_, leaf);
             inc_frequency(freq_ptr);
             out = leaf;
             hd_in_progress_ = false;
@@ -462,8 +396,8 @@ bool hp_decompressor::try_decode_huff_entry(u16& out) {
 bool hp_decompressor::try_tab_decode(u16 freq, u16& out) {
     if (!td_in_progress_) {
         td_base_ = freq - pos_offset_;
-        td_ax_ = get_nfreq(td_base_);
-        td_si_ = get_nfreq(td_base_ + 2);
+        td_ax_ = read_word(nfreq_, td_base_);
+        td_si_ = read_word(nfreq_, td_base_ + 2);
         td_ax_ -= td_si_;
         td_ax_ >>= 1;
         td_dx_ = td_ax_;
@@ -489,7 +423,7 @@ bool hp_decompressor::try_tab_decode(u16 freq, u16& out) {
 
     td_ax_ <<= 1;
     td_si_ += td_ax_;
-    u16 value = get_nvalue(td_si_);
+    u16 value = read_word(nvalue_, td_si_);
     inc_posfreq(td_si_);
     out = value;
     td_in_progress_ = false;
@@ -536,19 +470,19 @@ bool hp_decompressor::process_read_smart() {
 
                 if (rs_symbol_ == 2 * LSEQUENCE_KEY) {
                     rs_pos_ = lastposition_ + 4;
-                    write_str(rs_di_, rs_pos_);
+                    write_word(str_ind_buf_, rs_di_, rs_pos_);
                     rs_di_ += 2;
                     rs_state_ = read_smart_state::LSEQUENCE_LOOP;
                     goto lsequence_loop;
                 } else if (rs_symbol_ < local_offset_) {
                     u16 adjust = static_cast<u16>(2 * DIFF_OFFSET - mindiff_);
                     u16 new_pos = static_cast<u16>(lastposition_ + rs_symbol_ - adjust);
-                    write_str(rs_di_, new_pos);
+                    write_word(str_ind_buf_, rs_di_, new_pos);
                     lastposition_ = new_pos;
                 } else if (rs_symbol_ < pos_offset_) {
                     u16 offset = rs_symbol_ - local_offset_;
                     u16 new_pos = rs_di_ - offset;
-                    write_str(rs_di_, new_pos);
+                    write_word(str_ind_buf_, rs_di_, new_pos);
                     lastposition_ = new_pos;
                 } else if (rs_symbol_ < char_offset_) {
                     u16 value;
@@ -557,18 +491,18 @@ bool hp_decompressor::process_read_smart() {
                         return false;
                     }
                     if (value >= 512) {
-                        write_str(rs_di_, value);
+                        write_word(str_ind_buf_, rs_di_, value);
                         lastposition_ = value;
                     } else {
-                        write_str(rs_di_, value >> 1);
+                        write_word(str_ind_buf_, rs_di_, value >> 1);
                     }
                 } else {
-                    u16 value = get_nvalue(rs_symbol_);
+                    u16 value = read_word(nvalue_, rs_symbol_);
                     if (value >= 512) {
-                        write_str(rs_di_, value);
+                        write_word(str_ind_buf_, rs_di_, value);
                         lastposition_ = value;
                     } else {
-                        write_str(rs_di_, value >> 1);
+                        write_word(str_ind_buf_, rs_di_, value >> 1);
                     }
                 }
             }
@@ -577,7 +511,7 @@ bool hp_decompressor::process_read_smart() {
         lsequence_loop:
             while (true) {
                 rs_pos_ += 4;
-                write_str(rs_di_, rs_pos_);
+                write_word(str_ind_buf_, rs_di_, rs_pos_);
                 rs_di_ += 2;
 
                 bool bit;
@@ -607,7 +541,7 @@ bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
 
     while (dd_si_ < tsi_bytes && bytes_written_ < original_size_) {
         if (dd_need_next_entry_) {
-            dd_ax_ = read_str(dd_si_);
+            dd_ax_ = read_word(str_ind_buf_, dd_si_);
             dd_si_ += 2;
             dd_need_next_entry_ = false;
         }
@@ -641,12 +575,12 @@ bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
                 break;
             } else {
                 u16 bx = dd_ax_;
-                u16 tail = read_str(bx);
+                u16 tail = read_word(str_ind_buf_, bx);
                 if (tail == bx) {
-                    tail = read_str(bx - 2);
+                    tail = read_word(str_ind_buf_, bx - 2);
                 }
                 dd_stack_.push_back(tail);
-                dd_ax_ = read_str(bx - 2);
+                dd_ax_ = read_word(str_ind_buf_, bx - 2);
             }
         }
     }
@@ -659,30 +593,20 @@ result_t<stream_result> hp_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written_now = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::BUFFERING_INPUT: {
                 // Buffer all input data
-                size_t to_copy = static_cast<size_t>(in_end - in_ptr);
+                size_t to_copy = static_cast<size_t>(io.in_end - io.in);
                 if (to_copy > 0) {
-                    input_buffer_.insert(input_buffer_.end(), in_ptr, in_end);
-                    in_ptr = in_end;
+                    input_buffer_.insert(input_buffer_.end(), io.in, io.in_end);
+                    io.in = io.in_end;
                 }
 
                 if (!input_finished) {
-                    return stream_result::need_input(bytes_read(), bytes_written_now());
+                    return io.need_input();
                 }
 
                 // Initialize bit reading from buffer
@@ -724,9 +648,9 @@ result_t<stream_result> hp_decompressor::decompress_some(
             }
 
             case state::DECODE_DATA: {
-                if (!process_decode_data(out_ptr, out_end)) {
+                if (!process_decode_data(io.out, io.out_end)) {
                     // Need more output space
-                    return stream_result::need_output(bytes_read(), bytes_written_now());
+                    return io.need_output();
                 }
 
                 state_ = state::BLOCK_COMPLETE;
@@ -768,7 +692,7 @@ result_t<stream_result> hp_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written_now());
+    return io.done();
 }
 
 } // namespace crate

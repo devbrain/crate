@@ -1,4 +1,5 @@
 #include <crate/compression/stuffit_lzw.hh>
+#include <crate/core/decode_cursor.hh>
 #include <cstring>
 
 namespace crate {
@@ -32,7 +33,6 @@ void stuffit_lzw_decompressor::reset() {
     gbuf_.fill(0);
     bit_offset_ = 0;
     bits_in_buffer_ = 0;
-    gbuf_bytes_ = 0;
 }
 
 void stuffit_lzw_decompressor::clear_table() {
@@ -63,7 +63,6 @@ int stuffit_lzw_decompressor::get_code(const byte*& ptr, const byte* end) {
         // Reset buffer when bit size changes
         bit_offset_ = 0;
         bits_in_buffer_ = 0;
-        gbuf_bytes_ = 0;
     }
 
     // If we've exhausted the current group, read a new one
@@ -81,7 +80,6 @@ int stuffit_lzw_decompressor::get_code(const byte*& ptr, const byte* end) {
 
         std::memcpy(gbuf_.data(), ptr, bytes_to_read);
         ptr += bytes_to_read;
-        gbuf_bytes_ = bytes_to_read;
         bit_offset_ = 0;
         // Round down to integral number of codes
         bits_in_buffer_ = static_cast<int>((bytes_to_read << 3) - (static_cast<size_t>(n_bits_) - 1));
@@ -120,27 +118,17 @@ result_t<stream_result> stuffit_lzw_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     while (state_ != state::DONE) {
         // First, output any pending stack data
         if (stack_out_ptr_ < stack_ptr_) {
             while (stack_out_ptr_ < stack_ptr_) {
-                if (out_ptr >= out_end) {
-                    return stream_result::need_output(bytes_read(), bytes_written());
+                if (io.out >= io.out_end) {
+                    return io.need_output();
                 }
                 // Output in reverse order (stack was built backwards)
-                *out_ptr++ = stack_[stack_ptr_ - 1 - stack_out_ptr_];
+                *io.out++ = stack_[stack_ptr_ - 1 - stack_out_ptr_];
                 stack_out_ptr_++;
             }
             // Stack fully output, reset
@@ -150,38 +138,38 @@ result_t<stream_result> stuffit_lzw_decompressor::decompress_some(
 
         switch (state_) {
             case state::READ_FIRST_CODE: {
-                int code = get_code(in_ptr, in_end);
+                int code = get_code(io.in, io.in_end);
                 if (code < 0) {
                     if (input_finished) {
                         state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
 
                 oldcode_ = code;
                 finchar_ = code;
 
-                if (out_ptr >= out_end) {
+                if (io.out >= io.out_end) {
                     // Need to output first byte
                     stack_[stack_ptr_++] = static_cast<u8>(finchar_);
                     state_ = state::OUTPUT_STRING;
                     break;
                 }
 
-                *out_ptr++ = static_cast<byte>(finchar_);
+                *io.out++ = static_cast<byte>(finchar_);
                 state_ = state::READ_CODE;
                 break;
             }
 
             case state::READ_CODE: {
-                int code = get_code(in_ptr, in_end);
+                int code = get_code(io.in, io.in_end);
                 if (code < 0) {
                     if (input_finished) {
                         state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
 
                 // Handle CLEAR code
@@ -229,10 +217,10 @@ result_t<stream_result> stuffit_lzw_decompressor::decompress_some(
             case state::OUTPUT_STRING: {
                 // Output pending stack data
                 while (stack_out_ptr_ < stack_ptr_) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
-                    *out_ptr++ = stack_[stack_ptr_ - 1 - stack_out_ptr_];
+                    *io.out++ = stack_[stack_ptr_ - 1 - stack_out_ptr_];
                     stack_out_ptr_++;
                 }
                 stack_ptr_ = 0;
@@ -246,7 +234,7 @@ result_t<stream_result> stuffit_lzw_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

@@ -22,6 +22,8 @@ struct stream_result {
     size_t bytes_written;   // Bytes written to output
     decode_status status;   // Current decoder status
 
+    [[nodiscard]] bool progressed() const { return bytes_read || bytes_written; }
+
     // Convenience accessor for compatibility
     [[nodiscard]] bool finished() const { return status == decode_status::done; }
 
@@ -98,22 +100,11 @@ public:
         output_stream& output,
         size_t expected_size = 0
     ) {
-        if (requires_output_size()) {
-            if (expected_size == 0) {
-                return crate::make_unexpected(error{
-                    error_code::InvalidParameter,
-                    "Expected size required for bounded decompression"
-                });
-            }
-            set_expected_output_size(expected_size);
+        if (requires_output_size() && !expected_size) {
+            return crate::make_unexpected(error{
+                error_code::InvalidParameter, "Expected size required for bounded decompression"
+            });
         }
-
-        auto clear_expected = [&]() {
-            if (requires_output_size()) {
-                clear_expected_output_size();
-            }
-        };
-
         if (!supports_streaming()) {
             byte_vector compressed;
             if (auto size = input.size(); size) {
@@ -133,11 +124,9 @@ public:
             }
 
             if (compressed.empty() && expected_size == 0) {
-                clear_expected();
                 return 0;
             }
             if (expected_size == 0) {
-                clear_expected();
                 return crate::make_unexpected(error{
                     error_code::InvalidParameter,
                     "Expected size required for buffered decompression"
@@ -147,117 +136,72 @@ public:
             byte_vector decompressed(expected_size);
             auto result = decompress(compressed, decompressed);
             if (!result) {
-                clear_expected();
                 return crate::make_unexpected(result.error());
             }
             decompressed.resize(*result);
 
             auto write = output.write(decompressed);
             if (!write) {
-                clear_expected();
                 return crate::make_unexpected(write.error());
             }
-            clear_expected();
             return *result;
         }
 
-        constexpr size_t input_buffer_size = 64 * 1024;
-        constexpr size_t output_buffer_size = 64 * 1024;
-
-        byte_vector input_buffer(input_buffer_size);
-        byte_vector output_buffer(output_buffer_size);
-        size_t input_pos = 0;
-        size_t input_size = 0;
-        bool input_exhausted = false;
+        expected_size_scope scope(*this, expected_size);
+        byte_vector input_buffer(64 * 1024);
+        byte_vector output_buffer(64 * 1024);
+        byte_span unread;
+        bool final = false;
+        bool refill = true;
         size_t total_written = 0;
 
-        auto fill_input = [&]() -> void_result_t {
-            if (input_exhausted) {
-                return {};
-            }
-
-            if (input_pos > 0 && input_pos < input_size) {
-                size_t remaining = input_size - input_pos;
-                std::memmove(input_buffer.data(), input_buffer.data() + input_pos, remaining);
-                input_size = remaining;
-                input_pos = 0;
-            } else if (input_pos >= input_size) {
-                input_pos = 0;
-                input_size = 0;
-            }
-
-            size_t space = input_buffer.size() - input_size;
-            if (space == 0) {
-                return {};
-            }
-
-            auto read = input.read(mutable_byte_span{input_buffer.data() + input_size, space});
-            if (!read) {
-                return crate::make_unexpected(read.error());
-            }
-            if (*read == 0) {
-                input_exhausted = true;
-                return {};
-            }
-
-            input_size += *read;
-            return {};
-        };
-
-        while (true) {
-            if (!input_exhausted && input_pos >= input_size) {
-                auto fill = fill_input();
-                if (!fill) {
-                    return crate::make_unexpected(fill.error());
+        for (;;) {
+            if (refill && !final) {
+                if (!unread.empty()) {
+                    std::memmove(input_buffer.data(), unread.data(), unread.size());
                 }
+                auto space = mutable_byte_span(input_buffer).subspan(unread.size());
+                auto read = input.read(space);
+                if (!read) return crate::make_unexpected(read.error());
+                final = *read == 0;
+                unread = byte_span(input_buffer).first(unread.size() + *read);
             }
 
-            byte_span in_span{input_buffer.data() + input_pos, input_size - input_pos};
-            bool input_finished = input_exhausted && input_pos >= input_size;
-            mutable_byte_span out_span{output_buffer.data(), output_buffer.size()};
-
-            auto result = decompress_some(in_span, out_span, input_finished);
-            if (!result) {
-                clear_expected();
-                return crate::make_unexpected(result.error());
-            }
-
-            input_pos += result->bytes_read;
-            if (result->bytes_written > 0) {
-                auto write = output.write(byte_span{output_buffer.data(), result->bytes_written});
-                if (!write) {
-                    clear_expected();
-                    return crate::make_unexpected(write.error());
-                }
+            auto result = decompress_some(unread, output_buffer, final);
+            if (!result) return crate::make_unexpected(result.error());
+            unread = unread.subspan(result->bytes_read);
+            if (result->bytes_written) {
+                auto write = output.write(byte_span(output_buffer).first(result->bytes_written));
+                if (!write) return crate::make_unexpected(write.error());
                 total_written += result->bytes_written;
             }
+            if (result->finished()) return total_written;
 
-            if (result->finished()) {
-                break;
-            }
-
-            if (result->status == decode_status::needs_more_input && !input_finished) {
-                auto fill = fill_input();
-                if (!fill) {
-                    clear_expected();
-                    return crate::make_unexpected(fill.error());
-                }
-            }
-
-            if (result->bytes_read == 0 && result->bytes_written == 0) {
-                if (input_finished) {
-                    clear_expected();
-                    return crate::make_unexpected(error{
-                        error_code::CorruptData,
-                        "Decompression stalled at end of input"
-                    });
-                }
+            refill = !final && unread.size() < input_buffer.size() &&
+                     result->status == decode_status::needs_more_input;
+            if (!result->progressed() && !refill) {
+                return crate::make_unexpected(error{error_code::CorruptData, "Decompression stalled"});
             }
         }
-
-        clear_expected();
-        return total_written;
     }
+
+private:
+    // Buffered streams delegate to decompress(), which owns its own scope.
+    class expected_size_scope {
+    public:
+        expected_size_scope(decompressor& decoder, size_t size)
+            : decoder_(decoder.requires_output_size() ? &decoder : nullptr) {
+            if (decoder_) decoder_->set_expected_output_size(size);
+        }
+        ~expected_size_scope() {
+            if (decoder_) decoder_->clear_expected_output_size();
+        }
+        expected_size_scope(const expected_size_scope&) = delete;
+        expected_size_scope& operator=(const expected_size_scope&) = delete;
+
+    private:
+        decompressor* decoder_;
+    };
 
 protected:
     // Call this from derived classes to report progress
@@ -288,6 +232,17 @@ protected:
     [[nodiscard]] bool expected_output_set() const { return expected_output_set_; }
     [[nodiscard]] size_t expected_output_size() const { return expected_output_size_; }
     [[nodiscard]] size_t total_output_written() const { return total_output_; }
+
+    [[nodiscard]] size_t output_limit(size_t capacity) const {
+        if (total_output_ >= expected_output_size_) return 0;
+        return std::min(capacity, expected_output_size_ - total_output_);
+    }
+
+    [[nodiscard]] stream_result account_output(size_t read, size_t written, decode_status status) {
+        advance_output(written);
+        if (total_output_ >= expected_output_size_) status = decode_status::done;
+        return {read, written, status};
+    }
 
     void advance_output(size_t bytes) { total_output_ += bytes; }
 

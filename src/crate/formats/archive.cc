@@ -32,6 +32,13 @@ namespace crate {
     }
 
     void_result_t archive::extract(const file_entry& entry, const std::filesystem::path& dest) {
+        if (entry.is_directory) {
+            std::error_code ec;
+            std::filesystem::create_directories(dest, ec);
+            if (ec) return crate::make_unexpected(error{error_code::WriteError, ec.message()});
+            return {};
+        }
+
         auto output = file_output_stream::create(dest);
         if (!output) return crate::make_unexpected(output.error());
 
@@ -51,14 +58,6 @@ namespace crate {
             }
 
             auto dest = dest_dir / entry.name;
-
-            // Create parent directories
-            auto parent = dest.parent_path();
-            if (!parent.empty()) {
-                std::error_code ec;
-                std::filesystem::create_directories(parent, ec);
-                // Ignore errors - extract will fail if dir creation failed
-            }
 
             auto result = extract(entry, dest);
             if (!result) return result;

@@ -1,12 +1,15 @@
 #include <crate/formats/lha.hh>
+#include <bstream/span_reader.hh>
+#include <crate/core/archive_input.hh>
+#include <crate/formats/decode_member.hh>
 #include <crate/compression/lha_new.hh>
 #include <crate/core/crc.hh>
+#include <crate/core/bit_reader.hh>
 #include <crate/core/path.hh>
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
-#include <ctime>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -14,7 +17,7 @@
 namespace crate {
 
 namespace {
-    // Maximum size for a single file extraction to prevent zip bomb attacks
+    // Maximum size for a single member
     // 1GB is a reasonable limit for in-memory extraction
     constexpr size_t MAX_EXTRACTION_SIZE = 1ULL * 1024 * 1024 * 1024;
 }
@@ -23,8 +26,6 @@ namespace lha {
     // Compression method identifiers
     constexpr char METHOD_LH0[] = "-lh0-";  // Stored (no compression)
     constexpr char METHOD_LH1[] = "-lh1-";  // LZ77 + Huffman (4KB window)
-    [[maybe_unused]] constexpr char METHOD_LH2[] = "-lh2-";  // LZ77 + dynamic Huffman (8KB)
-    [[maybe_unused]] constexpr char METHOD_LH3[] = "-lh3-";  // LZ77 + static Huffman (8KB)
     constexpr char METHOD_LH4[] = "-lh4-";  // LZ77 + Huffman (4KB window, newer)
     constexpr char METHOD_LH5[] = "-lh5-";  // LZ77 + Huffman (8KB window)
     constexpr char METHOD_LH6[] = "-lh6-";  // LZ77 + Huffman (32KB window)
@@ -34,14 +35,12 @@ namespace lha {
     constexpr char METHOD_LZ4[] = "-lz4-";  // LArc stored
     constexpr char METHOD_LZ5[] = "-lz5-";  // LArc (4KB window)
     constexpr char METHOD_PM0[] = "-pm0-";  // PMarc stored
-    [[maybe_unused]] constexpr char METHOD_PM2[] = "-pm2-";  // PMarc
 
     struct CRATE_EXPORT file_header {
         u8 header_level = 0;
         char method[6] = {0};
         u64 compressed_size = 0;
         u64 original_size = 0;
-        u32 timestamp = 0;
         u16 crc = 0;
         u8 os_type = 0;
         std::string path;
@@ -57,73 +56,27 @@ namespace lha {
         }
     };
 
-    // CRC-16 for LHA (CCITT polynomial)
-    class CRATE_EXPORT crc_16 {
+    // The legacy decoders signal an incomplete field with -1.
+    class bit_reader {
     public:
-        static u16 calculate(byte_span data) {
-            u16 crc = 0;
-            for (u8 value : data) {
-                crc = update(crc, value);
-            }
-            return crc;
-        }
+        explicit bit_reader(byte_span data) : ptr_(data.data()), end_(ptr_ + data.size()) {}
 
-        static u16 update(u16 crc, u8 value) {
-            crc ^= static_cast<u16>(value);
-            for (int i = 0; i < 8; i++) {
-                if (crc & 1) {
-                    crc = (crc >> 1) ^ 0xA001;
-                } else {
-                    crc >>= 1;
-                }
-            }
-            return crc;
-        }
-    };
-
-    // Bit stream reader for decompression
-    class CRATE_EXPORT bit_reader {
-    public:
-        explicit bit_reader(byte_span data) : data_(data) {}
-
-        int read_bits(unsigned int n) {
-            if (n == 0) return 0;
-
-            while (bits_ < n) {
-                if (pos_ >= data_.size()) return -1;
-                bit_buffer_ |= static_cast<u32>(data_[pos_++]) << (24 - bits_);
-                bits_ += 8;
-            }
-
-            int result = static_cast<int>(bit_buffer_ >> (32 - n));
-            bit_buffer_ <<= n;
-            bits_ -= n;
-            return result;
+        int read_bits(unsigned n) {
+            u32 value = 0;
+            return reader_.try_read_bits(ptr_, end_, n, value) ? static_cast<int>(value) : -1;
         }
 
         int read_bit() { return read_bits(1); }
 
-        // Peek at n bits without consuming them
-        int peek_bits(unsigned int n) {
-            if (n == 0) return 0;
-
-            while (bits_ < n) {
-                if (pos_ >= data_.size()) return -1;
-                bit_buffer_ |= static_cast<u32>(data_[pos_++]) << (24 - bits_);
-                bits_ += 8;
-            }
-
-            return static_cast<int>(bit_buffer_ >> (32 - n));
+        int peek_bits(unsigned n) {
+            u32 value = 0;
+            return reader_.try_peek_bits(ptr_, end_, n, value) ? static_cast<int>(value) : -1;
         }
 
-        [[nodiscard]] size_t position() const { return pos_; }
-        [[nodiscard]] bool eof() const { return pos_ >= data_.size() && bits_ == 0; }
-
     private:
-        byte_span data_;
-        size_t pos_ = 0;
-        u32 bit_buffer_ = 0;
-        unsigned int bits_ = 0;
+        const byte* ptr_;
+        const byte* end_;
+        msb_reader reader_;
     };
 
     // Huffman tree for LHA decompression
@@ -193,239 +146,6 @@ namespace lha {
 
     private:
         std::array<u16, MaxCodes * 2> tree_;
-    };
-
-    // LH5/LH6/LH7 decoder (new-style LHA compression)
-    template<int HistoryBits, int OffsetBits>
-    class CRATE_EXPORT lh_new_decoder {
-    public:
-        static constexpr size_t RING_SIZE = 1 << HistoryBits;
-        static constexpr size_t NUM_CODES = 510;
-        static constexpr size_t MAX_TEMP_CODES = 31;
-        static constexpr size_t MAX_OFFSET_CODES = (1 << OffsetBits) - 1;
-        static constexpr size_t COPY_THRESHOLD = 3;
-
-        lh_new_decoder() { reset(); }
-
-        void reset() {
-            std::fill(ringbuf_.begin(), ringbuf_.end(), ' ');
-            ringbuf_pos_ = 0;
-            block_remaining_ = 0;
-        }
-
-        result_t<byte_vector> decompress(byte_span input, size_t output_size) {
-            bit_reader reader(input);
-            byte_vector output;
-            output.reserve(output_size);
-
-            while (output.size() < output_size) {
-                // Start new block if needed
-                while (block_remaining_ == 0) {
-                    if (!start_new_block(reader)) {
-                        if (output.size() >= output_size) break;
-                        return crate::make_unexpected(error{error_code::CorruptData, "Failed to read LHA block"});
-                    }
-                }
-
-                if (block_remaining_ == 0) break;
-                block_remaining_--;
-
-                // Read code
-                int code = code_tree_.read(reader);
-                if (code < 0) {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Failed to read LHA code"});
-                }
-
-                if (code < 256) {
-                    // Literal byte
-                    output_byte(output, static_cast<u8>(code));
-                } else {
-                    // Copy from history
-                    size_t copy_count_size = static_cast <size_t>(
-                        static_cast <unsigned>(code - 256)) + COPY_THRESHOLD;
-
-                    int offset = read_offset(reader);
-                    if (offset < 0) {
-                        return crate::make_unexpected(error{error_code::CorruptData, "Failed to read LHA offset"});
-                    }
-
-                    // Validate offset is within ring buffer bounds
-                    if (static_cast<size_t>(offset) >= RING_SIZE) {
-                        return crate::make_unexpected(error{error_code::CorruptData, "LHA offset exceeds ring buffer size"});
-                    }
-
-                    size_t start = (ringbuf_pos_ + RING_SIZE - static_cast <size_t>(offset) - 1) % RING_SIZE;
-                    for (size_t i = 0; i < copy_count_size && output.size() < output_size; i++) {
-                        output_byte(output, ringbuf_[(start + i) % RING_SIZE]);
-                    }
-                }
-            }
-
-            return output;
-        }
-
-    private:
-        void output_byte(byte_vector& output, u8 value) {
-            output.push_back(value);
-            ringbuf_[ringbuf_pos_] = value;
-            ringbuf_pos_ = (ringbuf_pos_ + 1) % RING_SIZE;
-        }
-
-        bool start_new_block(bit_reader& reader) {
-            int len = reader.read_bits(16);
-            if (len < 0) return false;
-
-            block_remaining_ = static_cast<size_t>(len);
-
-            // Read temp table
-            if (!read_temp_table(reader)) return false;
-
-            // Read code table
-            if (!read_code_table(reader)) return false;
-
-            // Read offset table
-            if (!read_offset_table(reader)) return false;
-
-            return true;
-        }
-
-        int read_length_value(bit_reader& reader) {
-            int len = reader.read_bits(3);
-            if (len < 0) return -1;
-
-            if (len == 7) {
-                for (;;) {
-                    int bit = reader.read_bit();
-                    if (bit < 0) return -1;
-                    if (bit == 0) break;
-                    len++;
-                }
-            }
-            return len;
-        }
-
-        bool read_temp_table(bit_reader& reader) {
-            int n = reader.read_bits(5);
-            if (n < 0) return false;
-
-            if (n == 0) {
-                int code = reader.read_bits(5);
-                if (code < 0) return false;
-                temp_tree_.set_single(static_cast<u16>(code));
-                return true;
-            }
-
-            if (static_cast<size_t>(n) > MAX_TEMP_CODES) n = MAX_TEMP_CODES;
-
-            u8 lengths[MAX_TEMP_CODES] = {0};
-            for (int i = 0; i < n; i++) {
-                int len = read_length_value(reader);
-                if (len < 0) return false;
-                lengths[i] = static_cast<u8>(len);
-
-                // Skip field after first 3
-                if (i == 2) {
-                    int skip = reader.read_bits(2);
-                    if (skip < 0) return false;
-                    for (int j = 0; j < skip && i + 1 < n; j++) {
-                        i++;
-                        lengths[i] = 0;
-                    }
-                }
-            }
-
-            return temp_tree_.build(lengths, static_cast <size_t>(n));
-        }
-
-        bool read_code_table(bit_reader& reader) {
-            int n = reader.read_bits(9);
-            if (n < 0) return false;
-
-            if (n == 0) {
-                int code = reader.read_bits(9);
-                if (code < 0) return false;
-                code_tree_.set_single(static_cast<u16>(code));
-                return true;
-            }
-
-            if (static_cast<size_t>(n) > NUM_CODES) n = NUM_CODES;
-
-            u8 lengths[NUM_CODES] = {0};
-            int i = 0;
-
-            while (i < n) {
-                int code = temp_tree_.read(reader);
-                if (code < 0) return false;
-
-                if (code <= 2) {
-                    // Skip codes
-                    int skip_count;
-                    if (code == 0) {
-                        skip_count = 1;
-                    } else if (code == 1) {
-                        int extra = reader.read_bits(4);
-                        if (extra < 0) return false;
-                        skip_count = extra + 3;
-                    } else {
-                        int extra = reader.read_bits(9);
-                        if (extra < 0) return false;
-                        skip_count = extra + 20;
-                    }
-
-                    for (int j = 0; j < skip_count && i < n; j++) {
-                        lengths[i++] = 0;
-                    }
-                } else {
-                    lengths[i++] = static_cast<u8>(code - 2);
-                }
-            }
-
-            return code_tree_.build(lengths, static_cast <size_t>(n));
-        }
-
-        bool read_offset_table(bit_reader& reader) {
-            int n = reader.read_bits(OffsetBits);
-            if (n < 0) return false;
-
-            if (n == 0) {
-                int code = reader.read_bits(OffsetBits);
-                if (code < 0) return false;
-                offset_tree_.set_single(static_cast<u16>(code));
-                return true;
-            }
-
-            if (static_cast<size_t>(n) > MAX_OFFSET_CODES) n = MAX_OFFSET_CODES;
-
-            u8 lengths[MAX_OFFSET_CODES] = {0};
-            for (int i = 0; i < n; i++) {
-                int len = read_length_value(reader);
-                if (len < 0) return false;
-                lengths[i] = static_cast<u8>(len);
-            }
-
-            return offset_tree_.build(lengths, static_cast <size_t>(n));
-        }
-
-        int read_offset(bit_reader& reader) {
-            int bits = offset_tree_.read(reader);
-            if (bits < 0) return -1;
-
-            if (bits == 0) return 0;
-            if (bits == 1) return 1;
-
-            int extra = reader.read_bits(static_cast <unsigned>(bits - 1));
-            if (extra < 0) return -1;
-
-            return extra + (1 << (bits - 1));
-        }
-
-        std::array<u8, RING_SIZE> ringbuf_{};
-        size_t ringbuf_pos_ = 0;
-        size_t block_remaining_ = 0;
-
-        huffman_tree<MAX_TEMP_CODES> temp_tree_;
-        huffman_tree<NUM_CODES> code_tree_;
-        huffman_tree<MAX_OFFSET_CODES> offset_tree_;
     };
 
     // LZS decoder (LArc, 2KB window)
@@ -701,8 +421,8 @@ namespace lha {
 
                 // Same freq as next node? Same group. Otherwise allocate new.
                 if (node_index < static_cast <int>(NUM_TREE_NODES) - 1 &&
-                    node.freq == nodes_[static_cast <size_t>(node_index + 1)].freq) {
-                    node.group = nodes_[static_cast <size_t>(node_index + 1)].group;
+                    node.freq == nodes_[static_cast<size_t>(node_index) + 1].freq) {
+                    node.group = nodes_[static_cast<size_t>(node_index) + 1].group;
                 } else {
                     node.group = alloc_group();
                 }
@@ -941,11 +661,6 @@ namespace lha {
             return (static_cast<int>(offset) << 6) | offset2;
         }
     };
-
-    // Decoder type aliases
-    using lh5_decoder = lh_new_decoder<14, 4>;  // 16KB window
-    using lh6_decoder = lh_new_decoder<16, 5>;  // 64KB window
-    using lh7_decoder = lh_new_decoder<17, 5>;  // 128KB window
 
     // LK7 decoder (LHark's -lh7- variant)
     // Uses different offset encoding and copy count decoding
@@ -1200,89 +915,33 @@ struct lha_archive::impl {
     std::vector<file_entry> files_;
 
     result_t<std::tuple<lha::file_header, size_t, size_t>> parse_header(size_t pos);
-    result_t<std::tuple<lha::file_header, size_t, size_t>> parse_level01_header(size_t pos) const;
-    result_t<std::tuple<lha::file_header, size_t, size_t>> parse_level2_header(size_t pos);
-    result_t<std::tuple<lha::file_header, size_t, size_t>> parse_level3_header(size_t pos);
-    void parse_extended_headers(lha::file_header& header, size_t start, size_t end);
-
-    [[nodiscard]] u16 read_u16(size_t pos) const {
-        return static_cast<u16>(static_cast<u16>(data_[pos]) |
-                                (static_cast<u16>(data_[pos + 1]) << 8));
-    }
-
-    [[nodiscard]] u32 read_u32(size_t pos) const {
-        return static_cast<u32>(data_[pos]) |
-               (static_cast<u32>(data_[pos + 1]) << 8) |
-               (static_cast<u32>(data_[pos + 2]) << 16) |
-               (static_cast<u32>(data_[pos + 3]) << 24);
-    }
-
-    [[nodiscard]] u32 decode_dos_time(u32 dos_time) const {
-        if (dos_time == 0) return 0;
-
-        int sec = (dos_time & 0x1F) * 2;
-        int min = (dos_time >> 5) & 0x3F;
-        int hour = (dos_time >> 11) & 0x1F;
-        int day = (dos_time >> 16) & 0x1F;
-        int month = static_cast <int>((dos_time >> 21) & 0x0F) - 1;
-        int year = 80 + static_cast <int>((dos_time >> 25) & 0x7F);
-
-        struct tm tm = {};
-        tm.tm_sec = sec;
-        tm.tm_min = min;
-        tm.tm_hour = hour;
-        tm.tm_mday = day;
-        tm.tm_mon = month;
-        tm.tm_year = year;
-        tm.tm_isdst = -1;
-
-        return static_cast<u32>(mktime(&tm));
-    }
 };
 
 lha_archive::lha_archive()
-    : m_pimpl(std::make_unique <impl>()) {}
+    : pimpl_(std::make_unique <impl>()) {}
 
 lha_archive::~lha_archive() = default;
 
 result_t<std::unique_ptr<lha_archive>> lha_archive::open(byte_span data) {
-    auto archive = std::unique_ptr<lha_archive>(new lha_archive());
-    archive->m_pimpl->data_.assign(data.begin(), data.end());
-
-    auto result = archive->parse();
-    if (!result) return crate::make_unexpected(result.error());
-
-    return archive;
+    return archive_loader::open<lha_archive>(byte_vector(data.begin(), data.end()));
 }
 
 result_t<std::unique_ptr<lha_archive>> lha_archive::open(const std::filesystem::path& path) {
-    auto file = file_input_stream::open(path);
-    if (!file) return crate::make_unexpected(file.error());
-
-    auto size = file->size();
-    if (!size) return crate::make_unexpected(size.error());
-
-    byte_vector data(*size);
-    auto read = file->read(data);
-    if (!read) return crate::make_unexpected(read.error());
-
-    return open(data);
+    return archive_loader::open<lha_archive>(detail::read_file(path));
 }
 
 result_t<std::unique_ptr<lha_archive>> lha_archive::open(std::istream& stream) {
-    auto data = read_stream(stream);
-    if (!data) return crate::make_unexpected(data.error());
-    return open(*data);
+    return archive_loader::open<lha_archive>(read_stream(stream));
 }
 
-const std::vector<file_entry>& lha_archive::files() const { return m_pimpl->files_; }
+const std::vector<file_entry>& lha_archive::files() const { return pimpl_->files_; }
 
 result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
-    if (entry.folder_index >= m_pimpl->members_.size()) {
+    if (entry.folder_index >= pimpl_->members_.size()) {
         return crate::make_unexpected(error{error_code::FileNotInArchive});
     }
 
-    const auto& member = m_pimpl->members_[entry.folder_index];
+    const auto& member = pimpl_->members_[entry.folder_index];
 
     if (member.is_directory()) {
         return byte_vector{};
@@ -1294,11 +953,11 @@ result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
             "Uncompressed size exceeds maximum allowed (" + std::to_string(member.original_size) + " bytes)"});
     }
 
-    if (entry.folder_offset + member.compressed_size > m_pimpl->data_.size()) {
+    if (entry.folder_offset + member.compressed_size > pimpl_->data_.size()) {
         return crate::make_unexpected(error{error_code::TruncatedArchive});
     }
 
-    byte_span compressed(m_pimpl->data_.data() + entry.folder_offset, member.compressed_size);
+    byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
 
     // Decompress based on method
     result_t<byte_vector> output;
@@ -1312,25 +971,13 @@ result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
     else if (std::memcmp(member.method, lha::METHOD_LH5, 5) == 0 ||
              std::memcmp(member.method, lha::METHOD_LH4, 5) == 0) {
         // LH5/LH4: 14-bit window (16KB), 4 offset bits
-        lha_new_decompressor decoder(14, 4);
-        byte_vector result(member.original_size);
-        auto r = decoder.decompress_some(compressed, result, true);
-        if (!r) {
-            return crate::make_unexpected(r.error());
-        }
-        result.resize(r->bytes_written);
-        output = std::move(result);
+        output = detail::decode_member(lha_new_decompressor(14, 4), compressed,
+                                        member.original_size, detail::member_size::allow_short);
     }
     else if (std::memcmp(member.method, lha::METHOD_LH6, 5) == 0) {
         // LH6: 16-bit window (64KB), 5 offset bits
-        lha_new_decompressor decoder(16, 5);
-        byte_vector result(member.original_size);
-        auto r = decoder.decompress_some(compressed, result, true);
-        if (!r) {
-            return crate::make_unexpected(r.error());
-        }
-        result.resize(r->bytes_written);
-        output = std::move(result);
+        output = detail::decode_member(lha_new_decompressor(16, 5), compressed,
+                                        member.original_size, detail::member_size::allow_short);
     }
     else if (std::memcmp(member.method, lha::METHOD_LH7, 5) == 0) {
         // Detect LHark format: level 1, OS type = ' ' (0x20)
@@ -1339,14 +986,8 @@ result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
             output = decoder.decompress(compressed, member.original_size);
         } else {
             // LH7: 17-bit window (128KB), 5 offset bits
-            lha_new_decompressor decoder(17, 5);
-            byte_vector result(member.original_size);
-            auto r = decoder.decompress_some(compressed, result, true);
-            if (!r) {
-                return crate::make_unexpected(r.error());
-            }
-            result.resize(r->bytes_written);
-            output = std::move(result);
+            output = detail::decode_member(lha_new_decompressor(17, 5), compressed,
+                                        member.original_size, detail::member_size::allow_short);
         }
     }
     else if (std::memcmp(member.method, lha::METHOD_LZS, 5) == 0) {
@@ -1367,7 +1008,7 @@ result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
     if (!output) return output;
 
     // Verify CRC-16
-    u16 calc_crc = lha::crc_16::calculate(*output);
+    u16 calc_crc = eval_crc16_ibm(*output);
     if (calc_crc != member.crc) {
         return crate::make_unexpected(error{error_code::InvalidChecksum, "LHA CRC-16 mismatch"});
     }
@@ -1383,8 +1024,8 @@ result_t<byte_vector> lha_archive::extract(const file_entry& entry) {
 void_result_t lha_archive::parse() {
     size_t pos = 0;
 
-    while (pos < m_pimpl->data_.size()) {
-        auto header_result = m_pimpl->parse_header(pos);
+    while (pos < pimpl_->data_.size()) {
+        auto header_result = pimpl_->parse_header(pos);
         if (!header_result) {
             // Could be end of archive or invalid header
             if (header_result.error().code() == error_code::InvalidSignature) {
@@ -1402,271 +1043,116 @@ void_result_t lha_archive::parse() {
                 entry.name = std::move(safe_name);
                 entry.uncompressed_size = header.original_size;
                 entry.compressed_size = header.compressed_size;
-                entry.folder_index = static_cast<u32>(m_pimpl->members_.size());
+                entry.folder_index = static_cast<u32>(pimpl_->members_.size());
                 entry.folder_offset = data_offset;
 
-                m_pimpl->files_.push_back(entry);
+                pimpl_->files_.push_back(entry);
             }
         }
 
-        m_pimpl->members_.push_back(header);
+        pimpl_->members_.push_back(header);
         pos = next_pos;
     }
 
     return {};
 }
 
-result_t<std::tuple<lha::file_header, size_t, size_t>> lha_archive::impl::parse_header(size_t pos) {
-    if (pos + 22 > data_.size()) {
-        return crate::make_unexpected(error{error_code::InvalidSignature});
-    }
-
-    // Check for end marker
-    if (data_[pos] == 0) {
-        return crate::make_unexpected(error{error_code::InvalidSignature});
-    }
-
-    // Detect header level (at offset 20)
-    u8 header_level = data_[pos + 20];
-
-    switch (header_level) {
-        case 0:
-        case 1:
-            return parse_level01_header(pos);
-        case 2:
-            return parse_level2_header(pos);
-        case 3:
-            return parse_level3_header(pos);
-        default:
-            return crate::make_unexpected(error{error_code::InvalidSignature, "Unknown LHA header level"});
-    }
-}
-
-result_t<std::tuple<lha::file_header, size_t, size_t>> lha_archive::impl::parse_level01_header(size_t pos) const {
-    u8 header_len = data_[pos];
-    u8 checksum = data_[pos + 1];
-
-    // Read full header
-    size_t total_header_len = header_len + 2;
-    if (pos + total_header_len > data_.size()) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
-    }
-
-    // Verify checksum (sum of bytes from offset 2)
-    u8 calc_sum = 0;
-    for (size_t i = 2; i < total_header_len; i++) {
-        calc_sum += data_[pos + i];
-    }
-    if (calc_sum != checksum) {
-        return crate::make_unexpected(error{error_code::InvalidChecksum, "LHA header checksum mismatch"});
-    }
-
-    lha::file_header header;
-    header.header_level = data_[pos + 20];
-
-    // Compression method
-    std::memcpy(header.method, &data_[pos + 2], 5);
-    header.method[5] = '\0';
-
-    // Sizes
-    header.compressed_size = read_u32(pos + 7);
-    header.original_size = read_u32(pos + 11);
-
-    // Timestamp (MS-DOS format)
-    header.timestamp = decode_dos_time(read_u32(pos + 15));
-
-    // Path length
-    u8 path_len = data_[pos + 21];
-    if (22 + path_len > header_len) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
-    }
-
-    // Read filename
-    header.filename.assign(reinterpret_cast<const char*>(&data_[pos + 22]), path_len);
-
-    // Convert backslashes to forward slashes
-    for (char& c : header.filename) {
-        if (c == '\\') c = '/';
-    }
-
-    // Split path and filename
-    auto sep_pos = header.filename.rfind('/');
-    if (sep_pos != std::string::npos) {
-        header.path = header.filename.substr(0, sep_pos + 1);
-        header.filename = header.filename.substr(sep_pos + 1);
-    }
-
-    // CRC-16
-    header.crc = read_u16(pos + 22 + path_len);
-
-    // OS type (level 1 only)
-    if (header.header_level == 1 && 24 + path_len <= header_len) {
-        header.os_type = data_[pos + 24 + path_len];
-    }
-
-    size_t data_offset = pos + total_header_len;
-
-    // Handle extended headers for level 1
-    if (header.header_level == 1) {
-        // First extended header size is in last 2 bytes of basic header
-        u16 ext_size = read_u16(pos + total_header_len - 2);
-        size_t ext_pos = pos + total_header_len;  // Extended headers start after basic header
-
-        while (ext_size != 0) {
-            if (ext_pos + ext_size > data_.size()) break;
-            if (header.compressed_size < ext_size) break;
-            header.compressed_size -= ext_size;
-
-            // Extended header: type (1) + data (ext_size-3) + next_size (2)
-            // Parse extended header if needed
-            if (ext_size >= 3) {
-                u8 ext_type = data_[ext_pos];
-                // Could parse type-specific data here
-                (void)ext_type;
-            }
-
-            // Move to end of this extended header
-            ext_pos += ext_size;
-
-            // Next size is in the last 2 bytes of this header
-            if (ext_size >= 2) {
-                ext_size = read_u16(ext_pos - 2);
-            } else {
-                break;
+namespace {
+    template<class Size>
+    void read_extensions(bstream::span_reader& fields, lha::file_header& header) {
+        while (fields.remaining() >= sizeof(Size)) {
+            const auto length = fields.read<Size>();
+            if (length <= sizeof(Size) || length - sizeof(Size) > fields.remaining()) break;
+            bstream::span_reader field = fields.subreader(length - sizeof(Size));
+            const auto type = field.read<u8>();
+            if (!field.remaining()) continue;
+            if (type == 1) {
+                header.filename = field.read_fixed_string(field.remaining(), false);
+            } else if (type == 2) {
+                header.path = field.read_fixed_string(field.remaining(), false);
+                std::replace(header.path.begin(), header.path.end(), static_cast<char>(0xff), '/');
+                if (header.path.back() != '/') header.path += '/';
             }
         }
-
-        data_offset = ext_pos;
     }
-
-    size_t next_pos = data_offset + header.compressed_size;
-    return std::make_tuple(header, data_offset, next_pos);
 }
 
-result_t<std::tuple<lha::file_header, size_t, size_t>> lha_archive::impl::parse_level2_header(size_t pos) {
-    u16 header_len = read_u16(pos);
-
-    if (header_len < 26 || pos + header_len > data_.size()) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
+result_t<std::tuple<lha::file_header, size_t, size_t>> lha_archive::impl::parse_header(size_t pos) try {
+    const auto bytes = byte_span(data_).subspan(pos);
+    if (bytes.size() < 22 || !bytes.front() || bytes[20] > 3) {
+        return make_unexpected(error{error_code::InvalidSignature});
     }
 
+    bstream::span_reader input(bytes, bstream::endian::little);
+    const auto level = bytes[20];
+    size_t length = 0;
+    if (level < 2) {
+        length = static_cast<size_t>(input.read<u8>()) + 2;
+        const auto checksum = input.read<u8>();
+        if (length > bytes.size()) return make_unexpected(error{error_code::TruncatedArchive});
+        u8 sum = 0;
+        for (byte value : bytes.subspan(2, length - 2)) sum += value;
+        if (sum != checksum) {
+            return make_unexpected(error{error_code::InvalidChecksum, "LHA header checksum mismatch"});
+        }
+    } else if (level == 2) {
+        length = input.read<u16>();
+        if (length < 26 || length > bytes.size()) return make_unexpected(error{error_code::TruncatedArchive});
+        // OS-9/68k excludes the length word from the reported length.
+        if (bytes[23] == 'K') length += 2;
+    } else {
+        if (bytes.size() < 32) return make_unexpected(error{error_code::TruncatedArchive});
+        if (input.read<u16>() != 4) return make_unexpected(error{error_code::InvalidSignature});
+        bstream::span_reader size_field(bytes.subspan(24), bstream::endian::little);
+        length = size_field.read<u32>();
+        if (length < 32) return make_unexpected(error{error_code::TruncatedArchive});
+    }
+
+    auto fields = input.subreader(length - 2);
     lha::file_header header;
-    header.header_level = 2;
-
-    // Compression method
-    std::memcpy(header.method, &data_[pos + 2], 5);
-    header.method[5] = '\0';
-
-    // Sizes
-    header.compressed_size = read_u32(pos + 7);
-    header.original_size = read_u32(pos + 11);
-
-    // Unix timestamp
-    header.timestamp = read_u32(pos + 15);
-
-    // CRC-16
-    header.crc = read_u16(pos + 21);
-
-    // OS type
-    header.os_type = data_[pos + 23];
-
-    // LHA for OS-9/68k generates broken level 2 headers: the header length
-    // field is the length of the remainder of the header, not the complete
-    // header length. As a result it's two bytes too short.
-    size_t actual_header_len = header_len;
-    if (header.os_type == 'K') {  // OS-9/68k
-        actual_header_len += 2;
-        if (pos + actual_header_len > data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
+    auto method = fields.read_span(5);
+    std::copy(method.begin(), method.end(), header.method);
+    header.compressed_size = fields.read<u32>();
+    header.original_size = fields.read<u32>();
+    fields.skip(4); // DOS or Unix timestamp, currently omitted from the listing.
+    fields.skip(1); // Attributes
+    header.header_level = fields.read<u8>();
+    if (level < 2) {
+        header.filename = fields.read_pascal_string();
+        std::replace(header.filename.begin(), header.filename.end(), '\\', '/');
+        header.crc = fields.read<u16>();
+        if (level == 1) {
+            // These extensions count towards the packed length. Each ends
+            // with the size of the following extension.
+            if (fields.remaining() >= 3) header.os_type = fields.read<u8>();
+            if (fields.remaining() < 2) return make_unexpected(error{error_code::TruncatedArchive});
+            fields.skip(fields.remaining() - 2);
+            auto size = fields.read<u16>();
+            while (size) {
+                if (size < 3 || size > header.compressed_size) {
+                    return make_unexpected(error{error_code::TruncatedArchive});
+                }
+                header.compressed_size -= size;
+                input.skip(size - 2u);
+                size = input.read<u16>();
+            }
+        }
+    } else {
+        header.crc = fields.read<u16>();
+        header.os_type = fields.read<u8>();
+        if (level == 2) {
+            read_extensions<u16>(fields, header);
+        } else {
+            fields.skip(4); // Header length
+            read_extensions<u32>(fields, header);
         }
     }
 
-    // Parse extended headers
-    parse_extended_headers(header, pos + 24, pos + actual_header_len);
-
-    size_t data_offset = pos + actual_header_len;
-    size_t next_pos = data_offset + header.compressed_size;
-
-    return std::make_tuple(header, data_offset, next_pos);
-}
-
-result_t<std::tuple<lha::file_header, size_t, size_t>> lha_archive::impl::parse_level3_header(size_t pos) {
-    if (pos + 32 > data_.size()) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
-    }
-
-    u16 word_size = read_u16(pos);
-    if (word_size != 4) {
-        return crate::make_unexpected(error{error_code::InvalidSignature, "Unsupported LHA level 3 word size"});
-    }
-
-    u32 header_len = read_u32(pos + 24);
-    if (header_len < 32 || pos + header_len > data_.size()) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
-    }
-
-    lha::file_header header;
-    header.header_level = 3;
-
-    // Compression method
-    std::memcpy(header.method, &data_[pos + 2], 5);
-    header.method[5] = '\0';
-
-    // Sizes
-    header.compressed_size = read_u32(pos + 7);
-    header.original_size = read_u32(pos + 11);
-
-    // Unix timestamp
-    header.timestamp = read_u32(pos + 15);
-
-    // CRC-16
-    header.crc = read_u16(pos + 21);
-
-    // OS type
-    header.os_type = data_[pos + 23];
-
-    // Parse extended headers
-    parse_extended_headers(header, pos + 28, pos + header_len);
-
-    size_t data_offset = pos + header_len;
-    size_t next_pos = data_offset + header.compressed_size;
-
-    return std::make_tuple(header, data_offset, next_pos);
-}
-
-void lha_archive::impl::parse_extended_headers(lha::file_header& header, size_t start, size_t end) {
-    size_t pos = start;
-
-    while (pos + 3 <= end) {
-        u16 ext_size = read_u16(pos);
-        if (ext_size == 0 || pos + ext_size > end) break;
-
-        u8 ext_type = data_[pos + 2];
-
-        switch (ext_type) {
-            case 0x01:  // Filename
-                if (ext_size > 3) {
-                    header.filename.assign(
-                        reinterpret_cast<const char*>(&data_[pos + 3]),
-                        ext_size - 3);
-                }
-                break;
-            case 0x02:  // Path
-                if (ext_size > 3) {
-                    header.path.assign(
-                        reinterpret_cast<const char*>(&data_[pos + 3]),
-                        ext_size - 3);
-                    // Ensure trailing slash
-                    if (!header.path.empty() && header.path.back() != '/') {
-                        header.path += '/';
-                    }
-                }
-                break;
-            // Other extended headers can be added as needed
-        }
-
-        pos += ext_size;
-    }
+    const auto offset = pos + input.tell();
+    const auto next_pos = offset + header.compressed_size;
+    return std::make_tuple(std::move(header), offset, next_pos);
+} catch (const bstream::eof_error&) {
+    return make_unexpected(error{error_code::TruncatedArchive});
 }
 
 }  // namespace crate

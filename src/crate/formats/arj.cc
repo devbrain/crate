@@ -1,8 +1,10 @@
 #include <bstream/span_reader.hh>
 #include <crate/formats/arj.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/compression/arj_lz.hh>
 #include <crate/compression/lzh.hh>
 #include <crate/core/crc.hh>
+#include <crate/core/crc_output_stream.hh>
 #include <crate/core/path.hh>
 #include <cstring>
 
@@ -107,37 +109,19 @@ namespace crate {
         std::vector <file_entry> files_;
     };
 
-    result_t <std::unique_ptr <arj_archive>> arj_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <arj_archive>(new arj_archive());
-        archive->m_pimpl->data_.assign(data.begin(), data.end());
-
-        auto result = archive->parse();
-        if (!result) return crate::make_unexpected(result.error());
-
-        return archive;
+    result_t<std::unique_ptr<arj_archive>> arj_archive::open(byte_span data) {
+        return archive_loader::open<arj_archive>(byte_vector(data.begin(), data.end()));
     }
 
-    result_t <std::unique_ptr <arj_archive>> arj_archive::open(const std::filesystem::path& path) {
-        auto file = file_input_stream::open(path);
-        if (!file) return crate::make_unexpected(file.error());
-
-        auto size = file->size();
-        if (!size) return crate::make_unexpected(size.error());
-
-        byte_vector data(*size);
-        auto read = file->read(data);
-        if (!read) return crate::make_unexpected(read.error());
-
-        return open(data);
+    result_t<std::unique_ptr<arj_archive>> arj_archive::open(const std::filesystem::path& path) {
+        return archive_loader::open<arj_archive>(detail::read_file(path));
     }
 
-    result_t <std::unique_ptr <arj_archive>> arj_archive::open(std::istream& stream) {
-        auto data = read_stream(stream);
-        if (!data) return crate::make_unexpected(data.error());
-        return open(*data);
+    result_t<std::unique_ptr<arj_archive>> arj_archive::open(std::istream& stream) {
+        return archive_loader::open<arj_archive>(read_stream(stream));
     }
 
-    const std::vector <file_entry>& arj_archive::files() const { return m_pimpl->files_; }
+    const std::vector <file_entry>& arj_archive::files() const { return pimpl_->files_; }
 
     result_t <byte_vector> arj_archive::extract(const file_entry& entry) {
         // Guard against zip bombs - reject unreasonably large allocations
@@ -153,26 +137,12 @@ namespace crate {
     }
 
     result_t <size_t> arj_archive::extract_to(const file_entry& entry, output_stream& dest) {
-        struct crc_output_stream final : output_stream {
-            explicit crc_output_stream(output_stream& dest_stream)
-                : dest(dest_stream) {
-            }
-
-            void_result_t write(byte_span data) override {
-                crc.update(data);
-                return dest.write(data);
-            }
-
-            output_stream& dest;
-            crc_32 crc;
-        };
-
         // Find the member by index
-        if (entry.folder_index >= m_pimpl->members_.size()) {
+        if (entry.folder_index >= pimpl_->members_.size()) {
             return crate::make_unexpected(error{error_code::FileNotInArchive});
         }
 
-        const auto& member = m_pimpl->members_[entry.folder_index];
+        const auto& member = pimpl_->members_[entry.folder_index];
 
         if (member.file_type == arj::DIRECTORY) {
             return 0;
@@ -186,13 +156,13 @@ namespace crate {
         }
 
         // Get compressed data
-        if (entry.folder_offset + member.compressed_size > m_pimpl->data_.size()) {
+        if (entry.folder_offset + member.compressed_size > pimpl_->data_.size()) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
 
-        byte_span compressed(m_pimpl->data_.data() + entry.folder_offset, member.compressed_size);
+        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
         memory_input_stream input(compressed);
-        crc_output_stream crc_dest(dest);
+        detail::crc_output_stream<crc_32> crc_dest(dest);
         size_t written = 0;
 
         switch (member.method) {
@@ -254,12 +224,12 @@ namespace crate {
         return written;
     }
 
-   // const arj::main_header& arj_archive::main_header() const { return m_pimpl->main_header_; }
+   // const arj::main_header& arj_archive::main_header() const { return pimpl_->main_header_; }
 
-   // const std::vector <arj::member_header>& arj_archive::members() const { return m_pimpl->members_; }
+   // const std::vector <arj::member_header>& arj_archive::members() const { return pimpl_->members_; }
 
     arj_archive::arj_archive()
-        :m_pimpl(std::make_unique<impl>()) {}
+        :pimpl_(std::make_unique<impl>()) {}
 
     arj_archive::~arj_archive() = default;
 
@@ -272,7 +242,7 @@ namespace crate {
         pos = *main_result;
 
         // Parse member headers
-        while (pos + 2 <= m_pimpl->data_.size()) {
+        while (pos + 2 <= pimpl_->data_.size()) {
             auto member_result = parse_member(pos);
             if (!member_result) {
                 if (member_result.error().code() == error_code::TruncatedArchive) {
@@ -288,14 +258,14 @@ namespace crate {
 
     result_t <size_t> arj_archive::find_and_parse_main_header(size_t pos) try {
         // Check signature
-        if (pos + 2 > m_pimpl->data_.size() ||
-            std::memcmp(m_pimpl->data_.data() + pos, arj::SIGNATURE, 2) != 0) {
+        if (pos + 2 > pimpl_->data_.size() ||
+            std::memcmp(pimpl_->data_.data() + pos, arj::SIGNATURE, 2) != 0) {
             return crate::make_unexpected(error{
                 error_code::InvalidSignature,
                 "Not a valid ARJ file"
             });
         }
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
         reader.seek(pos + 2);
         const auto basic_header_size = reader.read<u16>();
 
@@ -315,7 +285,7 @@ namespace crate {
         }
 
         auto header = reader.subreader(basic_header_size);
-        auto& main = m_pimpl->main_header_;
+        auto& main = pimpl_->main_header_;
         const auto fixed = header.read<u8>();
         header >> main.archiver_version >> main.min_version >> main.host_os >> main.flags >> main.security_version;
         if (header.read<u8>() != arj::MAIN_HEADER) {
@@ -334,13 +304,13 @@ namespace crate {
     }
 
     result_t <size_t> arj_archive::parse_member(size_t pos) try {
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
         reader.seek(pos);
         if (std::memcmp(reader.read_span(2).data(), arj::SIGNATURE, 2) != 0) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Invalid member signature"});
         }
         const auto size = reader.read<u16>();
-        if (!size) return m_pimpl->data_.size(); // End marker
+        if (!size) return pimpl_->data_.size(); // End marker
 
         auto header = reader.subreader(size);
         arj::member_header member;
@@ -365,7 +335,7 @@ namespace crate {
         entry.uncompressed_size = member.original_size;
         entry.compressed_size = member.compressed_size;
         entry.datetime = member.modified;
-        entry.folder_index = static_cast <u32>(m_pimpl->members_.size());
+        entry.folder_index = static_cast <u32>(pimpl_->members_.size());
         entry.folder_offset = *data_pos;
 
         // Set attributes
@@ -377,17 +347,17 @@ namespace crate {
             entry.attribs.archive = member.file_mode & 0x20;
         }
 
-        m_pimpl->files_.push_back(entry);
-        m_pimpl->members_.push_back(member);
+        pimpl_->files_.push_back(entry);
+        pimpl_->members_.push_back(member);
 
-        if (member.compressed_size > m_pimpl->data_.size() - *data_pos) return m_pimpl->data_.size();
+        if (member.compressed_size > pimpl_->data_.size() - *data_pos) return pimpl_->data_.size();
         return *data_pos + member.compressed_size;
     } catch (const bstream::eof_error&) {
         return crate::make_unexpected(error{error_code::TruncatedArchive});
     }
 
     result_t <size_t> arj_archive::skip_extended_headers(size_t pos) const {
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
         reader.seek(pos);
         while (const auto size = reader.read<u16>()) {
             reader.skip(size + 4); // Data and CRC

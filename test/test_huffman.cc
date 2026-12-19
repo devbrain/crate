@@ -46,24 +46,14 @@ TEST_SUITE("HuffmanDecoder") {
 
         // Bit stream: 10101010 = alternating B,A,B,A... (LSB first)
         std::array<u8, 2> data = {0b10101010, 0x00};
-        lsb_bitstream bs(data);
-
-        // LSB first: first bit read is bit 0 (rightmost)
-        auto sym1 = decoder.decode(bs);
-        REQUIRE(sym1.has_value());
-        CHECK(sym1.value() == 0);  // bit 0 = 0 -> A
-
-        auto sym2 = decoder.decode(bs);
-        REQUIRE(sym2.has_value());
-        CHECK(sym2.value() == 1);  // bit 1 = 1 -> B
-
-        auto sym3 = decoder.decode(bs);
-        REQUIRE(sym3.has_value());
-        CHECK(sym3.value() == 0);  // bit 2 = 0 -> A
-
-        auto sym4 = decoder.decode(bs);
-        REQUIRE(sym4.has_value());
-        CHECK(sym4.value() == 1);  // bit 3 = 1 -> B
+        const byte* ptr = data.data();
+        lsb_reader source;
+        bit_lookahead reader{source, ptr, ptr + data.size()};
+        for (unsigned i = 0; i < 8; ++i) {
+            u16 symbol = 99;
+            REQUIRE(decoder.try_decode_lsb(reader, symbol).value());
+            CHECK(symbol == i % 2);
+        }
     }
 
     TEST_CASE("Decode unbalanced Huffman tree") {
@@ -76,10 +66,12 @@ TEST_SUITE("HuffmanDecoder") {
 
         // Test decoding symbol A (code 0)
         std::array<u8, 1> data_a = {0b00000000};
-        lsb_bitstream bs_a(data_a);
-        auto sym_a = decoder.decode(bs_a);
-        CHECK(sym_a.has_value());
-        CHECK(sym_a.value() == 0);  // A
+        const byte* ptr = data_a.data();
+        lsb_reader source;
+        bit_lookahead reader{source, ptr, ptr + data_a.size()};
+        u16 symbol = 99;
+        REQUIRE(decoder.try_decode_lsb(reader, symbol).value());
+        CHECK(symbol == 0);
     }
 
     TEST_CASE("Invalid code length") {
@@ -122,10 +114,10 @@ TEST_CASE("LZH retries incomplete codes without losing a prefix") {
     CHECK(symbol == 2);
     REQUIRE(tree.build_from_lengths({2}));
     const u8 invalid[]{0xff};
-    ptr = invalid;
-    reader.end = invalid + 1;
+    const byte* invalid_ptr = invalid;
     source.reset();
-    auto result = tree.try_decode(reader, symbol);
+    bit_lookahead invalid_reader{source, invalid_ptr, invalid + 1};
+    auto result = tree.try_decode(invalid_reader, symbol);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().code() == error_code::InvalidHuffmanTable);
     CHECK(source.bits_in_buffer() == 8);

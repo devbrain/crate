@@ -1,9 +1,11 @@
 #include <bstream/span_reader.hh>
 #include <crate/formats/chm.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/compression/lzx.hh>
 #include <crate/core/path.hh>
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace crate {
     namespace chm {
@@ -68,7 +70,9 @@ namespace crate {
         // Cached decompressed content (lazily populated)
         byte_vector decompressed_content_;
 
-        std::vector <file_entry> files_;
+        std::vector<file_entry> files_;
+        // Built after parsing, when the file names and addresses are stable.
+        std::unordered_multimap<std::string_view, const file_entry*> by_name_;
 
         // Internal file entry with additional CHM-specific data
         struct internal_entry {
@@ -81,59 +85,41 @@ namespace crate {
         std::vector <internal_entry> internal_entries_;
     };
 
-    result_t <std::unique_ptr <chm_archive>> chm_archive::open(byte_span data) {
-        auto archive = std::unique_ptr <chm_archive>(new chm_archive());
-        archive->m_pimpl->data_.assign(data.begin(), data.end());
-
-        auto result = archive->parse();
-        if (!result) return crate::make_unexpected(result.error());
-
-        return archive;
+    result_t<std::unique_ptr<chm_archive>> chm_archive::open(byte_span data) {
+        return archive_loader::open<chm_archive>(byte_vector(data.begin(), data.end()));
     }
 
-    result_t <std::unique_ptr <chm_archive>> chm_archive::open(const std::filesystem::path& path) {
-        auto file = file_input_stream::open(path);
-        if (!file) return crate::make_unexpected(file.error());
-
-        auto size = file->size();
-        if (!size) return crate::make_unexpected(size.error());
-
-        byte_vector data(*size);
-        auto read = file->read(data);
-        if (!read) return crate::make_unexpected(read.error());
-
-        return open(data);
+    result_t<std::unique_ptr<chm_archive>> chm_archive::open(const std::filesystem::path& path) {
+        return archive_loader::open<chm_archive>(detail::read_file(path));
     }
 
-    result_t <std::unique_ptr <chm_archive>> chm_archive::open(std::istream& stream) {
-        auto data = read_stream(stream);
-        if (!data) return crate::make_unexpected(data.error());
-        return open(*data);
+    result_t<std::unique_ptr<chm_archive>> chm_archive::open(std::istream& stream) {
+        return archive_loader::open<chm_archive>(read_stream(stream));
     }
 
-    const std::vector <file_entry>& chm_archive::files() const { return m_pimpl->files_; }
+    const std::vector <file_entry>& chm_archive::files() const { return pimpl_->files_; }
 
     void_result_t chm_archive::decompress_content() {
-        if (!m_pimpl->decompressed_content_.empty()) {
+        if (!pimpl_->decompressed_content_.empty()) {
             return {};
         }
 
-        if (m_pimpl->compressed_length_ == 0 || m_pimpl->uncompressed_length_ == 0) {
+        if (pimpl_->compressed_length_ == 0 || pimpl_->uncompressed_length_ == 0) {
             return crate::make_unexpected(error{
                 error_code::UnsupportedCompression,
                 "CHM missing compression metadata"
             });
         }
 
-        auto dec = lzx_decompressor::create(m_pimpl->lzx_window_bits_, lzx_mode::chm);
+        auto dec = lzx_decompressor::create(pimpl_->lzx_window_bits_, lzx_mode::chm);
         if (!dec) {
             return crate::make_unexpected(dec.error());
         }
 
-        size_t comp_total = static_cast<size_t>(m_pimpl->compressed_length_);
-        size_t uncomp_total = static_cast<size_t>(m_pimpl->uncompressed_length_);
+        size_t comp_total = static_cast<size_t>(pimpl_->compressed_length_);
+        size_t uncomp_total = static_cast<size_t>(pimpl_->uncompressed_length_);
 
-        if (m_pimpl->compressed_length_ > m_pimpl->data_.size() - m_pimpl->compressed_offset_) {
+        if (pimpl_->compressed_length_ > pimpl_->data_.size() - pimpl_->compressed_offset_) {
             return crate::make_unexpected(error{error_code::TruncatedArchive,
                 "Compressed content extends beyond archive data"});
         }
@@ -144,20 +130,20 @@ namespace crate {
                 "Uncompressed size exceeds maximum allowed"});
         }
 
-        const u8* comp_base = m_pimpl->data_.data() + m_pimpl->compressed_offset_;
-        m_pimpl->decompressed_content_.resize(uncomp_total);
+        const u8* comp_base = pimpl_->data_.data() + pimpl_->compressed_offset_;
+        pimpl_->decompressed_content_.resize(uncomp_total);
 
-        auto& reset_table = m_pimpl->reset_table_;
+        auto& reset_table = pimpl_->reset_table_;
 
         if (reset_table.empty()) {
             // No reset table — decompress everything in one pass
             (*dec)->set_expected_output_size(uncomp_total);
             auto result = (*dec)->decompress_some(
                 byte_span(comp_base, comp_total),
-                m_pimpl->decompressed_content_,
+                pimpl_->decompressed_content_,
                 true);
             if (!result) {
-                m_pimpl->decompressed_content_.clear();
+                pimpl_->decompressed_content_.clear();
                 return crate::make_unexpected(result.error());
             }
             return {};
@@ -166,8 +152,8 @@ namespace crate {
         // LZXC reset_interval: number of 32K frames between decoder resets
         // Version 2: raw value is already in frame units
         // Version 1: raw value is in bytes, divide by 32768
-        unsigned reset_interval_frames = m_pimpl->lzxc_.reset_interval;
-        if (m_pimpl->lzxc_.version == 1 && reset_interval_frames >= 32768) {
+        unsigned reset_interval_frames = pimpl_->lzxc_.reset_interval;
+        if (pimpl_->lzxc_.version == 1 && reset_interval_frames >= 32768) {
             reset_interval_frames /= 32768;
         }
         if (reset_interval_frames == 0) reset_interval_frames = 1;
@@ -207,7 +193,7 @@ namespace crate {
             (*dec)->set_expected_output_size(interval_output);
 
             mutable_byte_span output_span(
-                m_pimpl->decompressed_content_.data() + output_pos,
+                pimpl_->decompressed_content_.data() + output_pos,
                 interval_output);
 
             auto result = (*dec)->decompress_some(
@@ -216,7 +202,7 @@ namespace crate {
                 true);
 
             if (!result) {
-                m_pimpl->decompressed_content_.clear();
+                pimpl_->decompressed_content_.clear();
                 return crate::make_unexpected(result.error());
             }
 
@@ -225,7 +211,7 @@ namespace crate {
         }
 
         if (output_pos < uncomp_total) {
-            m_pimpl->decompressed_content_.clear();
+            pimpl_->decompressed_content_.clear();
             return crate::make_unexpected(error{
                 error_code::CorruptData,
                 "LZX decompression incomplete: wrote " + std::to_string(output_pos) +
@@ -237,51 +223,37 @@ namespace crate {
     }
 
     result_t <byte_vector> chm_archive::extract(const file_entry& entry) {
-        // Find internal entry
-        for (const auto& ie : m_pimpl->internal_entries_) {
-            if (!ie.name.empty() && ie.name.substr(1) == entry.name) {
-                if (ie.section == 0) {
-                    // Uncompressed section - content starts after section 1 (directory)
-                    u64 file_offset = m_pimpl->content_base_offset_ + ie.offset;
-                    if (ie.offset > m_pimpl->data_.size() - m_pimpl->content_base_offset_ ||
-                        ie.length > m_pimpl->data_.size() - file_offset) {
-                        return crate::make_unexpected(error{error_code::TruncatedArchive});
-                    }
+        auto [first, last] = pimpl_->by_name_.equal_range(entry.name);
+        if (first == last) return make_unexpected(error{error_code::FileNotInArchive});
 
-                    byte_vector result(ie.length);
-                    std::copy_n(
-                        m_pimpl->data_.begin() + static_cast <std::ptrdiff_t>(file_offset),
-                        ie.length, result.begin());
-                    if (byte_progress_cb_) {
-                        byte_progress_cb_(entry, result.size(), result.size());
-                    }
-                    return result;
-                } else {
-                    // Compressed section - decompress if needed
-                    auto decomp_result = decompress_content();
-                    if (!decomp_result) {
-                        return crate::make_unexpected(decomp_result.error());
-                    }
-
-                    // Extract from decompressed content
-                    if (ie.offset > m_pimpl->decompressed_content_.size() ||
-                        ie.length > m_pimpl->decompressed_content_.size() - ie.offset) {
-                        return crate::make_unexpected(error{error_code::TruncatedArchive});
-                    }
-
-                    byte_vector result(ie.length);
-                    std::copy_n(
-                        m_pimpl->decompressed_content_.begin() + static_cast<std::ptrdiff_t>(ie.offset),
-                        ie.length, result.begin());
-                    if (byte_progress_cb_) {
-                        byte_progress_cb_(entry, result.size(), result.size());
-                    }
-                    return result;
-                }
-            }
+        // Preserve lookup by name for unique entries. Normalization can make
+        // two names equal, so disambiguate using the parsed section and range.
+        if (std::next(first) != last) {
+            first = std::find_if(first, last, [&](const auto& item) {
+                const auto& f = *item.second;
+                return f.folder_index == entry.folder_index && f.folder_offset == entry.folder_offset &&
+                       f.uncompressed_size == entry.uncompressed_size;
+            });
+            if (first == last) return make_unexpected(error{error_code::FileNotInArchive});
         }
 
-        return crate::make_unexpected(error{error_code::FileNotInArchive});
+        const auto& file = *first->second;
+        byte_span content;
+        if (file.folder_index == 0) {
+            content = byte_span(pimpl_->data_).subspan(pimpl_->content_base_offset_);
+        } else {
+            auto decoded = decompress_content();
+            if (!decoded) return make_unexpected(decoded.error());
+            content = pimpl_->decompressed_content_;
+        }
+        if (file.folder_offset > content.size() ||
+            file.uncompressed_size > content.size() - file.folder_offset) {
+            return make_unexpected(error{error_code::TruncatedArchive});
+        }
+        auto bytes = content.subspan(file.folder_offset, file.uncompressed_size);
+        byte_vector result(bytes.begin(), bytes.end());
+        if (byte_progress_cb_) byte_progress_cb_(entry, result.size(), result.size());
+        return result;
     }
 
     void_result_t chm_archive::extract(const file_entry& entry, const std::filesystem::path& dest) {
@@ -295,23 +267,11 @@ namespace crate {
     }
 
     void_result_t chm_archive::extract_all(const std::filesystem::path& dest_dir) {
-        for (size_t i = 0; i < m_pimpl->files_.size(); i++) {
-            const auto& entry = m_pimpl->files_[i];
-
-            if (progress_cb_) {
-                progress_cb_(entry, i + 1, m_pimpl->files_.size());
-            }
-
-            auto dest = dest_dir / entry.name;
-            auto result = extract(entry, dest);
-            if (!result) return result;
-        }
-
-        return {};
+        return archive::extract_all(dest_dir);
     }
 
     chm_archive::chm_archive()
-        : m_pimpl(std::make_unique <impl>()) {
+        : pimpl_(std::make_unique <impl>()) {
     }
 
     chm_archive::~chm_archive() = default;
@@ -323,6 +283,7 @@ namespace crate {
         result = parse_directory();
         if (!result) return result;
 
+        for (const auto& file : pimpl_->files_) pimpl_->by_name_.emplace(file.name, &file);
         return parse_reset_table();
     } catch (const bstream::eof_error&) {
         return crate::make_unexpected(error{error_code::TruncatedArchive});
@@ -330,26 +291,26 @@ namespace crate {
 
     void_result_t chm_archive::parse_itsf_header() {
         // Check signature first (only need 4 bytes)
-        if (m_pimpl->data_.size() < 4 ||
-            std::memcmp(m_pimpl->data_.data(), chm::ITSF_SIGNATURE, 4) != 0) {
+        if (pimpl_->data_.size() < 4 ||
+            std::memcmp(pimpl_->data_.data(), chm::ITSF_SIGNATURE, 4) != 0) {
             return crate::make_unexpected(error{
                 error_code::InvalidSignature,
                 "Not a valid CHM file"
             });
         }
 
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
-        auto& header = m_pimpl->itsf_;
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        auto& header = pimpl_->itsf_;
         reader.skip(4);
         reader >> header.version >> header.header_len >> header.unknown1 >> header.timestamp >> header.language_id;
         reader.skip(32); // GUIDs
         reader >> header.section0_offset >> header.section0_length >> header.section1_offset >> header.section1_length;
-        if (header.section1_offset > m_pimpl->data_.size()) {
+        if (header.section1_offset > pimpl_->data_.size()) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
         }
         // A truncated archive may still contain complete directory pages.
-        const auto available = m_pimpl->data_.size() - header.section1_offset;
-        m_pimpl->content_base_offset_ = header.section1_offset + std::min(header.section1_length, available);
+        const auto available = pimpl_->data_.size() - header.section1_offset;
+        pimpl_->content_base_offset_ = header.section1_offset + std::min(header.section1_length, available);
         return {};
     }
 
@@ -368,8 +329,8 @@ namespace crate {
     }
 
     void_result_t chm_archive::parse_directory() {
-        bstream::span_reader reader(m_pimpl->data_, bstream::endian::little);
-        reader.seek(static_cast<size_t>(m_pimpl->itsf_.section1_offset));
+        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
+        reader.seek(static_cast<size_t>(pimpl_->itsf_.section1_offset));
         auto directory = reader.subreader(reader.remaining());
         if (directory.remaining() < 84) {
             return crate::make_unexpected(error{error_code::TruncatedArchive});
@@ -377,13 +338,13 @@ namespace crate {
         if (std::memcmp(directory.read_span(4).data(), chm::ITSP_SIGNATURE, 4) != 0) {
             return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid ITSP header"});
         }
-        auto& header = m_pimpl->itsp_;
+        auto& header = pimpl_->itsp_;
         directory >> header.version >> header.header_len >> header.unknown1 >> header.chunk_size;
         directory >> header.density >> header.depth >> header.root_chunk >> header.first_pmgl;
         directory >> header.last_pmgl >> header.unknown2 >> header.dir_chunks;
         directory.seek(header.header_len);
         // Some producers count only the ITSP header in section1_length.
-        const auto declared = m_pimpl->itsf_.section1_length;
+        const auto declared = pimpl_->itsf_.section1_length;
         const auto available = declared > header.header_len
             ? std::min<u64>(directory.remaining(), declared - header.header_len)
             : directory.remaining();
@@ -439,7 +400,7 @@ namespace crate {
                     entry.section = static_cast <u32>(*section);
                     entry.offset = *offset;
                     entry.length = *length;
-                    m_pimpl->internal_entries_.push_back(entry);
+                    pimpl_->internal_entries_.push_back(entry);
 
                     // Also add to public file list (skip meta files and directories)
                     if (entry.length > 0 && !name.empty() &&
@@ -452,7 +413,7 @@ namespace crate {
                             fe.compressed_size = 0;
                             fe.folder_index = entry.section;
                             fe.folder_offset = entry.offset;
-                            m_pimpl->files_.push_back(fe);
+                            pimpl_->files_.push_back(std::move(fe));
                         }
                     }
                 }
@@ -469,27 +430,27 @@ namespace crate {
 
     void_result_t chm_archive::parse_reset_table() {
         // Find and parse compression metadata from section 0 entries
-        for (const auto& entry : m_pimpl->internal_entries_) {
+        for (const auto& entry : pimpl_->internal_entries_) {
             if (entry.section != 0) continue;
 
-            const auto content = byte_span(m_pimpl->data_).subspan(static_cast<size_t>(m_pimpl->content_base_offset_));
+            const auto content = byte_span(pimpl_->data_).subspan(static_cast<size_t>(pimpl_->content_base_offset_));
             if (entry.offset > content.size() || entry.length > content.size() - entry.offset) continue;
             bstream::span_reader reader(content.subspan(static_cast<size_t>(entry.offset),
                                                        static_cast<size_t>(entry.length)), bstream::endian::little);
 
             if (entry.name.find("ControlData") != std::string::npos && entry.length >= 28) {
                 if (reader.read<u32>() >= 6 && std::memcmp(reader.read_span(4).data(), "LZXC", 4) == 0) {
-                    auto& control = m_pimpl->lzxc_;
+                    auto& control = pimpl_->lzxc_;
                     reader >> control.version >> control.reset_interval >> control.window_size >> control.cache_size;
 
                     // Convert window size to window bits
                     // Version 2: window_size is in 32KB units
-                    u32 ws = (m_pimpl->lzxc_.version == 2)
-                        ? m_pimpl->lzxc_.window_size * 0x8000
-                        : m_pimpl->lzxc_.window_size;
+                    u32 ws = (pimpl_->lzxc_.version == 2)
+                        ? pimpl_->lzxc_.window_size * 0x8000
+                        : pimpl_->lzxc_.window_size;
                     for (unsigned i = 15; i <= 21; i++) {
                         if ((1u << i) == ws) {
-                            m_pimpl->lzx_window_bits_ = i;
+                            pimpl_->lzx_window_bits_ = i;
                             break;
                         }
                     }
@@ -499,19 +460,19 @@ namespace crate {
                 const auto count = reader.read<u32>();
                 const auto stride = reader.read<u32>();
                 const auto header_len = reader.read<u32>();
-                reader >> m_pimpl->uncompressed_length_ >> m_pimpl->compressed_length_ >> m_pimpl->reset_block_size_;
+                reader >> pimpl_->uncompressed_length_ >> pimpl_->compressed_length_ >> pimpl_->reset_block_size_;
 
-                m_pimpl->reset_table_.clear();
+                pimpl_->reset_table_.clear();
                 if (stride >= 8 && header_len >= reader.tell() && header_len <= entry.length) {
                     reader.seek(header_len);
                     for (u32 i = 0; i < count && reader.remaining() >= stride; ++i) {
-                        m_pimpl->reset_table_.push_back(reader.subreader(stride).read<u64>());
+                        pimpl_->reset_table_.push_back(reader.subreader(stride).read<u64>());
                     }
                 }
             } else if (entry.name.find("Content") != std::string::npos &&
                        entry.name.find("MSCompressed") != std::string::npos) {
                 // Store compressed content location
-                m_pimpl->compressed_offset_ = m_pimpl->content_base_offset_ + entry.offset;
+                pimpl_->compressed_offset_ = pimpl_->content_base_offset_ + entry.offset;
                 // Note: Don't overwrite compressed_length_ here - use the value from ResetTable
                 // entry.length may be larger (allocated space) vs actual compressed size
             }

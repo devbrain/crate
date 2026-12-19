@@ -1,91 +1,7 @@
 #include <crate/compression/lzh.hh>
+#include <crate/core/decode_cursor.hh>
 
 namespace crate {
-
-void lzh_huffman_tree::clear() {
-    codes_.clear();
-    lengths_.clear();
-    lookup_.fill(0xFFFF);
-    max_length_ = 0;
-    is_single_ = false;
-}
-
-bool lzh_huffman_tree::build_from_lengths(const std::vector<unsigned>& lengths) {
-    clear();
-    if (lengths.empty())
-        return false;
-
-    unsigned num_codes = static_cast<unsigned>(lengths.size());
-    lengths_.resize(num_codes);
-    codes_.resize(num_codes);
-
-    // Find max length and count codes per length
-    std::array<unsigned, MAX_CODE_LENGTH + 1> length_count{};
-    max_length_ = 0;
-    for (unsigned i = 0; i < num_codes; i++) {
-        lengths_[i] = lengths[i];
-        if (lengths[i] > 0) {
-            if (lengths[i] > MAX_CODE_LENGTH)
-                return false;
-            length_count[lengths[i]]++;
-            max_length_ = std::max(max_length_, lengths[i]);
-        }
-    }
-
-    if (max_length_ == 0)
-        return false;
-
-    // Generate canonical codes
-    std::array<unsigned, MAX_CODE_LENGTH + 1> next_code{};
-    unsigned code = 0;
-    for (unsigned bits = 1; bits <= max_length_; bits++) {
-        code = (code + length_count[bits - 1]) << 1;
-        next_code[bits] = code;
-    }
-
-    // Assign codes to symbols
-    for (unsigned i = 0; i < num_codes; i++) {
-        if (lengths_[i] > 0) {
-            codes_[i] = next_code[lengths_[i]]++;
-        }
-    }
-
-    // Build lookup table for fast decoding (first 8 bits)
-    build_lookup_table();
-
-    return true;
-}
-
-void lzh_huffman_tree::build_single(unsigned value) {
-    clear();
-    lengths_.resize(value + 1, 0);
-    codes_.resize(value + 1, 0);
-    lengths_[value] = 1;
-    codes_[value] = 0;
-    max_length_ = 1;
-    single_value_ = value;
-    is_single_ = true;
-}
-
-void lzh_huffman_tree::build_lookup_table() {
-    lookup_.fill(0xFFFF);
-
-    for (unsigned i = 0; i < codes_.size(); i++) {
-        if (lengths_[i] > 0 && lengths_[i] <= 8) {
-            // Fill all entries that match this code
-            unsigned code = codes_[i];
-            unsigned len = lengths_[i];
-            unsigned shift = 8 - len;
-            unsigned base = code << shift;
-            unsigned count = 1u << shift;
-
-            for (unsigned j = 0; j < count; j++) {
-                unsigned entry = (len << 12) | i;
-                lookup_[base + j] = static_cast<u16>(entry);
-            }
-        }
-    }
-}
 
 lzh_decompressor::lzh_decompressor(lzh_format format) {
     switch (format) {
@@ -110,6 +26,7 @@ lzh_decompressor::lzh_decompressor(lzh_format format) {
 
 lzh_decompressor::lzh_decompressor(size_t window_size, unsigned offset_bits, unsigned max_offset_codes)
     : window_size_(window_size),
+      lha_(true),
       offsets_bits_(offset_bits),
       max_offset_codes_(max_offset_codes) {
     init_state();
@@ -149,49 +66,29 @@ result_t<stream_result> lzh_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     // Bit reader struct for Huffman decoding
-    bit_lookahead reader{reader_, in_ptr, in_end};
+    bit_lookahead reader{reader_, io.in, io.in_end};
 
     while (state_ != state::DONE) {
         switch (state_) {
             case state::READ_BLOCK_SIZE: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 16, value)) {
-                    if (input_finished && bytes_written() > 0) {
-                        state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
-                    }
+                if (!reader_.try_read_bits(io.in, io.in_end, 16, value)) {
                     if (input_finished) {
                         state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
-                block_codes_total_ = value;
-                if (block_codes_total_ == 0) {
-                    // Block size 0 can mean:
-                    // 1. End of stream (if we've written output)
-                    // 2. 65536 codes (ARJ extension, only for ARJ method 1-3)
-                    // For safety, treat 0 as end-of-stream if we have output
-                    if (bytes_written() > 0) {
-                        state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
-                    }
-                    // Otherwise, interpret as 65536 codes (ARJ extension)
-                    block_codes_total_ = 65536;
+                // A leading zero count encodes 65536 symbols in the ARJ/ZOO
+                // variant. LHA keeps a zero-sized block. Later zeros end a member.
+                if (!value && block_codes_total_) {
+                    state_ = state::DONE;
+                    return io.done();
                 }
+                block_codes_total_ = value || lha_ ? value : 65536;
                 block_codes_done_ = 0;
                 state_ = state::READ_CL_TREE_NCODES;
                 break;
@@ -199,16 +96,8 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_CL_TREE_NCODES: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 5, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
-                tree_ncodes_ = value;
-                if (tree_ncodes_ > 20) {
-                    tree_ncodes_ = 20;
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, 5, value)) return io.short_input(input_finished);
+                tree_ncodes_ = std::min(value, lha_ ? 31u : 20u);
                 if (tree_ncodes_ == 0) {
                     state_ = state::READ_CL_TREE_SINGLE;
                 } else {
@@ -221,92 +110,41 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_CL_TREE_SINGLE: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 5, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, 5, value)) return io.short_input(input_finished);
                 codelengths_tree_.build_single(value);
                 state_ = state::READ_LIT_TREE_NCODES;
                 break;
             }
 
-            case state::READ_CL_TREE_LENGTH: {
-                // Read code length: 3 bits, if 7 then extend with 1-bits
+            case state::READ_CL_TREE_LENGTH:
+            case state::READ_OFF_TREE_LENGTH: {
+                const bool temporary = state_ == state::READ_CL_TREE_LENGTH;
                 while (tree_index_ < tree_ncodes_) {
-                    u32 len = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                    // A value of seven starts a unary extension. Preserve it
+                    // across calls until its terminating zero arrives.
+                    if (code_length_value_ < 7 && !reader_.try_read_bits(io.in, io.in_end, 3, code_length_value_)) return io.short_input(input_finished);
+                    while (code_length_value_ >= 7) {
+                        u32 bit = 0;
+                        if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) return io.short_input(input_finished);
+                        if (!bit) break;
+                        if (++code_length_value_ > 16) return make_unexpected(error{error_code::InvalidHuffmanTable});
                     }
-
-                    if (len == 7) {
-                        // Need to read extension bits
-                        code_length_value_ = 7;
-                        state_ = state::READ_CL_TREE_LENGTH_EXT;
-                        break;
-                    }
-
-                    tree_lengths_[tree_index_] = len;
-                    tree_index_++;
-
-                    // After first 3 lengths (indices 0,1,2), read optional skip
-                    if (tree_index_ == 3 && tree_index_ < tree_ncodes_) {
+                    tree_lengths_[tree_index_++] = static_cast<u8>(code_length_value_);
+                    code_length_value_ = 0;
+                    if (temporary && tree_index_ == 3 && tree_index_ < tree_ncodes_) {
                         state_ = state::READ_CL_TREE_SKIP;
                         break;
                     }
                 }
-
-                if (tree_index_ >= tree_ncodes_ && state_ == state::READ_CL_TREE_LENGTH) {
-                    state_ = state::BUILD_CL_TREE;
-                }
-                break;
-            }
-
-            case state::READ_CL_TREE_LENGTH_EXT: {
-                // Continue reading extension bits for code length
-                while (true) {
-                    u32 bit = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
-                    if (bit == 0) {
-                        break;
-                    }
-                    code_length_value_++;
-                    if (code_length_value_ > 16) {
-                        return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Code length too large"});
-                    }
-                }
-
-                tree_lengths_[tree_index_] = code_length_value_;
-                tree_index_++;
-
-                // After first 3 lengths (indices 0,1,2), read optional skip
-                if (tree_index_ == 3 && tree_index_ < tree_ncodes_) {
-                    state_ = state::READ_CL_TREE_SKIP;
-                } else if (tree_index_ >= tree_ncodes_) {
-                    state_ = state::BUILD_CL_TREE;
-                } else {
-                    state_ = state::READ_CL_TREE_LENGTH;
+                if (tree_index_ >= tree_ncodes_) {
+                    state_ = temporary ? state::BUILD_CL_TREE : state::BUILD_OFF_TREE;
                 }
                 break;
             }
 
             case state::READ_CL_TREE_SKIP: {
                 u32 skip = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 2, skip)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, 2, skip)) return io.short_input(input_finished);
                 tree_index_ += skip;
                 state_ = state::READ_CL_TREE_LENGTH;
                 break;
@@ -322,13 +160,9 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_LIT_TREE_NCODES: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 9, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, 9, value)) return io.short_input(input_finished);
                 tree_ncodes_ = value;
+                if (lha_ && tree_ncodes_ > 510) tree_ncodes_ = 510;
                 if (tree_ncodes_ > 510) {
                     return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Too many literal codes"});
                 }
@@ -344,13 +178,8 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_LIT_TREE_SINGLE: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 9, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
-                if (value >= 510) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 9, value)) return io.short_input(input_finished);
+                if (!lha_ && value >= 510) {
                     return crate::make_unexpected(error{error_code::InvalidHuffmanTable});
                 }
                 literals_tree_.build_single(value);
@@ -365,12 +194,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                     if (!decode_result) {
                         return crate::make_unexpected(decode_result.error());
                     }
-                    if (!*decode_result) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!*decode_result) return io.short_input(input_finished);
 
                     if (code <= 2) {
                         // Skip codes: 0=skip 1, 1=skip 3+(0-15), 2=skip 20+(0-511)
@@ -378,7 +202,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                         state_ = state::READ_LIT_TREE_SKIP;
                         break;
                     } else {
-                        tree_lengths_[tree_index_] = code - 2;
+                        tree_lengths_[tree_index_] = static_cast<u8>(code - 2);
                         tree_index_++;
                     }
                 }
@@ -395,21 +219,11 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                     skip = 0;
                 } else if (skip_code_ == 1) {
                     u32 extra = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 4, extra)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!reader_.try_read_bits(io.in, io.in_end, 4, extra)) return io.short_input(input_finished);
                     skip = 2 + extra;
                 } else {
                     u32 extra = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 9, extra)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!reader_.try_read_bits(io.in, io.in_end, 9, extra)) return io.short_input(input_finished);
                     skip = 19 + extra;
                 }
                 tree_index_ += 1 + skip;
@@ -427,12 +241,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_OFF_TREE_NCODES: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, offsets_bits_, value)) return io.short_input(input_finished);
                 tree_ncodes_ = value;
                 if (tree_ncodes_ > max_offset_codes_) {
                     return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Too many offset codes"});
@@ -449,74 +258,12 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_OFF_TREE_SINGLE: {
                 u32 value = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, offsets_bits_, value)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
-                if (value >= max_offset_codes_) {
+                if (!reader_.try_read_bits(io.in, io.in_end, offsets_bits_, value)) return io.short_input(input_finished);
+                if (!lha_ && value >= max_offset_codes_) {
                     return crate::make_unexpected(error{error_code::InvalidHuffmanTable});
                 }
                 offsets_tree_.build_single(value);
                 state_ = state::DECODE_SYMBOL;
-                break;
-            }
-
-            case state::READ_OFF_TREE_LENGTH: {
-                while (tree_index_ < tree_ncodes_) {
-                    u32 len = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 3, len)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
-
-                    if (len == 7) {
-                        // Need to read extension bits
-                        code_length_value_ = 7;
-                        state_ = state::READ_OFF_TREE_LENGTH_EXT;
-                        break;
-                    }
-
-                    tree_lengths_[tree_index_] = len;
-                    tree_index_++;
-                }
-
-                if (tree_index_ >= tree_ncodes_ && state_ == state::READ_OFF_TREE_LENGTH) {
-                    state_ = state::BUILD_OFF_TREE;
-                }
-                break;
-            }
-
-            case state::READ_OFF_TREE_LENGTH_EXT: {
-                // Continue reading extension bits for offset code length
-                while (true) {
-                    u32 bit = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
-                    if (bit == 0) {
-                        break;
-                    }
-                    code_length_value_++;
-                    if (code_length_value_ > 16) {
-                        return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Code length too large"});
-                    }
-                }
-
-                tree_lengths_[tree_index_] = code_length_value_;
-                tree_index_++;
-
-                if (tree_index_ >= tree_ncodes_) {
-                    state_ = state::BUILD_OFF_TREE;
-                } else {
-                    state_ = state::READ_OFF_TREE_LENGTH;
-                }
                 break;
             }
 
@@ -530,8 +277,8 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::DECODE_SYMBOL: {
                 while (block_codes_done_ < block_codes_total_) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
 
                     u16 code = 0;
@@ -543,16 +290,17 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                         if (input_finished) {
                             // Graceful end - might have trailing bits
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
 
                     if (code < 256) {
                         // Literal byte
                         u8 value = static_cast<u8>(code);
-                        *out_ptr++ = value;
-                        window_[window_pos_++ % window_size_] = value;
+                        *io.out++ = value;
+                        window_[window_pos_] = value;
+                        window_pos_ = (window_pos_ + 1) % window_size_;
                         block_codes_done_++;
                     } else {
                         // Match: code 256-509 represents length 3-256
@@ -563,13 +311,8 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                 }
 
                 if (block_codes_done_ >= block_codes_total_ && state_ == state::DECODE_SYMBOL) {
-                    // Block complete - if output buffer is full, we're done
-                    if (out_ptr >= out_end) {
-                        state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
-                    }
-
-                    // Start next block
+                    // A full destination can coincide with an intermediate block.
+                    // Check for another block before deciding whether we are done.
                     state_ = state::READ_BLOCK_SIZE;
                 }
                 break;
@@ -581,12 +324,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
                 if (!decode_result) {
                     return crate::make_unexpected(decode_result.error());
                 }
-                if (!*decode_result) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!*decode_result) return io.short_input(input_finished);
 
                 offset_code_ = ocode;
                 if (offset_code_ <= 1) {
@@ -602,12 +340,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::READ_EXTRA_BITS: {
                 u32 extra = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits_needed_, extra)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits_needed_, extra)) return io.short_input(input_finished);
                 match_offset_ = (1u << extra_bits_needed_) + extra;
                 match_remaining_ = match_length_;
                 state_ = state::COPY_MATCH;
@@ -616,13 +349,14 @@ result_t<stream_result> lzh_decompressor::decompress_some(
 
             case state::COPY_MATCH: {
                 while (match_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
                     size_t src_pos = (window_pos_ - match_offset_ - 1 + window_size_) % window_size_;
                     u8 value = window_[src_pos];
-                    *out_ptr++ = value;
-                    window_[window_pos_++ % window_size_] = value;
+                    *io.out++ = value;
+                    window_[window_pos_] = value;
+                    window_pos_ = (window_pos_ + 1) % window_size_;
                     match_remaining_--;
                 }
                 block_codes_done_++;
@@ -635,7 +369,7 @@ result_t<stream_result> lzh_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

@@ -1,5 +1,5 @@
 #include <crate/formats/floppy.hh>
-#include <crate/core/system.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/fs/fat_bpb.hh>
 #include <crate/fs/fat_table.hh>
 #include <crate/fs/fat_directory.hh>
@@ -7,6 +7,8 @@
 namespace crate {
 
 struct floppy_image::impl {
+    static result_t<std::unique_ptr<floppy_image>> open_owned(result_t<byte_vector> input);
+
     byte_vector data;
     fs::bpb bpb;
     std::unique_ptr<fs::fat_table> fat;
@@ -110,11 +112,13 @@ void floppy_image::impl::scan_directory(u32 cluster, const std::string& prefix, 
 }
 
 floppy_image::floppy_image()
-    : impl_(std::make_unique<impl>()) {}
+    : pimpl_(std::make_unique<impl>()) {}
 
 floppy_image::~floppy_image() = default;
 
-result_t<std::unique_ptr<floppy_image>> floppy_image::open(byte_span data) {
+result_t<std::unique_ptr<floppy_image>> floppy_image::impl::open_owned(result_t<byte_vector> input) {
+    if (!input) return make_unexpected(input.error());
+    auto& data = *input;
     if (data.size() < 512) {
         return crate::make_unexpected(error{error_code::TruncatedArchive, "Image too small"});
     }
@@ -126,63 +130,49 @@ result_t<std::unique_ptr<floppy_image>> floppy_image::open(byte_span data) {
     }
 
     auto image = std::unique_ptr<floppy_image>(new floppy_image());
-    image->impl_->data.assign(data.begin(), data.end());
-    image->impl_->bpb = *bpb_result;
+    image->pimpl_->data = std::move(data);
+    image->pimpl_->bpb = *bpb_result;
 
     // Create FAT table reader
-    // IMPORTANT: Use impl_->data (our copy), not the input data parameter!
-    const auto& bpb = image->impl_->bpb;
+    // FAT views must point into the final, owned buffer.
+    const auto& bpb = image->pimpl_->bpb;
     u32 fat_size = bpb.sectors_per_fat * bpb.bytes_per_sector;
 
-    if (bpb.fat_offset + fat_size > image->impl_->data.size()) {
+    if (bpb.fat_offset + fat_size > image->pimpl_->data.size()) {
         return crate::make_unexpected(error{error_code::TruncatedArchive, "FAT table truncated"});
     }
 
-    byte_span fat_data(image->impl_->data.data() + bpb.fat_offset, fat_size);
-    image->impl_->fat = std::make_unique<fs::fat_table>(fat_data, bpb.type, bpb.cluster_count);
+    byte_span fat_data(image->pimpl_->data.data() + bpb.fat_offset, fat_size);
+    image->pimpl_->fat = std::make_unique<fs::fat_table>(fat_data, bpb.type, bpb.cluster_count);
 
     // Scan all files starting from root directory
-    image->impl_->scan_directory(0, "", 0);
+    image->pimpl_->scan_directory(0, "", 0);
 
     return image;
 }
 
+result_t<std::unique_ptr<floppy_image>> floppy_image::open(byte_span data) {
+    return impl::open_owned(byte_vector(data.begin(), data.end()));
+}
+
 result_t<std::unique_ptr<floppy_image>> floppy_image::open(const std::filesystem::path& path) {
-    auto file = file_input_stream::open(path);
-    if (!file) {
-        return crate::make_unexpected(file.error());
-    }
-
-    auto size = file->size();
-    if (!size) {
-        return crate::make_unexpected(size.error());
-    }
-
-    byte_vector data(*size);
-    auto read_result = file->read(data);
-    if (!read_result) {
-        return crate::make_unexpected(read_result.error());
-    }
-
-    return open(data);
+    return impl::open_owned(detail::read_file(path));
 }
 
 result_t<std::unique_ptr<floppy_image>> floppy_image::open(std::istream& stream) {
-    auto data = read_stream(stream);
-    if (!data) return crate::make_unexpected(data.error());
-    return open(*data);
+    return impl::open_owned(read_stream(stream));
 }
 
 const std::vector<file_entry>& floppy_image::files() const {
-    return impl_->files;
+    return pimpl_->files;
 }
 
 result_t<byte_vector> floppy_image::extract(const file_entry& entry) {
-    if (entry.folder_index >= impl_->internal_entries.size()) {
+    if (entry.folder_index >= pimpl_->internal_entries.size()) {
         return crate::make_unexpected(error{error_code::FileNotInArchive});
     }
 
-    const auto& ie = impl_->internal_entries[entry.folder_index];
+    const auto& ie = pimpl_->internal_entries[entry.folder_index];
 
     // Empty file
     if (ie.size == 0) {
@@ -198,7 +188,7 @@ result_t<byte_vector> floppy_image::extract(const file_entry& entry) {
     }
 
     // Read cluster chain
-    auto chain = impl_->fat->chain(ie.first_cluster);
+    auto chain = pimpl_->fat->chain(ie.first_cluster);
     if (chain.empty()) {
         return crate::make_unexpected(error{error_code::CorruptData, "Empty cluster chain"});
     }
@@ -209,7 +199,7 @@ result_t<byte_vector> floppy_image::extract(const file_entry& entry) {
     u32 remaining = ie.size;
 
     for (u32 cluster : chain) {
-        auto cluster_data = impl_->read_cluster(cluster);
+        auto cluster_data = pimpl_->read_cluster(cluster);
         if (cluster_data.empty()) {
             return crate::make_unexpected(error{error_code::CorruptData, "Invalid cluster"});
         }

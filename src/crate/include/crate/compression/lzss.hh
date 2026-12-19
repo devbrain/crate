@@ -55,7 +55,6 @@ private:
     u8 match_remaining_ = 0;    // Bytes remaining to copy
 
     // For tracking if we've seen any input (to detect empty streams)
-    bool started_ = false;
 };
 
 // LZSS + Huffman decompressor for KWAJ format

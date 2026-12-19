@@ -34,15 +34,7 @@ public:
 private:
     void init_state();
 
-    // Streaming bit reader
-    bool try_peek_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    bool try_read_bits(const byte*& ptr, const byte* end, unsigned n, u32& out);
-    void remove_bits(unsigned n);
-
     void insert_old_dist(size_t distance);
-
-    // Streaming Huffman decode
-    bool try_decode_number(const byte*& ptr, const byte* end, const rar_decode_table& dec, unsigned& out);
 
     // State machine states
     enum class state : u8 {
@@ -95,9 +87,7 @@ private:
     };
 
     // Bit buffer for streaming
-    u64 bit_buffer_ = 0;
-    unsigned bits_left_ = 0;
-    size_t total_bits_consumed_ = 0;  // Total bits consumed from input stream
+    rar_bit_reader bits_;
 
     // State machine
     state state_ = state::READ_BLOCK_HEADER_ALIGN;
@@ -111,8 +101,6 @@ private:
     size_t max_win_size_ = 0;
     size_t max_win_mask_ = 0;
     size_t unp_ptr_ = 0;
-    size_t wr_ptr_ = 0;
-    bool first_win_done_ = false;
     bool tables_read_ = false;
 
     // Distance history
@@ -132,7 +120,6 @@ private:
     unsigned table_index_ = 0;
     unsigned table_size_ = 0;
     unsigned cur_length_ = 0;
-    unsigned repeat_count_ = 0;
 
     // Block header reading state
     u8 header_flags_ = 0;
@@ -142,7 +129,6 @@ private:
 
     // Symbol decoding state
     unsigned cur_symbol_ = 0;
-    unsigned cur_dist_slot_ = 0;
     unsigned cur_d_bits_ = 0;
     size_t cur_distance_ = 0;
     unsigned match_remaining_ = 0;

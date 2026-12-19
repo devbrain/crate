@@ -39,14 +39,7 @@ namespace crate {
             // Data is encoded as differences between adjacent values per channel
             static void apply_delta_filter(u8* data, size_t size, u8 channels);
 
-            // E8 filter: reverse x86 CALL instruction address transformation
-            // CALL instructions (E8 xx xx xx xx) have relative addresses
-            // converted to absolute during compression
-            static void apply_e8_filter(u8* data, size_t size, u64 file_pos);
-
-            // E8E9 filter: reverse x86 CALL/JMP instruction address transformation
-            // Both E8 (CALL) and E9 (JMP) instructions are processed
-            static void apply_e8e9_filter(u8* data, size_t size, u64 file_pos);
+            static void apply_x86_filter(u8* data, size_t size, u64 file_pos, bool include_jumps);
 
             // ARM filter: reverse ARM BL (Branch with Link) instruction transformation
             // ARM BL instructions are 4 bytes: EB xx xx xx (condition "always")
@@ -54,18 +47,5 @@ namespace crate {
             static void apply_arm_filter(u8* data, size_t size, u64 file_pos);
 
             std::vector <rar_filter> filters_;
-    };
-
-    // RAR3/4 VM filter types (for reference, not fully implemented)
-    // These use a virtual machine for complex transformations
-    enum class rar3_filter_type : u8 {
-        VMSF_NONE = 0,
-        VMSF_E8 = 1,
-        VMSF_E8E9 = 2,
-        VMSF_ITANIUM = 3,
-        VMSF_RGB = 4,
-        VMSF_AUDIO = 5,
-        VMSF_DELTA = 6,
-        VMSF_UPCASE = 7,
     };
 } // namespace crate

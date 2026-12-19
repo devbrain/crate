@@ -4,103 +4,12 @@
 #include <crate/core/system.hh>
 #include <crate/test_config.hh>
 #include "test_streaming.hh"
+#include "fixture_io.hh"
 
 #include <filesystem>
 
 using namespace crate;
 using namespace crate::test;
-
-namespace {
-
-// Helper to decompress with chunked input
-template<typename Decompressor>
-byte_vector decompress_with_chunks(
-    Decompressor& dec,
-    byte_span compressed,
-    size_t chunk_size,
-    size_t expected_size
-) {
-    byte_vector output(expected_size + 1024);  // Extra space
-    size_t in_pos = 0;
-    size_t out_pos = 0;
-
-    while (true) {
-        size_t remaining = compressed.size() - in_pos;
-        size_t this_chunk = std::min(chunk_size, remaining);
-        bool is_last = (in_pos + this_chunk >= compressed.size());
-
-        byte_span in_chunk{compressed.data() + in_pos, this_chunk};
-        mutable_byte_span out_chunk{output.data() + out_pos, output.size() - out_pos};
-
-        auto result = dec.decompress_some(in_chunk, out_chunk, is_last);
-        if (!result) {
-            throw std::runtime_error(std::string("Decompression error: ") +
-                                   std::string(result.error().message()));
-        }
-
-        in_pos += result->bytes_read;
-        out_pos += result->bytes_written;
-
-        if (result->finished()) {
-            break;
-        }
-
-        // Detect stall
-        if (result->bytes_read == 0 && result->bytes_written == 0) {
-            if (is_last) {
-                throw std::runtime_error("Decompression stalled at end of input");
-            }
-        }
-    }
-
-    output.resize(out_pos);
-    return output;
-}
-
-// Helper to decompress with small output buffer
-template<typename Decompressor>
-byte_vector decompress_with_small_output(
-    Decompressor& dec,
-    byte_span compressed,
-    size_t output_buffer_size
-) {
-    byte_vector output;
-    byte_vector buffer(output_buffer_size);
-    size_t in_pos = 0;
-
-    while (true) {
-        size_t remaining = compressed.size() - in_pos;
-        bool is_last = (remaining == 0);
-
-        byte_span in_chunk{compressed.data() + in_pos, remaining};
-        mutable_byte_span out_chunk{buffer.data(), buffer.size()};
-
-        auto result = dec.decompress_some(in_chunk, out_chunk, is_last);
-        if (!result) {
-            throw std::runtime_error(std::string("Decompression error: ") +
-                                   std::string(result.error().message()));
-        }
-
-        in_pos += result->bytes_read;
-        if (result->bytes_written > 0) {
-            output.insert(output.end(), buffer.begin(),
-                         buffer.begin() + static_cast<std::ptrdiff_t>(result->bytes_written));
-        }
-
-        if (result->finished()) {
-            break;
-        }
-
-        // Detect stall
-        if (result->bytes_read == 0 && result->bytes_written == 0 && is_last) {
-            break;
-        }
-    }
-
-    return output;
-}
-
-} // namespace
 
 TEST_SUITE("Rar15Decompressor - Streaming") {
     TEST_CASE("Basic functionality") {
@@ -117,40 +26,7 @@ TEST_SUITE("Rar29Decompressor - Streaming") {
         dec.reset();  // Should not crash
     }
 
-    TEST_CASE("Streaming from RAR archive") {
-        auto path = ::test::rar_dir() / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
 
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        const auto& files = (*archive)->files();
-        REQUIRE(!files.empty());
-
-        // Extract each file and verify against expected size
-        size_t verified = 0;
-        for (const auto& file : files) {
-            auto expected = (*archive)->extract(file);
-            if (!expected || expected->empty()) {
-                continue;
-            }
-
-            CAPTURE(file.name);
-            CHECK(expected->size() == file.uncompressed_size);
-
-            // Verify via extract_stream produces identical output
-            auto stream = (*archive)->extract_stream(file);
-            REQUIRE(stream.has_value());
-            std::string from_stream((std::istreambuf_iterator<char>(**stream)),
-                                     std::istreambuf_iterator<char>());
-            CHECK(from_stream.size() == expected->size());
-            CHECK(std::equal(expected->begin(), expected->end(),
-                             reinterpret_cast<const u8*>(from_stream.data()),
-                             reinterpret_cast<const u8*>(from_stream.data()) + from_stream.size()));
-            ++verified;
-        }
-        CHECK(verified > 0);
-    }
 }
 
 TEST_SUITE("Rar5Decompressor - Streaming") {
@@ -174,131 +50,88 @@ TEST_SUITE("Rar5Decompressor - Streaming") {
     }
 }
 
-TEST_SUITE("RAR Decompressor - Integration Streaming Tests") {
-    TEST_CASE("RAR4 archive extraction verifies streaming works") {
-        auto path = ::test::rar_dir() / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
-
+TEST_CASE("RAR5 archive and complete-input RAR4 PPM stream agree with extraction") {
+    for (bool ppm : {false, true}) {
+        auto path = ::test::rar_dir() / (ppm ? "ppm_test.rar" : "unrar_test_01.rar");
+        CAPTURE(path);
         auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        // Extract all files - this exercises the streaming decompressor
-        int extracted = 0;
+        REQUIRE(archive);
+        CHECK((*archive)->version() == (ppm ? rar::V4 : rar::V5));
+        size_t verified = 0;
         for (const auto& file : (*archive)->files()) {
-            auto result = (*archive)->extract(file);
-            if (result.has_value()) {
-                CHECK(result->size() == file.uncompressed_size);
-                extracted++;
-            }
+            if (file.is_directory) continue;
+            CAPTURE(file.name);
+            auto expected = (*archive)->extract(file);
+            REQUIRE(expected);
+            CHECK(expected->size() == file.uncompressed_size);
+            auto stream = (*archive)->extract_stream(file);
+            REQUIRE(stream);
+            const std::string actual(std::istreambuf_iterator<char>(**stream), {});
+            CHECK(actual == std::string(expected->begin(), expected->end()));
+            if (ppm) CHECK(actual == "Testing 123\n");
+            ++verified;
         }
-        CHECK(extracted > 0);
+        CHECK(verified == (ppm ? 1 : 3));
     }
+}
 
-    TEST_CASE("RAR4 PPM extraction verifies streaming") {
-        auto path = ::test::rar_dir() / "ppm_test.rar";
-        REQUIRE(std::filesystem::exists(path));
+TEST_CASE("RAR 1.5 direct and extended literals followed by a short match") {
+    // Flags 0,0,10. Literal codes 0 and 10+0, length 0000 (2), distance 0 (2).
+    const byte_vector packed{0x20, 0x40, 0, 0};
+    const byte_vector expected{1, 2, 1, 2};
+    rar_15_decompressor decoder;
+    for (auto n : {4u, 1u, 2u}) {
+        decoder.reset();
+        CHECK(decompress_chunked(decoder, packed, n, n) == expected);
+    }
+}
 
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK((*archive)->version() == rar::V4);
-
-        for (const auto& file : (*archive)->files()) {
-            auto result = (*archive)->extract(file);
-            if (result.has_value()) {
-                CHECK(result->size() == file.uncompressed_size);
-            }
+TEST_CASE("RAR LZ tables and matches resume across input and output splits") {
+    for (bool v5 : {true, false}) {
+        auto path = ::test::rar_dir() / (v5 ? "solid_test.rar" : "unrar_test_31.rar");
+        CAPTURE(path);
+        auto data = ::test::read_file(path);
+        auto archive = rar_archive::open(data);
+        REQUIRE(archive);
+        REQUIRE_FALSE((*archive)->files().empty());
+        const auto& file = (*archive)->files().front();
+        auto expected = (*archive)->extract(file);
+        REQUIRE(expected);
+        auto packed = byte_span(data).subspan(file.folder_offset, file.compressed_size);
+        rar_29_decompressor old;
+        rar5_decompressor modern;
+        decompressor& decoder = v5 ? static_cast<decompressor&>(modern) : old;
+        for (size_t n : {1u, 3u, 11u, 257u}) {
+            CAPTURE(n);
+            decoder.reset();
+            auto actual = decompress_chunked(decoder, packed, n, v5 ? 1 : 127);
+            REQUIRE(actual.size() == expected->size());
+            CHECK(actual == *expected);
         }
     }
 }
 
-TEST_SUITE("RAR Streaming - Chunked Input Tests") {
-    // These tests verify that the streaming implementation correctly handles
-    // input being provided in small chunks, as would happen with network streams
-    // or memory-constrained environments.
-
-    TEST_CASE("Old RAR format synthetic streaming test") {
-        // Create a synthetic old RAR archive with stored data
-        // This tests that the rar_15_decompressor handles streaming correctly
-
-        std::string test_content = "Hello, streaming test for old RAR format!";
-        std::string test_filename = "test.txt";
-
-        byte_vector archive_data;
-
-        // Signature "RE~^"
-        archive_data.push_back(0x52);
-        archive_data.push_back(0x45);
-        archive_data.push_back(0x7E);
-        archive_data.push_back(0x5E);
-
-        // Archive header length
-        archive_data.push_back(0x03);
-        archive_data.push_back(0x00);
-
-        // Archive flags
-        archive_data.push_back(0x00);
-
-        // File entry
-        u32 cmp_size = static_cast<u32>(test_content.size());
-        archive_data.push_back(cmp_size & 0xFF);
-        archive_data.push_back((cmp_size >> 8) & 0xFF);
-        archive_data.push_back((cmp_size >> 16) & 0xFF);
-        archive_data.push_back(static_cast<u8>((cmp_size >> 24) & 0xFF));
-
-        // original_size
-        archive_data.push_back(cmp_size & 0xFF);
-        archive_data.push_back((cmp_size >> 8) & 0xFF);
-        archive_data.push_back((cmp_size >> 16) & 0xFF);
-        archive_data.push_back(static_cast<u8>((cmp_size >> 24) & 0xFF));
-
-        // checksum
-        archive_data.push_back(0x00);
-        archive_data.push_back(0x00);
-
-        // member_hdr_len
-        u16 hdr_len = static_cast<u16>(4 + 2 + 1 + 1 + test_filename.size());
-        archive_data.push_back(static_cast<u8>(hdr_len & 0xFF));
-        archive_data.push_back(static_cast<u8>((hdr_len >> 8) & 0xFF));
-
-        // datetime
-        archive_data.push_back(0x00);
-        archive_data.push_back(0x00);
-        archive_data.push_back(0x21);
-        archive_data.push_back(0x00);
-
-        // attributes
-        archive_data.push_back(0x00);
-        archive_data.push_back(0x00);
-
-        // filename_len
-        archive_data.push_back(static_cast<u8>(test_filename.size()));
-
-        // method (0x30 = STORE)
-        archive_data.push_back(0x30);
-
-        // filename
-        for (char c : test_filename) {
-            archive_data.push_back(static_cast<u8>(c));
+TEST_CASE("RAR5 partial final byte and next block retain the same tables") {
+    auto data = ::test::read_file(::test::rar_dir() / "solid_test.rar");
+    auto archive = rar_archive::open(data);
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    REQUIRE(files.size() == 3);
+    byte_vector packed;
+    for (const auto& file : files) {
+        auto block = byte_span(data).subspan(file.folder_offset, file.compressed_size);
+        auto start = packed.size();
+        packed.insert(packed.end(), block.begin(), block.end());
+        if (file.folder_index != 2) {
+            packed[start] ^= 0x40; // Clear the final-block flag and adjust its checksum.
+            packed[start + 1] ^= 0x40;
         }
-
-        // data
-        for (char c : test_content) {
-            archive_data.push_back(static_cast<u8>(c));
-        }
-
-        // Parse and extract
-        auto archive = rar_archive::open(archive_data);
-        REQUIRE(archive.has_value());
-        CHECK((*archive)->version() == rar::OLD);
-
-        REQUIRE((*archive)->files().size() == 1);
-        const auto& file = (*archive)->files()[0];
-
-        auto result = (*archive)->extract(file);
-        REQUIRE(result.has_value());
-
-        std::string extracted(result->begin(), result->end());
-        CHECK(extracted == test_content);
+    }
+    for (size_t n : {1u, 5u, 32u, 42u}) {
+        CAPTURE(n);
+        rar5_decompressor decoder;
+        auto actual = decompress_chunked(decoder, packed, n, 2);
+        CHECK(std::string(actual.begin(), actual.end()) == "This is file 1\nThis is file 2\nThis is file 3\n");
     }
 }
 
@@ -350,5 +183,43 @@ TEST_CASE("RAR 5 waits for real header bytes before applying block padding") {
         const auto cut = decoder.decompress_some(prefix, output, true);
         REQUIRE_FALSE(cut.has_value());
         CHECK(cut.error().code() == error_code::InputBufferUnderflow);
+    }
+}
+
+TEST_CASE("RAR strict and padded lookahead preserve consumed bits and reset") {
+    const byte_vector bytes{0x80, 0xab};
+    const auto* ptr = bytes.data();
+    auto* end = ptr + bytes.size();
+    rar_bit_reader bits;
+    u32 value = 0;
+    CHECK_FALSE(bits.read(ptr, ptr + 1, 12, value));
+    CHECK(bits.consumed() == 0);
+    CHECK(bits.buffered() == 8);
+    bits.limit_block(1);
+    REQUIRE(bits.peek(ptr, end, 12, value));
+    CHECK(value == 0x800);
+    CHECK(ptr == bytes.data() + 1);
+    bits.discard(8);
+    REQUIRE(bits.header_byte(ptr, end, value));
+    CHECK(value == 0xab);
+    CHECK(bits.consumed() == 16);
+    bits.reset();
+    CHECK(bits.consumed() == 0);
+    bits.set_final(true);
+    CHECK_FALSE(bits.peek_real(ptr, end, 1, value));
+    CHECK(bits.read(ptr, end, 1, value));
+    CHECK(value == 0);
+    CHECK(bits.consumed() == 1);
+}
+
+TEST_CASE("RAR5 x86 filter policy at nonzero position skips operands and partial addresses") {
+    for (auto type : {rar_filter_type::E8, rar_filter_type::E8E9}) {
+        byte_vector bytes{0xe8, 0xe9, 0, 0, 0, 0xe9, 35, 0, 0, 0, 0xe8, 1};
+        rar5_filter_processor p;
+        p.add_filter({type, 10, bytes.size(), 0});
+        REQUIRE(p.apply_filters(bytes.data(), bytes.size(), 10));
+        CHECK(bytes[1] == 0xe9 - 15);
+        CHECK(bytes[6] == (type == rar_filter_type::E8 ? 35 : 15));
+        CHECK(bytes.back() == 1);
     }
 }

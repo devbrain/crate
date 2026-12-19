@@ -1,3 +1,4 @@
+#include "fixture_io.hh"
 #include <doctest/doctest.h>
 #include <crate/compression/lzx.hh>
 #include <crate/compression/quantum.hh>
@@ -6,8 +7,8 @@
 #include <crate/test_config.hh>
 #include "test_streaming.hh"
 
+#include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <cstring>
 #include <vector>
 
@@ -53,17 +54,6 @@ struct cab_folder_payload {
     std::vector<cab_data_block> blocks;
     size_t total_uncompressed_size = 0;
 };
-
-byte_vector read_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    return byte_vector(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
-}
 
 bool skip_cab_string(byte_span data, size_t& offset) {
     while (offset < data.size() && data[offset] != 0) {
@@ -233,7 +223,7 @@ unsigned cab_quantum_window_bits(u16 comp_type) {
 TEST_SUITE("LzxDecompressor - CAB Streaming") {
     TEST_CASE("LZX bounded streaming from CAB fixture") {
         auto path = ::test::mspack_test_dir() / "mszip_lzx_qtm.cab";
-        auto cab_data = read_file(path);
+        auto cab_data = ::test::read_file(path);
         REQUIRE_MESSAGE(!cab_data.empty(), "Missing CAB fixture: " << path);
 
         cab_header header{};
@@ -314,7 +304,7 @@ TEST_SUITE("LzxDecompressor - CAB Streaming") {
 TEST_SUITE("QuantumDecompressor - CAB Streaming") {
     TEST_CASE("Quantum bounded streaming from CAB fixture") {
         auto path = ::test::mspack_test_dir() / "mszip_lzx_qtm.cab";
-        auto cab_data = read_file(path);
+        auto cab_data = ::test::read_file(path);
         REQUIRE_MESSAGE(!cab_data.empty(), "Missing CAB fixture: " << path);
 
         cab_header header{};
@@ -419,4 +409,56 @@ TEST_CASE("Raw LZX blocks keep byte order, odd padding and frame boundaries") {
     for (size_t i = 0; i < frame.size(); ++i) REQUIRE(frame[i] == 'a' + (i % 3));
     decoder.set_expected_output_size(2);
     CHECK(decompress_chunked(decoder, second, 1, 1) == byte_vector{'d','e'});
+    decoder.reset_at_interval();
+    decoder.set_expected_output_size(3);
+    auto translated = raw(3, true, 'g');
+    // E8 flag followed by a 32-bit size. The original zero header bit
+    // becomes the last bit of that size.
+    translated.insert(translated.begin(), {0, 0x80, 4, 0});
+    CHECK(decompress_chunked(decoder, translated, 1, 1) == byte_vector{'g','h','i'});
+    decoder.reset();
+    CHECK_FALSE(decoder.decompress_some({}, {}, false));
+    decoder.set_expected_output_size(3);
+    CHECK(decompress_chunked(decoder, raw(3, true, 'j'), 1, 1) == byte_vector{'j','k','l'});
+}
+
+TEST_CASE("LZX short and extended matches share new and repeated offsets") {
+    // Verbatim block in little-endian 16-bit words, MSB first.
+    byte_vector input;
+    u32 word = 0;
+    unsigned bits = 0;
+    auto put = [&](u32 value, unsigned width) {
+        while (width) {
+            word = (word << 1) | ((value >> --width) & 1);
+            if (++bits == 16) {
+                input.push_back(static_cast<byte>(word));
+                input.push_back(static_cast<byte>(word >> 8));
+                word = bits = 0;
+            }
+        }
+    };
+    const std::string expected = "ABCDCDCD" "DCDDCDDCD" "CDCDCDCDC";
+    put(0, 1);
+    put(1, 3);
+    put(static_cast<u32>(expected.size()), 24);
+
+    // Each pretree has two one-bit codes for zero and the requested length.
+    auto tree = [&](unsigned count, unsigned length, std::initializer_list<unsigned> symbols) {
+        for (unsigned i = 0; i < 20; ++i) put(i == 0 || i == 17 - length, 4);
+        for (unsigned i = 0; i < count; ++i) {
+            put(std::find(symbols.begin(), symbols.end(), i) != symbols.end(), 1);
+        }
+    };
+    tree(256, 3, {'A', 'B', 'C', 'D'});
+    tree(240, 3, {0, 15, 32, 39});
+    tree(249, 1, {0, 1});
+    for (u32 literal = 0; literal < 4; ++literal) put(literal, 3);
+    put(6, 3); put(0, 1);             // Length 2, new offset 2
+    put(4, 3);                        // Length 2, repeat R0
+    put(7, 3); put(0, 1); put(1, 1);  // Length 9, new offset 3
+    put(5, 3); put(0, 1);             // Length 9, repeat R1
+    if (bits) put(0, 16 - bits);
+
+    lzx_decompressor decoder(15);
+    check_splits(decoder, input, byte_vector(expected.begin(), expected.end()));
 }

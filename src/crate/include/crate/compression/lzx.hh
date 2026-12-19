@@ -123,6 +123,7 @@ private:
     };
 
     void init_state();
+    void reset_block();
     static unsigned calculate_position_slots(unsigned window_bits);
 
     template<size_t N, unsigned TableBits = HUFFMAN_TABLE_BITS>
@@ -151,7 +152,6 @@ private:
 
     // CAB-specific header state
     bool cab_header_read_ = false;
-    u32 e8_filesize_ = 0;
 
     u8 block_type_ = 0;
     size_t block_size_ = 0;

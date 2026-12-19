@@ -31,78 +31,59 @@ decompressing_streambuf::decompressing_streambuf(decompressing_streambuf&&) noex
 decompressing_streambuf& decompressing_streambuf::operator=(decompressing_streambuf&&) noexcept = default;
 
 bool decompressing_streambuf::fill_input_buffer() {
-    if (source_exhausted_) {
-        return input_size_ > input_pos_;  // Still have buffered data
-    }
-
-    // Move any remaining data to the beginning
-    if (input_pos_ > 0 && input_size_ > input_pos_) {
-        size_t remaining = input_size_ - input_pos_;
-        std::memmove(input_buffer_.data(), input_buffer_.data() + input_pos_, remaining);
-        input_size_ = remaining;
-        input_pos_ = 0;
-    } else {
-        input_size_ = 0;
-        input_pos_ = 0;
-    }
-
-    // Read more data from source
-    size_t space = input_buffer_.size() - input_size_;
-    if (space > 0) {
-        source_->read(reinterpret_cast<char*>(input_buffer_.data() + input_size_), 
-                      static_cast<std::streamsize>(space));
-        auto read_count = source_->gcount();
-        input_size_ += static_cast<size_t>(read_count);
-
-        if (source_->eof() || read_count == 0) {
-            source_exhausted_ = true;
+    if (source_exhausted_) return false;
+    if (input_pos_) {
+        input_size_ -= input_pos_;
+        if (input_size_) {
+            std::memmove(input_buffer_.data(), input_buffer_.data() + input_pos_, input_size_);
         }
+        input_pos_ = 0;
     }
 
-    return input_size_ > input_pos_;
+    const size_t space = input_buffer_.size() - input_size_;
+    if (!space) return false;
+    source_->read(reinterpret_cast<char*>(input_buffer_.data() + input_size_),
+                  static_cast<std::streamsize>(space));
+    if (source_->bad() || (source_->fail() && !source_->eof())) {
+        has_error_ = true;
+        last_error_ = error{error_code::ReadError};
+        return false;
+    }
+    input_size_ += static_cast<size_t>(source_->gcount());
+    source_exhausted_ = source_->eof();
+    return source_->gcount() > 0 || source_exhausted_;
 }
 
 bool decompressing_streambuf::decompress_to_output() {
-    if (decompression_finished_) {
-        return false;
-    }
+    while (!decompression_finished_ && !has_error_) {
+        if (input_pos_ == input_size_ && !source_exhausted_) {
+            fill_input_buffer();
+            if (has_error_) return false;
+        }
 
-    // Fill input buffer if needed
-    if (input_pos_ >= input_size_) {
-        if (!fill_input_buffer()) {
-            // No more input
-            if (!source_exhausted_) {
-                return false;  // Need more input
-            }
+        auto input = byte_span(input_buffer_).subspan(input_pos_, input_size_ - input_pos_);
+        auto result = decompressor_->decompress_some(input, output_buffer_, source_exhausted_);
+        if (!result) {
+            has_error_ = true;
+            last_error_ = result.error();
+            return false;
+        }
+        input_pos_ += result->bytes_read;
+        decompression_finished_ = result->finished();
+        if (result->bytes_written) {
+            char* base = reinterpret_cast<char*>(output_buffer_.data());
+            setg(base, base, base + result->bytes_written);
+            return true;
+        }
+        if (decompression_finished_) break;
+        // Header-only steps can consume several chunks before producing a byte.
+        if (result->status == decode_status::needs_more_input && fill_input_buffer()) continue;
+        if (!result->progressed() && !has_error_) {
+            has_error_ = true;
+            last_error_ = error{error_code::CorruptData, "Decompression stalled"};
         }
     }
-
-    // Prepare input/output spans (byte_vector uses byte = uint8_t)
-    byte_span input{input_buffer_.data() + input_pos_, input_size_ - input_pos_};
-    mutable_byte_span output{output_buffer_.data(), output_buffer_.size()};
-
-    // Decompress
-    auto result = decompressor_->decompress_some(input, output, source_exhausted_);
-    if (!result) {
-        has_error_ = true;
-        last_error_ = result.error();
-        return false;
-    }
-
-    // Update positions
-    input_pos_ += result->bytes_read;
-
-    // Set up get area with decompressed data
-    if (result->bytes_written > 0) {
-        char* base = reinterpret_cast<char*>(output_buffer_.data());
-        setg(base, base, base + result->bytes_written);
-    }
-
-    if (result->finished()) {
-        decompression_finished_ = true;
-    }
-
-    return result->bytes_written > 0;
+    return false;
 }
 
 decompressing_streambuf::int_type decompressing_streambuf::underflow() {
@@ -140,14 +121,14 @@ idecompressing_stream::idecompressing_stream(
 idecompressing_stream::~idecompressing_stream() = default;
 
 idecompressing_stream::idecompressing_stream(idecompressing_stream&& other) noexcept
-    : std::istream(std::move(other)),
+    : std::istream(std::move(static_cast<std::istream&>(other))),
       buf_(std::move(other.buf_)) {
     set_rdbuf(buf_.get());
 }
 
 idecompressing_stream& idecompressing_stream::operator=(idecompressing_stream&& other) noexcept {
     if (this != &other) {
-        std::istream::operator=(std::move(other));
+        std::istream::operator=(std::move(static_cast<std::istream&>(other)));
         buf_ = std::move(other.buf_);
         set_rdbuf(buf_.get());
     }

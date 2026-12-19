@@ -1,10 +1,10 @@
 #include <crate/formats/libarchive_archive.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/core/lru_cache.hh>
 #include <crate/core/path.hh>
 #include <archive.h>
 #include <archive_entry.h>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 // Use explicit struct keyword to avoid conflict with crate::archive class
@@ -110,14 +110,6 @@ struct libarchive_archive::impl {
     std::vector<file_entry> files_;
     std::string format_name_;
 
-    // Store entry metadata for extraction
-    struct entry_info {
-        std::string pathname;
-        i64 size;
-        i64 offset;  // Offset in original data where entry starts (for re-reading)
-    };
-    std::vector<entry_info> entries_;
-
     // Cache for extracted files to reduce O(N²) overhead when extracting multiple files
     // Cache up to 16 recently extracted files (total ~64MB max assuming average 4MB files)
     mutable lru_cache<u32, byte_vector> extraction_cache{16};
@@ -181,31 +173,11 @@ libarchive_archive::libarchive_archive()
 libarchive_archive::~libarchive_archive() = default;
 
 result_t<std::unique_ptr<libarchive_archive>> libarchive_archive::open(byte_span data) {
-    auto archive = std::unique_ptr<libarchive_archive>(new libarchive_archive());
-    archive->pimpl_->data_.assign(data.begin(), data.end());
-
-    auto result = archive->parse();
-    if (!result) {
-        return crate::make_unexpected(result.error());
-    }
-
-    return archive;
+    return archive_loader::open<libarchive_archive>(byte_vector(data.begin(), data.end()));
 }
 
 result_t<std::unique_ptr<libarchive_archive>> libarchive_archive::open(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return crate::make_unexpected(error{error_code::FileNotFound, "Cannot open file"});
-    }
-
-    file.seekg(0, std::ios::end);
-    auto size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    byte_vector data(static_cast<size_t>(size));
-    file.read(reinterpret_cast<char*>(data.data()), size);
-
-    return open(data);
+    return archive_loader::open<libarchive_archive>(detail::read_file(path));
 }
 
 result_t<std::unique_ptr<libarchive_archive>> libarchive_archive::open(std::istream& stream) {
@@ -255,14 +227,8 @@ void_result_t libarchive_archive::parse() {
         fe.datetime = unix_to_dos_datetime(archive_entry_mtime(entry));
 
         // Store entry index for extraction
-        fe.folder_index = static_cast<u32>(pimpl_->entries_.size());
+        fe.folder_index = static_cast<u32>(pimpl_->files_.size());
 
-        impl::entry_info ei;
-        ei.pathname = pathname ? pathname : "";
-        ei.size = archive_entry_size(entry);
-        ei.offset = 0;  // Will need to re-scan for extraction
-
-        pimpl_->entries_.push_back(std::move(ei));
         pimpl_->files_.push_back(std::move(fe));
 
         // Skip the data for now (we'll read it during extraction)
@@ -273,17 +239,15 @@ void_result_t libarchive_archive::parse() {
 }
 
 result_t<byte_vector> libarchive_archive::extract(const file_entry& entry) {
-    if (entry.folder_index >= pimpl_->entries_.size()) {
+    if (entry.folder_index >= pimpl_->files_.size()) {
         return crate::make_unexpected(error{error_code::InvalidParameter, "Invalid entry index"});
     }
 
-    // Check cache first to avoid O(N²) overhead when extracting multiple files
-    if (auto cached = pimpl_->extraction_cache.get(entry.folder_index)) {
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, (*cached)->size(), (*cached)->size());
-        }
-        return **cached;
-    }
+    auto complete = [&](byte_vector data) {
+        if (byte_progress_cb_) byte_progress_cb_(entry, data.size(), data.size());
+        return data;
+    };
+    if (auto* cached = pimpl_->extraction_cache.get(entry.folder_index)) return complete(*cached);
 
     // Re-open archive and seek to the entry
     auto reader = pimpl_->open_reader();
@@ -297,9 +261,9 @@ result_t<byte_vector> libarchive_archive::extract(const file_entry& entry) {
         if (idx == entry.folder_index) {
             // Found the entry, read its data
             i64 size = archive_entry_size(ae);
-            if (size < 0) {
+            byte_vector output;
+            if (size < 0 || !archive_entry_size_is_set(ae)) {
                 // Unknown size, read in chunks with size limit
-                byte_vector output;
                 byte buffer[65536];
                 la_ssize_t bytes_read;
                 while ((bytes_read = archive_read_data(h->archive, buffer, sizeof(buffer))) > 0) {
@@ -313,12 +277,6 @@ result_t<byte_vector> libarchive_archive::extract(const file_entry& entry) {
                 if (bytes_read < 0) {
                     return crate::make_unexpected(error{error_code::CorruptData, "Failed to read entry data"});
                 }
-                if (byte_progress_cb_) {
-                    byte_progress_cb_(entry, output.size(), output.size());
-                }
-                // Cache the result for future extractions
-                pimpl_->extraction_cache.put(entry.folder_index, output);
-                return output;
             } else {
                 // Guard against zip bombs - reject unreasonably large allocations
                 if (static_cast<size_t>(size) > MAX_EXTRACTION_SIZE) {
@@ -326,7 +284,7 @@ result_t<byte_vector> libarchive_archive::extract(const file_entry& entry) {
                         "Uncompressed size exceeds maximum allowed (" + std::to_string(size) + " bytes)"});
                 }
 
-                byte_vector output(static_cast<size_t>(size));
+                output.resize(static_cast<size_t>(size));
                 la_ssize_t bytes_read = archive_read_data(h->archive, output.data(), output.size());
 
                 if (bytes_read < 0) {
@@ -335,13 +293,9 @@ result_t<byte_vector> libarchive_archive::extract(const file_entry& entry) {
                 if (static_cast<size_t>(bytes_read) != output.size()) {
                     output.resize(static_cast<size_t>(bytes_read));
                 }
-                if (byte_progress_cb_) {
-                    byte_progress_cb_(entry, output.size(), output.size());
-                }
-                // Cache the result for future extractions
-                pimpl_->extraction_cache.put(entry.folder_index, output);
-                return output;
             }
+            pimpl_->extraction_cache.put(entry.folder_index, output);
+            return complete(std::move(output));
         }
         archive_read_data_skip(h->archive);
         ++idx;

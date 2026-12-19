@@ -2,7 +2,7 @@
 
 #include <crate/core/types.hh>
 #include <crate/core/error.hh>
-#include <crate/core/bitstream.hh>
+#include <crate/core/bit_reader.hh>
 #include <array>
 #include <algorithm>
 
@@ -131,15 +131,6 @@ namespace crate {
             }
 
         public:
-            template<bit_order Order>
-            result_t<u16> decode(bitstream_reader<Order>& reader) {
-                u16 symbol = 0;
-                const auto result = try_decode<Order == bit_order::MSB>(reader, symbol);
-                if (!result) return crate::make_unexpected(result.error());
-                if (!*result) return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                return symbol;
-            }
-
             template<class Reader>
             result_t<bool> try_decode_lsb(Reader& reader, u16& out) {
                 return try_decode<false>(reader, out);

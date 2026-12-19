@@ -1,4 +1,5 @@
 #include <crate/compression/ace_lz.hh>
+#include <crate/core/decode_cursor.hh>
 #include <algorithm>
 
 namespace crate {
@@ -173,45 +174,15 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             "Expected size required for bounded decompression"
         });
     }
-
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    // Limit output to expected size
-    size_t remaining = expected_output_size() - total_output_written();
-    if (static_cast<size_t>(out_end - out_ptr) > remaining) {
-        out_end = out_ptr + remaining;
-    }
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
-    auto finalize = [&](decode_status status) -> stream_result {
-        size_t written = bytes_written();
-        advance_output(written);
-
-        if (state_ == state::DONE || total_output_written() >= expected_output_size()) {
-            state_ = state::DONE;
-            return stream_result::done(bytes_read(), written);
-        }
-
-        if (status == decode_status::needs_more_input) {
-            return stream_result::need_input(bytes_read(), written);
-        }
-        if (status == decode_status::needs_more_output) {
-            return stream_result::need_output(bytes_read(), written);
-        }
-
-        return stream_result::done(bytes_read(), written);
+    detail::decode_cursor io(input, output.first(output_limit(output.size())));
+    auto finalize = [&](decode_status status) {
+        auto result = account_output(io.bytes_read(), io.bytes_written(), status);
+        if (result.finished()) state_ = state::DONE;
+        return result;
     };
 
     auto output_byte = [&](u8 b) {
-        *out_ptr++ = b;
+        *io.out++ = b;
         window_.push_back(b);
         if (window_.size() > dic_size_) {
             window_.erase(window_.begin());
@@ -220,7 +191,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
     while (state_ != state::DONE) {
         // Check if we've written enough
-        if (total_output_written() + bytes_written() >= expected_output_size()) {
+        if (total_output_written() + io.bytes_written() >= expected_output_size()) {
             state_ = state::DONE;
             break;
         }
@@ -229,7 +200,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_TREE_HEADER: {
                 // Both trees have a 9/4/4-bit header. Consume it atomically.
                 u32 header = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 17, header)) goto short_input;
+                if (!reader_.try_read_bits(io.in, io.in_end, 17, header)) goto short_input;
                 const int limit = length_tree_ ? NUMLENCODES : NUMMAINCODES;
                 tree_num_widths_ = std::min(static_cast<int>(header >> 8), limit) + 1;
                 tree_lower_width_ = static_cast<int>((header >> 4) & 15);
@@ -242,7 +213,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_WIDTH_WIDTHS: {
                 while (tree_width_widths_.size() <= static_cast<size_t>(tree_upper_width_)) {
                     u32 width = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, WIDTHWIDTHBITS, width)) goto short_input;
+                    if (!reader_.try_read_bits(io.in, io.in_end, WIDTHWIDTHBITS, width)) goto short_input;
                     tree_width_widths_.push_back(static_cast<u8>(width));
                 }
                 auto r = build_huffman_tree(tree_width_widths_, MAXWIDTHWIDTH, width_tree_);
@@ -256,7 +227,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
                 // The run symbol was already consumed, even if its operand
                 // starts in the next input word.
                 u32 extra = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 4, extra)) goto short_input;
+                if (!reader_.try_read_bits(io.in, io.in_end, 4, extra)) goto short_input;
                 const auto left = static_cast<size_t>(tree_num_widths_) - tree_widths_.size();
                 tree_widths_.insert(tree_widths_.end(), std::min<size_t>(extra + 4, left), 0);
                 state_ = state::READ_TREE_WIDTHS;
@@ -266,7 +237,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_TREE_WIDTHS: {
                 if (tree_widths_.size() < static_cast<size_t>(tree_num_widths_)) {
                     u16 symbol = 0;
-                    if (!try_read_huffman_symbol(in_ptr, in_end, width_tree_, symbol)) goto short_input;
+                    if (!try_read_huffman_symbol(io.in, io.in_end, width_tree_, symbol)) goto short_input;
                     if (symbol < tree_upper_width_) tree_widths_.push_back(static_cast<u8>(symbol));
                     else state_ = state::READ_ZERO_RUN;
                     break;
@@ -288,7 +259,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_SYMS_COUNT: {
                 u32 count = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 15, count)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 15, count)) {
                     goto short_input;
                 }
                 syms_to_read_ = static_cast<int>(count);
@@ -304,7 +275,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
                 }
 
                 u16 symbol = 0;
-                if (!try_read_huffman_symbol(in_ptr, in_end, main_tree_, symbol)) {
+                if (!try_read_huffman_symbol(io.in, io.in_end, main_tree_, symbol)) {
                     goto short_input;
                 }
                 syms_to_read_--;
@@ -329,7 +300,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             }
 
             case state::OUTPUT_LITERAL: {
-                if (out_ptr >= out_end) {
+                if (io.out >= io.out_end) {
                     return finalize(decode_status::needs_more_output);
                 }
                 output_byte(static_cast<u8>(current_symbol_));
@@ -339,7 +310,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_LEN_SYMBOL_HIST: {
                 u16 len_sym = 0;
-                if (!try_read_huffman_symbol(in_ptr, in_end, len_tree_, len_sym)) {
+                if (!try_read_huffman_symbol(io.in, io.in_end, len_tree_, len_sym)) {
                     goto short_input;
                 }
 
@@ -372,7 +343,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
                     dist_val = static_cast<u32>(dist_bits);
                 } else {
                     u32 extra = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, static_cast<unsigned>(dist_bits - 1), extra)) {
+                    if (!reader_.try_read_bits(io.in, io.in_end, static_cast<unsigned>(dist_bits - 1), extra)) {
                         goto short_input;
                     }
                     dist_val = extra + (1u << (dist_bits - 1));
@@ -391,7 +362,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_LEN_SYMBOL_NEW: {
                 u16 len_sym = 0;
-                if (!try_read_huffman_symbol(in_ptr, in_end, len_tree_, len_sym)) {
+                if (!try_read_huffman_symbol(io.in, io.in_end, len_tree_, len_sym)) {
                     goto short_input;
                 }
 
@@ -411,7 +382,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::COPY_MATCH: {
                 while (copy_pos_ < copy_len_) {
-                    if (out_ptr >= out_end) {
+                    if (io.out >= io.out_end) {
                         return finalize(decode_status::needs_more_output);
                     }
 
@@ -432,7 +403,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_MODE_TYPE: {
                 u32 mode = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 8, mode)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 8, mode)) {
                     goto short_input;
                 }
                 if (mode == 1) {
@@ -447,7 +418,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_MODE_DELTA: {
                 u32 delta = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 25, delta)) goto short_input;
+                if (!reader_.try_read_bits(io.in, io.in_end, 25, delta)) goto short_input;
                 // Ignore mode info, continue with LZ77
                 state_ = state::READ_MAIN_SYMBOL;
                 break;
@@ -455,7 +426,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_MODE_EXE: {
                 u32 exe_mode = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 8, exe_mode)) {
+                if (!reader_.try_read_bits(io.in, io.in_end, 8, exe_mode)) {
                     goto short_input;
                 }
                 // Ignore mode info, continue with LZ77

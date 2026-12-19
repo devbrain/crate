@@ -1,29 +1,14 @@
+#include "fixture_io.hh"
 #include <doctest/doctest.h>
 #include <crate/compression/explode.hh>
 #include <crate/core/system.hh>
 #include <crate/test_config.hh>
 #include "test_streaming.hh"
-#include <filesystem>
-#include <fstream>
+#include <memory>
 #include <vector>
 
 using namespace crate;
 using namespace crate::test;
-
-namespace {
-
-std::vector<u8> read_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    return std::vector<u8>(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
-}
-
-} // anonymous namespace
 
 TEST_SUITE("ExplodeDecompressor") {
     TEST_CASE("Basic functionality") {
@@ -32,8 +17,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("Decompress small file") {
-        auto compressed = read_file(::test::pkware_dir() / "small.imploded");
-        auto expected = read_file(::test::pkware_dir() / "small.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "small.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "small.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -50,8 +35,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("Decompress medium file") {
-        auto compressed = read_file(::test::pkware_dir() / "medium.imploded");
-        auto expected = read_file(::test::pkware_dir() / "medium.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "medium.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "medium.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -68,8 +53,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("Decompress large file") {
-        auto compressed = read_file(::test::pkware_dir() / "large.imploded");
-        auto expected = read_file(::test::pkware_dir() / "large.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "large.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "large.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -86,8 +71,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("Decompress binary file") {
-        auto compressed = read_file(::test::pkware_dir() / "binary.imploded");
-        auto expected = read_file(::test::pkware_dir() / "binary.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "binary.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "binary.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -104,8 +89,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("Decompress file without explicit end marker") {
-        auto compressed = read_file(::test::pkware_dir() / "no-explicit-end.imploded");
-        auto expected = read_file(::test::pkware_dir() / "no-explicit-end.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "no-explicit-end.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "no-explicit-end.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -122,8 +107,8 @@ TEST_SUITE("ExplodeDecompressor") {
     }
 
     TEST_CASE("decompress_stream helper") {
-        auto compressed = read_file(::test::pkware_dir() / "small.imploded");
-        auto expected = read_file(::test::pkware_dir() / "small.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "small.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "small.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -170,8 +155,8 @@ TEST_SUITE("ExplodeDecompressor") {
 
 TEST_SUITE("ExplodeStreaming") {
     TEST_CASE("Streaming small file") {
-        auto compressed = read_file(::test::pkware_dir() / "small.imploded");
-        auto expected = read_file(::test::pkware_dir() / "small.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "small.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "small.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -188,8 +173,8 @@ TEST_SUITE("ExplodeStreaming") {
     }
 
     TEST_CASE("Streaming implicit end") {
-        auto compressed = read_file(::test::pkware_dir() / "no-explicit-end.imploded");
-        auto expected = read_file(::test::pkware_dir() / "no-explicit-end.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "no-explicit-end.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "no-explicit-end.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -205,8 +190,8 @@ TEST_SUITE("ExplodeStreaming") {
     }
 
     TEST_CASE("Streaming medium file") {
-        auto compressed = read_file(::test::pkware_dir() / "medium.imploded");
-        auto expected = read_file(::test::pkware_dir() / "medium.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "medium.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "medium.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());
@@ -223,8 +208,8 @@ TEST_SUITE("ExplodeStreaming") {
     }
 
     TEST_CASE("Streaming large file") {
-        auto compressed = read_file(::test::pkware_dir() / "large.imploded");
-        auto expected = read_file(::test::pkware_dir() / "large.decomp");
+        auto compressed = ::test::read_file(::test::pkware_dir() / "large.imploded");
+        auto expected = ::test::read_file(::test::pkware_dir() / "large.decomp");
 
         REQUIRE(!compressed.empty());
         REQUIRE(!expected.empty());

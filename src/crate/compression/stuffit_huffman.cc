@@ -1,4 +1,5 @@
 #include <crate/compression/stuffit_huffman.hh>
+#include <crate/core/decode_cursor.hh>
 
 namespace crate {
 
@@ -67,21 +68,11 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     // Build tree if not done
     if (state_ == state::BUILD_TREE) {
-        auto result = try_parse_node(in_ptr, in_end);
+        auto result = try_parse_node(io.in, io.in_end);
         if (!result) {
             return crate::make_unexpected(result.error());
         }
@@ -89,7 +80,7 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
             if (input_finished) {
                 return crate::make_unexpected(error{error_code::CorruptData, "Incomplete Huffman tree"});
             }
-            return stream_result::need_input(bytes_read(), bytes_written());
+            return io.need_input();
         }
         state_ = state::DECODE_DATA;
         decode_node_ = 0;
@@ -100,12 +91,12 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
         // Traverse tree until we hit a leaf
         while (decode_node_ < tree_.size() && !tree_[decode_node_].is_leaf) {
             u32 bit = 0;
-            if (!reader_.try_read_bits(in_ptr, in_end, 1, bit)) {
+            if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) {
                 if (input_finished) {
                     // End of input during decode - done
-                    return stream_result::done(bytes_read(), bytes_written());
+                    return io.done();
                 }
-                return stream_result::need_input(bytes_read(), bytes_written());
+                return io.need_input();
             }
 
             if (bit == 0) {
@@ -124,17 +115,17 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
         }
 
         // Output the leaf value
-        if (out_ptr >= out_end) {
-            return stream_result::need_output(bytes_read(), bytes_written());
+        if (io.out >= io.out_end) {
+            return io.need_output();
         }
 
-        *out_ptr++ = static_cast<byte>(tree_[decode_node_].value);
+        *io.out++ = static_cast<byte>(tree_[decode_node_].value);
 
         // Reset to root for next symbol
         decode_node_ = 0;
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

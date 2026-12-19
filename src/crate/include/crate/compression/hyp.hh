@@ -30,8 +30,6 @@ public:
     explicit hp_decompressor(size_t original_size, u8 version = 0x20);
 
     void reset();
-    void set_original_size(size_t size) { original_size_ = size; }
-    void set_version(u8 version) { version_ = version; }
 
     result_t<stream_result> decompress_some(
         byte_span input,
@@ -62,24 +60,7 @@ private:
     bool try_read_bit(bool& out);
     bool try_read_bits(u8 count, u16& out);
 
-    // String buffer operations
-    [[nodiscard]] u16 read_str(u16 offset) const;
-    void write_str(u16 offset, u16 value);
-
     // Huffman tree operations
-    [[nodiscard]] u16 get_sohn(u16 offset) const;
-    void set_sohn(u16 offset, u16 value);
-    [[nodiscard]] u16 get_vater(u16 offset) const;
-    void set_vater(u16 offset, u16 value);
-    [[nodiscard]] u16 get_the_freq(u16 offset) const;
-    void set_the_freq(u16 offset, u16 value);
-    [[nodiscard]] u16 get_freq(u16 offset) const;
-    void set_freq(u16 offset, u16 value);
-    [[nodiscard]] u16 get_nvalue(u16 offset) const;
-    void set_nvalue(u16 offset, u16 value);
-    void set_nindex(u16 offset, u16 value);
-    [[nodiscard]] u16 get_nfreq(u16 freq_even) const;
-    void set_nfreq(u16 freq_even, u16 value);
     [[nodiscard]] u16 get_nfreqmax(u16 freq_even) const;
     void set_nfreqmax(u16 freq_even, u16 value);
 
@@ -134,7 +115,6 @@ private:
     u16 low_tsi_ = 2 * 255;
     u16 lastposition_ = BASE_LASTPOSITION;
     u16 huff_max_ = 2;
-    u16 huff_max_index_ = 2;
     u16 maxlocal_ = 0;
     u16 maxlocal255_ = 0;
     u16 local_offset_ = 0;

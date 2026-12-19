@@ -19,6 +19,7 @@ add_executable(crate_tests
     test_cab.cc
     test_chm.cc
     test_crate.cc
+    test_decode_driver.cc
     test_diet.cc
     test_ha.cc
     test_huffman.cc

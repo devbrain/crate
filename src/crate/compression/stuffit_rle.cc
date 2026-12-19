@@ -1,4 +1,5 @@
 #include <crate/compression/stuffit_rle.hh>
+#include <crate/core/decode_cursor.hh>
 
 namespace crate {
 
@@ -13,68 +14,58 @@ result_t<stream_result> stuffit_rle_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     while (true) {
         switch (state_) {
             case state::NORMAL: {
-                if (in_ptr >= in_end) {
+                if (io.in >= io.in_end) {
                     if (input_finished) {
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
 
-                byte b = *in_ptr++;
+                byte b = *io.in++;
 
                 if (b == ESCAPE_BYTE) {
                     state_ = state::ESCAPE_PENDING;
                 } else {
-                    if (out_ptr >= out_end) {
+                    if (io.out >= io.out_end) {
                         // Put byte back, need output space
-                        in_ptr--;
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                        io.in--;
+                        return io.need_output();
                     }
-                    *out_ptr++ = b;
+                    *io.out++ = b;
                     last_byte_ = b;
                 }
                 break;
             }
 
             case state::ESCAPE_PENDING: {
-                if (in_ptr >= in_end) {
+                if (io.in >= io.in_end) {
                     if (input_finished) {
                         // Truncated escape sequence - treat 0x90 as literal at end
-                        if (out_ptr >= out_end) {
-                            return stream_result::need_output(bytes_read(), bytes_written());
+                        if (io.out >= io.out_end) {
+                            return io.need_output();
                         }
-                        *out_ptr++ = ESCAPE_BYTE;
+                        *io.out++ = ESCAPE_BYTE;
                         last_byte_ = ESCAPE_BYTE;
                         state_ = state::NORMAL;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
 
-                byte count = *in_ptr++;
+                byte count = *io.in++;
 
                 if (count == 0) {
                     // Literal 0x90
-                    if (out_ptr >= out_end) {
-                        in_ptr--;  // Put count back
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        io.in--;  // Put count back
+                        return io.need_output();
                     }
-                    *out_ptr++ = ESCAPE_BYTE;
+                    *io.out++ = ESCAPE_BYTE;
                     last_byte_ = ESCAPE_BYTE;
                     state_ = state::NORMAL;
                 } else {
@@ -92,10 +83,10 @@ result_t<stream_result> stuffit_rle_decompressor::decompress_some(
 
             case state::REPEATING: {
                 while (repeat_count_ > 0) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
-                    *out_ptr++ = last_byte_;
+                    *io.out++ = last_byte_;
                     repeat_count_--;
                 }
                 state_ = state::NORMAL;

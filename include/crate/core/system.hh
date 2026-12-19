@@ -153,6 +153,7 @@ namespace crate {
                 if (auto parent = path.parent_path(); !parent.empty()) {
                     std::error_code ec;
                     std::filesystem::create_directories(parent, ec);
+                    if (ec) return crate::make_unexpected(error{error_code::WriteError, ec.message()});
                 }
 
                 std::ofstream file(path, std::ios::binary | std::ios::trunc);

@@ -1,3 +1,4 @@
+#include "fixture_io.hh"
 #include "binary_fixture.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/zoo.hh>
@@ -5,7 +6,6 @@
 #include <crate/core/system.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 using namespace crate;
@@ -14,18 +14,6 @@ namespace {
     const auto CORPUS_DIR = test::zoo_dir();
     const auto LICENSE_FILE = test::testdata_dir() / "LICENSE";
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
-    bool compare_data(const byte_vector& expected, const byte_vector& actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        return std::memcmp(expected.data(), actual.data(), expected.size()) == 0;
-    }
 }
 
 TEST_SUITE("ZooArchive - Basic") {
@@ -74,7 +62,7 @@ TEST_SUITE("ZooArchive - Corpus") {
         auto archive_path = CORPUS_DIR / "store.zoo";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = zoo_archive::open(archive_path);
@@ -87,14 +75,14 @@ TEST_SUITE("ZooArchive - Corpus") {
 
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Streaming extract_to - Stored") {
         auto archive_path = CORPUS_DIR / "store.zoo";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = zoo_archive::open(archive_path);
@@ -106,14 +94,14 @@ TEST_SUITE("ZooArchive - Corpus") {
         auto result = (*archive)->extract_to(entry, output);
         REQUIRE(result.has_value());
         CHECK(*result == expected.size());
-        CHECK(compare_data(expected, output.data()));
+        CHECK(expected == output.data());
     }
 
     TEST_CASE("Method 1 - LZW (default)") {
         auto archive_path = CORPUS_DIR / "default.zoo";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = zoo_archive::open(archive_path);
@@ -123,14 +111,14 @@ TEST_SUITE("ZooArchive - Corpus") {
         const auto& entry = (*archive)->files()[0];
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Method 2 - LH5 (high performance)") {
         auto archive_path = CORPUS_DIR / "high_per.zoo";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = zoo_archive::open(archive_path);
@@ -140,7 +128,7 @@ TEST_SUITE("ZooArchive - Corpus") {
         const auto& entry = (*archive)->files()[0];
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Wrong CRC16 - should fail extraction") {

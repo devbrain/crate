@@ -1,9 +1,10 @@
+#include "check_error.hh"
+#include "fixture_io.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/hyp.hh>
 #include <crate/formats/hyp_internal.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <cstring>
 
 using namespace crate;
@@ -12,18 +13,6 @@ namespace {
     const auto CORPUS_DIR = test::hyp_dir();
     const auto LICENSE_FILE = test::testdata_dir() / "LICENSE";
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
-
-    bool compare_data(const byte_vector& expected, const byte_vector& actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        return std::memcmp(expected.data(), actual.data(), expected.size()) == 0;
-    }
 }
 
 TEST_SUITE("HypArchive - Basic") {
@@ -83,7 +72,7 @@ TEST_SUITE("HypArchive - Corpus") {
         REQUIRE(std::filesystem::exists(archive_path));
         REQUIRE(std::filesystem::exists(expected_path));
 
-        auto expected = read_file(expected_path);
+        auto expected = ::test::read_file(expected_path);
         auto archive = hyp_archive::open(archive_path);
         REQUIRE(archive.has_value());
 
@@ -91,14 +80,14 @@ TEST_SUITE("HypArchive - Corpus") {
         const auto& entry = (*archive)->files()[0];
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Compressed - license.hyp") {
         auto archive_path = CORPUS_DIR / "license.hyp";
         REQUIRE(std::filesystem::exists(archive_path));
 
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(expected.size() == 11357);
 
         auto archive = hyp_archive::open(archive_path);
@@ -109,7 +98,7 @@ TEST_SUITE("HypArchive - Corpus") {
         auto actual = (*archive)->extract(entry);
         REQUIRE(actual.has_value());
 
-        CHECK(compare_data(expected, *actual));
+        CHECK(expected == *actual);
     }
 
     TEST_CASE("Invalid archive") {
@@ -127,4 +116,19 @@ TEST_SUITE("HypArchive - Corpus") {
             }
         }
     }
+}
+
+TEST_CASE("HYP distinguishes bad signatures, short names and incomplete payloads") {
+    auto data = ::test::read_file(CORPUS_DIR / "stored.hyp");
+    REQUIRE(data.size() > 32);
+    ::test::check_error(hyp_archive::open(byte_span(data).first(1)), error_code::InvalidSignature);
+    data[21] = 4;
+    auto short_name = hyp_archive::open(byte_span(data).first(23));
+    REQUIRE_FALSE(short_name.has_value());
+    CHECK(short_name.error().code() == error_code::TruncatedArchive);
+    data[21] = 1;
+    auto archive = hyp_archive::open(data).value();
+    data.resize(archive->files().front().folder_offset);
+    archive = hyp_archive::open(data).value();
+    ::test::check_error(archive->extract(archive->files().front()), error_code::TruncatedArchive);
 }

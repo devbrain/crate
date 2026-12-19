@@ -1,10 +1,10 @@
 #include <crate/formats/zip.hh>
+#include <crate/core/archive_input.hh>
 #include <crate/compression/inflate.hh>
 #include <crate/core/crc.hh>
 #include <crate/core/path.hh>
 #include <bstream/span_reader.hh>
 #include <cstring>
-#include <fstream>
 
 namespace crate {
 
@@ -75,37 +75,15 @@ zip_archive::zip_archive()
 zip_archive::~zip_archive() = default;
 
 result_t<std::unique_ptr<zip_archive>> zip_archive::open(byte_span data) {
-    auto archive = std::unique_ptr<zip_archive>(new zip_archive());
-    archive->pimpl_->data_.assign(data.begin(), data.end());
-
-    auto result = archive->parse();
-    if (!result) {
-        return crate::make_unexpected(result.error());
-    }
-
-    return archive;
+    return archive_loader::open<zip_archive>(byte_vector(data.begin(), data.end()));
 }
 
 result_t<std::unique_ptr<zip_archive>> zip_archive::open(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return crate::make_unexpected(error{error_code::FileNotFound, "Cannot open file"});
-    }
-
-    file.seekg(0, std::ios::end);
-    auto size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    byte_vector data(static_cast<size_t>(size));
-    file.read(reinterpret_cast<char*>(data.data()), size);
-
-    return open(data);
+    return archive_loader::open<zip_archive>(detail::read_file(path));
 }
 
 result_t<std::unique_ptr<zip_archive>> zip_archive::open(std::istream& stream) {
-    auto data = read_stream(stream);
-    if (!data) return crate::make_unexpected(data.error());
-    return open(*data);
+    return archive_loader::open<zip_archive>(read_stream(stream));
 }
 
 const std::vector<file_entry>& zip_archive::files() const {

@@ -3,6 +3,7 @@ docs/
 !/docs/
 /docs/*
 !/docs/BSTREAM.md
+!/docs/QUALITY.md
 
 # Local tooling and cache
 .cache/

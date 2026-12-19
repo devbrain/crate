@@ -54,76 +54,21 @@ namespace crate {
         std::string result;
         result.reserve(path.size());
 
-        size_t i = 0;
-        while (i < path.size()) {
-            // Skip leading separators (makes path relative)
-            // Check for both simple separators and overlong UTF-8 encodings
-            while (i < path.size()) {
-                if (detail::is_simple_separator(path[i])) {
-                    i++;
-                } else if (size_t len = detail::overlong_slash_length(path, i); len > 0) {
-                    i += len;
-                } else {
-                    break;
-                }
-            }
-            if (i >= path.size()) break;
-
-            // Find end of current path component (stopping at any separator)
-            size_t component_start = i;
-            while (i < path.size()) {
-                if (detail::is_simple_separator(path[i])) break;
-                if (size_t len = detail::overlong_slash_length(path, i); len > 0) break;
-                i++;
-            }
-            size_t component_end = i;
-            std::string_view component = path.substr(component_start, component_end - component_start);
-
-            // Skip ".." components entirely (prevents directory traversal)
-            // but preserve names that merely contain ".." (like "data..txt")
-            if (component == "..") {
-                // Skip any separators after ".."
-                while (i < path.size()) {
-                    if (detail::is_simple_separator(path[i])) {
-                        i++;
-                    } else if (size_t len = detail::overlong_slash_length(path, i); len > 0) {
-                        i += len;
-                    } else {
-                        break;
-                    }
-                }
+        const auto separator = [&](size_t pos) -> size_t {
+            return detail::is_simple_separator(path[pos]) ? 1 : detail::overlong_slash_length(path, pos);
+        };
+        for (size_t i = 0; i < path.size();) {
+            if (const size_t length = separator(i)) {
+                i += length;
                 continue;
             }
-
-            // Skip "." components (current directory, not useful in archives)
-            if (component == ".") {
-                while (i < path.size()) {
-                    if (detail::is_simple_separator(path[i])) {
-                        i++;
-                    } else if (size_t len = detail::overlong_slash_length(path, i); len > 0) {
-                        i += len;
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // Add separator if not first component
-            if (!result.empty() && result.back() != '/') {
-                result += '/';
-            }
-
-            // Add the component (stripping any internal null bytes or backslashes)
-            for (char c : component) {
-                if (c == '\\') {
-                    result += '/';
-                } else if (c != '\0') {
-                    result += c;
-                }
-            }
+            const size_t start = i++;
+            while (i < path.size() && !separator(i)) ++i;
+            const auto component = path.substr(start, i - start);
+            if (component == "." || component == "..") continue;
+            if (!result.empty()) result += '/';
+            result.append(component);
         }
-
         return result;
     }
 } // namespace crate

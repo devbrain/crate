@@ -1,4 +1,5 @@
 #include <crate/compression/rar_15.hh>
+#include <crate/core/decode_cursor.hh>
 #include <algorithm>
 
 namespace crate {
@@ -12,7 +13,6 @@ void rar_15_decompressor::init_state() {
 
     unp_ptr_ = 0;
     for (auto& d : old_dist_) d = 0;
-    old_dist_ptr_ = 0;
     last_dist_ = 0;
     last_length_ = 0;
 
@@ -21,18 +21,11 @@ void rar_15_decompressor::init_state() {
     state_ = state::READ_FLAG_BYTE;
 
     init_huff();
-    stmode_ = false;
     lcount_ = 0;
     flags_cnt_ = 0;
     flag_buf_ = 0;
     avr_ln1_ = 0;
     avr_ln2_ = 0;
-    avr_ln3_ = 0;
-    avr_plc_ = 0;
-    avr_plc_b_ = 0;
-    num_huf_ = 0;
-    nhfb_ = 0;
-    max_dist3_ = 0x2001;
 
     cur_length_ = 0;
     cur_distance_ = 0;
@@ -84,35 +77,30 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
     if (!initialized_) {
         init_state();
     }
+    detail::decode_cursor io(input, output);
 
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
+    auto finish_long_match = [&] {
+        if (cur_distance_ >= 0x2001) ++cur_length_;
+        if (cur_distance_ <= 256) cur_length_ += 8;
+        avr_ln2_ = (avr_ln2_ * 3 + cur_length_) / 4;
+        last_dist_ = cur_distance_;
+        last_length_ = cur_length_;
+        match_remaining_ = cur_length_;
+        state_ = state::COPY_MATCH;
     };
 
     while (state_ != state::DONE) {
-        if (out_ptr == out_end) return stream_result::need_output(bytes_read(), bytes_written());
+        if (io.out == io.out_end) return io.need_output();
         switch (state_) {
             case state::READ_FLAG_BYTE: {
                 if (flags_cnt_ == 0) {
                     u32 bits = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 8, bits)) {
+                    if (!reader_.try_read_bits(io.in, io.in_end, 8, bits)) {
                         if (input_finished) {
-                            if (bytes_written() > 0) {
-                                state_ = state::DONE;
-                                return stream_result::done(bytes_read(), bytes_written());
-                            }
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     flag_buf_ = bits;
                     flags_cnt_ = 8;
@@ -137,12 +125,12 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 // May need to read more flag bits
                 if (flags_cnt_ == 0) {
                     u32 bits = 0;
-                    if (!reader_.try_read_bits(in_ptr, in_end, 8, bits)) {
+                    if (!reader_.try_read_bits(io.in, io.in_end, 8, bits)) {
                         if (input_finished) {
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     flag_buf_ = bits;
                     flags_cnt_ = 8;
@@ -162,12 +150,12 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::HUFF_DECODE: {
                 // Peek bits for Huffman decode
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) {
                     if (input_finished) {
                         state_ = state::DONE;
-                        return stream_result::done(bytes_read(), bytes_written());
+                        return io.done();
                     }
-                    return stream_result::need_input(bytes_read(), bytes_written());
+                    return io.need_input();
                 }
 
                 // Find matching Huffman entry
@@ -183,61 +171,21 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 reader_.remove_bits(hf_bits);
 
                 cur_pos_ = hf_pos_[cur_hf_idx_ + 1];
-                if (cur_hf_idx_ >= 2) {
-                    state_ = state::HUFF_READ_EXTRA;
-                } else {
-                    // Output byte directly
-                    unsigned byte_val = (ch_set_[cur_pos_] >> 8) & 0xFF;
-
-                    // Update character set frequency
-                    if (++ntopl_[place_[byte_val]] >= 0x80) {
-                        corr_huff(ch_set_);
-                    } else {
-                        if (place_[byte_val] < 255) {
-                            place_[byte_val]++;
-                        }
-                    }
-
-                    // Check for stream mode termination
-                    if (stmode_) {
-                        if (byte_val == 0 && num_huf_++ >= 16) {
-                            u32 check_bits = 0;
-                            if (reader_.try_peek_bits(in_ptr, in_end, 16, check_bits)) {
-                                if (check_bits > 0xFFF0) {
-                                    state_ = state::DONE;
-                                    return stream_result::done(bytes_read(), bytes_written());
-                                }
-                            }
-                        }
-                    }
-
-                    // Output byte
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
-                    }
-                    *out_ptr++ = static_cast<u8>(byte_val);
-                    window_[unp_ptr_++ & WINDOW_MASK] = static_cast<u8>(byte_val);
-
-                    state_ = state::READ_FLAG_BYTE;
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
-                    }
-                }
+                state_ = cur_hf_idx_ >= 2 ? state::HUFF_READ_EXTRA : state::EMIT_LITERAL;
                 break;
             }
 
             case state::HUFF_READ_EXTRA: {
                 unsigned extra_bits = cur_hf_idx_ / 2;
                 u32 extra = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits, extra)) return io.short_input(input_finished);
                 cur_pos_ += extra;
 
-                // Get byte from character set
+                state_ = state::EMIT_LITERAL;
+                break;
+            }
+
+            case state::EMIT_LITERAL: {
                 unsigned byte_val = (ch_set_[cur_pos_] >> 8) & 0xFF;
 
                 // Update character set frequency
@@ -249,30 +197,9 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                     }
                 }
 
-                // Check for stream mode termination
-                if (stmode_) {
-                    if (byte_val == 0 && num_huf_++ >= 16) {
-                        u32 check_bits = 0;
-                        if (reader_.try_peek_bits(in_ptr, in_end, 16, check_bits)) {
-                            if (check_bits > 0xFFF0) {
-                                state_ = state::DONE;
-                                return stream_result::done(bytes_read(), bytes_written());
-                            }
-                        }
-                    }
-                }
-
-                // Output byte
-                if (out_ptr >= out_end) {
-                    return stream_result::need_output(bytes_read(), bytes_written());
-                }
-                *out_ptr++ = static_cast<u8>(byte_val);
+                *io.out++ = static_cast<u8>(byte_val);
                 window_[unp_ptr_++ & WINDOW_MASK] = static_cast<u8>(byte_val);
-
                 state_ = state::READ_FLAG_BYTE;
-                if (out_ptr >= out_end) {
-                    return stream_result::need_output(bytes_read(), bytes_written());
-                }
                 break;
             }
 
@@ -292,12 +219,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_LENGTH: {
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) return io.short_input(input_finished);
 
                 if (bits < 0x8000) {
                     lcount_ = 0;
@@ -319,12 +241,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_LENGTH2: {
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) return io.short_input(input_finished);
 
                 if (bits < 0x4000) {
                     cur_length_ = 2;
@@ -344,12 +261,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::SHORT_LZ_READ_DIST: {
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) return io.short_input(input_finished);
 
                 cur_slot_ = 0;
                 for (unsigned i = 0; i < 8; i++) {
@@ -378,12 +290,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::SHORT_LZ_READ_EXTRA: {
                 unsigned extra_bits = cur_slot_ / 2;
                 u32 extra = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits, extra)) return io.short_input(input_finished);
                 cur_distance_ = short_pos_[cur_slot_ + 1] + extra + 1;
 
                 insert_old_dist(cur_distance_);
@@ -396,12 +303,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::LONG_LZ_READ_LENGTH: {
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) return io.short_input(input_finished);
 
                 if (avr_ln2_ < 122) {
                     if (bits < 0x8000) {
@@ -410,14 +312,6 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                     } else {
                         cur_length_ = 3;
                         reader_.remove_bits(1);
-                    }
-                } else if (avr_ln2_ < 64) {
-                    if (bits < 0x4000) {
-                        cur_length_ = (bits >> 10) + 3;
-                        reader_.remove_bits(6);
-                    } else {
-                        cur_length_ = 3;
-                        reader_.remove_bits(2);
                     }
                 } else {
                     if (bits < 0x1000) {
@@ -435,12 +329,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
 
             case state::LONG_LZ_READ_PLACE: {
                 u32 bits = 0;
-                if (!reader_.try_peek_bits(in_ptr, in_end, 16, bits)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_peek_bits(io.in, io.in_end, 16, bits)) return io.short_input(input_finished);
 
                 cur_slot_ = 0;
                 for (unsigned i = 0; i < 8; i++) {
@@ -454,47 +343,14 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                 reader_.remove_bits(place_bits);
 
                 cur_pos_ = long_pos_[cur_slot_ + 1];
-                if (cur_slot_ >= 2) {
-                    state_ = state::LONG_LZ_READ_PLACE_EXTRA;
-                } else {
-                    // cur_pos_ is dist_idx
-                    if (cur_pos_ < 4) {
-                        cur_distance_ = old_dist_[cur_pos_];
-                        // Reorder old distances
-                        for (unsigned i = cur_pos_; i > 0; i--) {
-                            old_dist_[i] = old_dist_[i - 1];
-                        }
-                        old_dist_[0] = cur_distance_;
-
-                        // Adjust length based on distance
-                        if (cur_distance_ >= max_dist3_) {
-                            cur_length_++;
-                        }
-                        if (cur_distance_ <= 256) {
-                            cur_length_ += 8;
-                        }
-
-                        avr_ln2_ = (avr_ln2_ * 3 + cur_length_) / 4;
-                        last_dist_ = cur_distance_;
-                        last_length_ = cur_length_;
-                        match_remaining_ = cur_length_;
-                        state_ = state::COPY_MATCH;
-                    } else {
-                        state_ = state::LONG_LZ_READ_LOW;
-                    }
-                }
+                state_ = state::LONG_LZ_READ_PLACE_EXTRA;
                 break;
             }
 
             case state::LONG_LZ_READ_PLACE_EXTRA: {
                 unsigned extra_bits = cur_slot_ / 2;
                 u32 extra = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, extra_bits, extra)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits, extra)) return io.short_input(input_finished);
                 cur_pos_ += extra;
 
                 if (cur_pos_ < 4) {
@@ -506,18 +362,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
                     old_dist_[0] = cur_distance_;
 
                     // Adjust length based on distance
-                    if (cur_distance_ >= max_dist3_) {
-                        cur_length_++;
-                    }
-                    if (cur_distance_ <= 256) {
-                        cur_length_ += 8;
-                    }
-
-                    avr_ln2_ = (avr_ln2_ * 3 + cur_length_) / 4;
-                    last_dist_ = cur_distance_;
-                    last_length_ = cur_length_;
-                    match_remaining_ = cur_length_;
-                    state_ = state::COPY_MATCH;
+                    finish_long_match();
                 } else {
                     state_ = state::LONG_LZ_READ_LOW;
                 }
@@ -527,49 +372,32 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
             case state::LONG_LZ_READ_LOW: {
                 // Read new distance (high bits from ChSetB, low 8 bits from stream)
                 u32 low = 0;
-                if (!reader_.try_read_bits(in_ptr, in_end, 8, low)) {
-                    if (input_finished) {
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                    }
-                    return stream_result::need_input(bytes_read(), bytes_written());
-                }
+                if (!reader_.try_read_bits(io.in, io.in_end, 8, low)) return io.short_input(input_finished);
 
                 unsigned high = (ch_set_b_[cur_pos_ - 4] >> 8) & 0xFF;
                 cur_distance_ = (high << 8) + low + 1;
                 insert_old_dist(cur_distance_);
 
-                // Adjust length based on distance
-                if (cur_distance_ >= max_dist3_) {
-                    cur_length_++;
-                }
-                if (cur_distance_ <= 256) {
-                    cur_length_ += 8;
-                }
-
-                avr_ln2_ = (avr_ln2_ * 3 + cur_length_) / 4;
-                last_dist_ = cur_distance_;
-                last_length_ = cur_length_;
-                match_remaining_ = cur_length_;
-                state_ = state::COPY_MATCH;
+                finish_long_match();
                 break;
             }
 
             case state::COPY_MATCH: {
                 while (match_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
 
                     size_t src_ptr = unp_ptr_ - cur_distance_;
                     u8 value = window_[src_ptr & WINDOW_MASK];
-                    *out_ptr++ = value;
+                    *io.out++ = value;
                     window_[unp_ptr_++ & WINDOW_MASK] = value;
                     match_remaining_--;
                 }
 
                 state_ = state::READ_FLAG_BYTE;
-                if (out_ptr >= out_end) {
-                    return stream_result::need_output(bytes_read(), bytes_written());
+                if (io.out >= io.out_end) {
+                    return io.need_output();
                 }
                 break;
             }
@@ -579,7 +407,7 @@ result_t<stream_result> rar_15_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

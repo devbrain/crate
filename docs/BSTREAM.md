@@ -55,7 +55,11 @@ tables, dictionary updates, termination rules and errors.
 
 ## Reader inventory
 
-CAB, ZIP and ZIP64, CHM, ARJ and ZOO use little-endian record readers.
+ACE, CAB, ZIP and ZIP64, CHM, ARJ, ZOO, HA, HYP and LHA use little-endian
+record readers. ACE bounds each block before reading optional strings and
+uses the low half of its unfinalized CRC for file headers. LHA level 1 counts
+extensions in the packed size. Levels 2 and 3 use two-byte and four-byte
+extension lengths respectively. Both use 0xff as a directory separator.
 StuffIt uses big-endian records. A ZIP signature search still scans backwards.
 CHM bounds directory entries to a page and ARJ bounds extensions to a member.
 
@@ -63,22 +67,28 @@ CHM bounds directory entries to a page and ARJ bounds extensions to a member.
 | --- | --- | --- |
 | LZX | Little-endian 16-bit words, MSB first. Align before raw blocks, read three 32-bit offsets separately and copy literal bytes in wire order. | `test_lzx_quantum_streaming.cc`, `test_cab.cc` |
 | ACE | Little-endian 32-bit words, MSB first. Preserve partial words and resume tree runs and delta fields. | `test_ace.cc` |
-| ARJ method 4, LZH, LHA new, RAR 1.5, StuffIt Huffman | MSB-first bytes. Resume incomplete fields or tree nodes. Huffman lookahead can use a complete short code already buffered. | `test_arj.cc`, `test_lha.cc`, `test_rar_streaming.cc`, `test_stuffit.cc`, `test_huffman.cc` |
+| ARJ method 4, LZH, LHA including LH1, LZS and LHark, RAR 1.5, StuffIt Huffman | MSB-first bytes. Resume incomplete fields or tree nodes. Huffman lookahead can use a complete short code already buffered. | `test_arj.cc`, `test_lha.cc`, `test_rar_streaming.cc`, `test_stuffit.cc`, `test_huffman.cc` |
+| RAR 2.9 and RAR 5 | MSB-first bytes. The private RAR adapter tracks logical consumption and permits zero-extended lookahead at final input or a declared block boundary. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
 | MSZIP and StuffIt method 13 | LSB-first bytes. Decoder state handles block alignment, end markers and run counts. | `test_mszip.cc`, `test_stuffit.cc` |
 | ARC and ZOO LZW | LSB-first bytes. Read complete codes and keep residual bits across width changes and dictionary resets. | `test_lzw_streaming.cc` |
 | KWAJ LZSS | LSB-first bytes. Resume each flag, literal, length and offset separately. | `test_lzss.cc` |
 | Quantum | MSB-first bytes. The codec supplies final zeros and saves a pending renormalization bit. | `test_lzx_quantum_streaming.cc` |
 
-The reader supplies only real bits. The last three rows cover the four additional
-conversions tracked by `crate-bstream.6.12` through `.6.15`, respectively ARC,
-ZOO, KWAJ and Quantum.
+The shared reader supplies real input bits. ARC crunched data uses a 12-bit
+dictionary and passes the expanded bytes through RLE90, including escapes and
+runs that cross calls. Squashed ARC uses 13 bits. ZOO reserves code 257 for
+the end marker and starts the dictionary at 258. ARC starts at 257.
+
+RAR needs real bytes for the 2.9 mode selection and the RAR 5 block header.
+During payload decoding an intermediate short chunk suspends the read. The
+RAR 5 decoder checks the valid bit count in the last byte and limits refill
+to the current block. RAR 2.9 PPM still requires the complete input and uses
+the original buffer at the logical bit position.
 
 ### Remaining format-specific input
 
 | Codec | Why the local reader remains | Test under `test/` |
 | --- | --- | --- |
-| RAR 2.9 | MSB-first bytes with zero-extended peeks. The PPM transition uses the original buffer and the logical bit count, which can differ from the number of real bits consumed. The mode byte must be present. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
-| RAR 5 | MSB-first bytes with zero-extended peeks. The logical block end includes the last byte's valid bit count. Require real header bytes before permitting payload lookahead. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
 | RNC 1 | LSB-first little-endian 16-bit words with a second, speculative word. Missing bytes read as zero. Interleaved literals replace the speculative word. | `test_rnc.cc` |
 | RNC 2 | MSB-first bytes without synthetic padding. Nested branches and raw literals share a cursor and need explicit restart points before changing refill behavior. | `test_rnc.cc` |
 | HA | MSB-first bytes with final zero padding. A short arithmetic operation restores the input position and range state together. | `test_ha.cc` |
@@ -89,9 +99,12 @@ ZOO, KWAJ and Quantum.
 | Explode | LSB-first rolling byte lookahead begins in the third header byte. Table steps require the next real byte before discarding bits. | `test_explode.cc` |
 | SZDD LZSS | LSB-first flag bytes interleaved with literal or match bytes. The flag index advances per item and unused final flags need no refill. | `test_szdd.cc` |
 
-External codec libraries keep their own readers. The private
-`core/bitstream.hh` adapts the shared reader to Crate's result type, including
-unaligned integer reads. Test writers and reference decoders stay independent.
+External codec libraries keep their own readers. XZ and LZMA-Alone share
+a private liblzma driver with separate initializers. RAR5 headers and Quick
+Open records use the same private variable-integer reader. It advances over
+up to ten available bytes and returns zero on incomplete input. That cursor
+and error convention belongs to the RAR parser. Test bit writers continue to
+encode records independently.
 
 The public constexpr conversions in `include/crate/core/types.hh` remain available.
 The following files under `src/crate/` still call them directly.
@@ -99,10 +112,62 @@ The following files under `src/crate/` still call them directly.
 | Files | Reason |
 | --- | --- |
 | `compression/kwaj.cc`, `compression/szdd.cc` | Fixed probes in a buffered header |
-| `formats/ace.cc`, `formats/arc.cc` | Signature and version-dependent block offsets |
-| `formats/ha.cc`, `formats/hyp.cc`, `formats/rar.cc` | Selected fields in variable headers, including several RAR generations |
+| `formats/arc.cc` | Signature and version-dependent block offsets |
+| `formats/rar.cc` | Fixed fields in several generations of variable-length headers |
 | `formats/zip.cc` | Backwards end-of-directory signature probe |
 | `fs/fat_bpb.cc`, `fs/fat_directory.cc`, `fs/fat_table.cc` | Fixed disk offsets and packed FAT entries |
+
+## Input ownership and decoder completion
+
+Path opens use a sized Crate input and reject premature EOF with
+`ReadError`. Stream opens use `bstream::stream_copier` from the current
+position through EOF. Seekable inputs can reserve storage in advance. The
+archive takes ownership before parsing, so callers may close the stream.
+Span opens copy the input once. Two formats have different lifetime rules.
+
+* Keep the source of a StuffIt span alive while reading the archive. Its
+  stream overload stores the bytes and rebinds its view after moving them.
+* Keep a libarchive input stream open and seekable for callback reads.
+  The path and span overloads own the data.
+
+RAR owns the first volume and each provider response. Public compressed sizes
+include all available contiguous parts. The first part determines the offset.
+RAR5 Unix timestamps still have no conversion to the public local DOS date.
+Hard links and file copies resolve to the first member with the matching raw
+name. Only referenced targets are cached, by index. Solid extraction commits
+decoder history after the size and applicable checksum checks succeed. A
+failed replay discards the partial history.
+
+CAB borrows a cached folder just long enough to copy the member. A callback
+can then request another file and evict the folder. CHM indexes normalized
+names and uses section, offset and size to distinguish colliding entries.
+
+One-shot decompression succeeds on `decode_status::done`. Input consumption
+can precede output, and buffered output may require another call at EOF.
+Stream drivers retain unread bytes on refill. A step must make progress,
+finish or be able to obtain more input. Bounded convenience calls release
+the expected output size on exit. Reset the decoder before reusing it.
+HA and HYP require the declared output size. LHA checks the CRC of the
+actual decoded bytes. StuffIt can terminate before padding in a fork.
+
+Raw DEFLATE, zlib and gzip keep an inflate window across calls. Drain pending
+output even when all input has been consumed. The gzip header parser can
+suspend in optional fields. HA ASC retains the arithmetic phase so that a
+resumed escape updates its model exactly once.
+
+LH4–LH7 share the LZH code-length and dictionary state machine with ARJ and
+ZOO. Keep the window size and alphabet limits specific to each caller. A
+leading zero block count means 65,536 codes in ARJ and ZOO and zero in LHA.
+Filling the output exactly at a block boundary can leave another block to
+read. LHark uses a separate decoder.
+
+LZX reads the optional E8 file size even though it does not translate E8
+addresses. Full reset, CHM interval reset and CAB continuation have distinct
+history and header rules. RNC validates the unpacked CRC and skips the
+packed CRC. LHA consumes the timestamp field without exposing a date.
+
+See [the cleanup verification notes](QUALITY.md) for fixture comparisons,
+builds and measurements against Crate revision `983bc79`.
 
 ## Neutrino CMake integration
 

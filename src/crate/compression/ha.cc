@@ -1,4 +1,5 @@
 #include <crate/compression/ha.hh>
+#include <crate/core/decode_cursor.hh>
 #include <algorithm>
 
 namespace crate {
@@ -245,7 +246,6 @@ void ha_asc_decompressor::init_state() {
     state_ = state::DECODE_TYPE;
     phase_ = decode_phase::THRESHOLD;
 
-    decoded_symbol_ = 0;
     match_position_ = 0;
     match_length_ = 0;
     match_remaining_ = 0;
@@ -276,22 +276,58 @@ void ha_asc_decompressor::scale_type_context() {
         u16(1), u16(type_frequencies_[type_context_][1] >> 1));
 }
 
+// The arithmetic coder rolls back an incomplete update. Save the phase
+// separately because the escape threshold replaces the main threshold.
+bool ha_asc_decompressor::decode_symbol(const byte*& ptr, const byte* end, bool final) {
+    const bool literal = state_ == state::DECODE_LITERAL;
+    auto& main = literal ? char_main_ : len_main_;
+    auto& escape = literal ? char_escape_ : len_escape_;
+    auto& weight = literal ? char_escape_weight_ : len_escape_weight_;
+    const u16 step = literal ? 1 : LEN_STEP;
+    const u16 limit = literal ? CHAR_FREQ_MAX : TOTAL_MAX;
+    const u16 total = main.root_sum() + weight;
+    if (phase_ == decode_phase::THRESHOLD) {
+        if (!coder_.try_threshold_val(ptr, end, total, threshold_, final)) return false;
+        phase_ = decode_phase::MAIN_NAVIGATE;
+    }
+    if (phase_ == decode_phase::MAIN_NAVIGATE && threshold_ >= main.root_sum()) {
+        if (!coder_.try_decode_update(ptr, end, main.root_sum(), total, total, final)) return false;
+        phase_ = decode_phase::ESCAPE_UPDATE;
+    }
+    const bool escaped = phase_ == decode_phase::ESCAPE_UPDATE || phase_ == decode_phase::ESCAPE_SYMBOL_UPDATE;
+    auto& table = escaped ? escape : main;
+    const u16 range = escaped ? escape.root_sum() : total;
+    if (phase_ == decode_phase::MAIN_NAVIGATE || phase_ == decode_phase::ESCAPE_UPDATE) {
+        if (escaped && !coder_.try_threshold_val(ptr, end, range, threshold_, final)) return false;
+        auto [symbol, low] = table.navigate_to_symbol(threshold_);
+        code_value_ = symbol;
+        nav_lt_ = low;
+        nav_freq_ = table.symbol_freq(symbol);
+        phase_ = escaped ? decode_phase::ESCAPE_SYMBOL_UPDATE : decode_phase::MAIN_UPDATE;
+    }
+    if (!coder_.try_decode_update(ptr, end, nav_lt_, nav_lt_ + nav_freq_, range, final)) return false;
+    if (escaped) {
+        escape.remove_symbol(code_value_);
+        weight = escape.root_sum() ? static_cast<u16>(weight + step) : 0;
+        const auto locality = literal ? CHAR_LOCALITY : LEN_LOCALITY;
+        const auto size = literal ? CHAR_TABLE_SIZE : LEN_TABLE_SIZE;
+        const auto last = std::min(code_value_ + locality, size - 1);
+        for (size_t i = code_value_ > locality ? code_value_ - locality : 0; i < last; ++i) {
+            if (escape.symbol_freq(i)) escape.add_frequency(i, 1, limit);
+        }
+    }
+    main.add_frequency(code_value_, step, limit);
+    if (main.symbol_freq(code_value_) == 3 * step && weight > step) weight -= step;
+    phase_ = decode_phase::THRESHOLD;
+    return true;
+}
+
 result_t<stream_result> ha_asc_decompressor::decompress_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     while (state_ != state::DONE) {
         switch (state_) {
@@ -300,12 +336,12 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 u16 type_total = type_frequencies_[type_context_][0] + type_frequencies_[type_context_][1];
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, type_total + 1, threshold_, input_finished)) {
+                    if (!coder_.try_threshold_val(io.in, io.in_end, type_total + 1, threshold_, input_finished)) {
                         if (input_finished) {
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     phase_ = decode_phase::MAIN_UPDATE;
                 }
@@ -314,35 +350,25 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
 
                 if (lit_freq > threshold_) {
                     // Literal
-                    if (!coder_.try_decode_update(in_ptr, in_end, 0, lit_freq, type_total + 1, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, 0, lit_freq, type_total + 1, input_finished)) return io.short_input(input_finished);
                     record_literal();
                     phase_ = decode_phase::THRESHOLD;
                     state_ = state::DECODE_LITERAL;
                 } else if (type_total > threshold_) {
                     // Match
-                    if (!coder_.try_decode_update(in_ptr, in_end, lit_freq, type_total, type_total + 1, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, lit_freq, type_total, type_total + 1, input_finished)) return io.short_input(input_finished);
                     record_match();
                     phase_ = decode_phase::THRESHOLD;
                     state_ = state::EXPAND_POS_TABLE;
                 } else {
                     // End of stream
-                    if (!coder_.try_decode_update(in_ptr, in_end, type_total, type_total + 1, type_total + 1, input_finished)) {
+                    if (!coder_.try_decode_update(io.in, io.in_end, type_total, type_total + 1, type_total + 1, input_finished)) {
                         if (input_finished) {
                             // OK to end here
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     state_ = state::DONE;
                 }
@@ -350,120 +376,13 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
             }
 
             case state::DECODE_LITERAL: {
-                // Decode character using char_main_ or char_escape_
-                main_total_ = char_main_.root_sum();
-                combined_total_ = main_total_ + char_escape_weight_;
-
-                if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, combined_total_, threshold_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
-                    phase_ = decode_phase::MAIN_NAVIGATE;
-                }
-
-                if (threshold_ >= main_total_) {
-                    // Escape to new character
-                    if (phase_ == decode_phase::MAIN_NAVIGATE) {
-                        if (!coder_.try_decode_update(in_ptr, in_end, main_total_, combined_total_, combined_total_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        phase_ = decode_phase::ESCAPE_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::ESCAPE_UPDATE) {
-                        u16 esc_total = char_escape_.root_sum();
-                        if (!coder_.try_threshold_val(in_ptr, in_end, esc_total, threshold_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        auto [sym, lt] = char_escape_.navigate_to_symbol(threshold_);
-                        nav_symbol_ = sym;
-                        nav_lt_ = lt;
-                        nav_freq_ = char_escape_.symbol_freq(sym);
-                        phase_ = decode_phase::ESCAPE_SYMBOL_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::ESCAPE_SYMBOL_UPDATE) {
-                        u16 esc_total = char_escape_.root_sum();
-                        if (!coder_.try_decode_update(in_ptr, in_end, nav_lt_, nav_lt_ + nav_freq_, esc_total, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-
-                        char_escape_.remove_symbol(nav_symbol_);
-                        if (char_escape_.root_sum() != 0) {
-                            char_escape_weight_++;
-                        } else {
-                            char_escape_weight_ = 0;
-                        }
-
-                        // Boost locality
-                        size_t start = (nav_symbol_ > CHAR_LOCALITY) ? nav_symbol_ - CHAR_LOCALITY : 0;
-                        size_t end = std::min(nav_symbol_ + CHAR_LOCALITY, CHAR_TABLE_SIZE - 1);
-                        for (size_t i = start; i < end; i++) {
-                            if (char_escape_.symbol_freq(i) > 0) {
-                                char_escape_.add_frequency(i, 1, CHAR_FREQ_MAX);
-                            }
-                        }
-                        decoded_symbol_ = static_cast<u16>(nav_symbol_);
-                        phase_ = decode_phase::FINAL_UPDATE;
-                    }
-                } else {
-                    // Decode from main table
-                    if (phase_ == decode_phase::MAIN_NAVIGATE) {
-                        auto [sym, lt] = char_main_.navigate_to_symbol(threshold_);
-                        nav_symbol_ = sym;
-                        nav_lt_ = lt;
-                        nav_freq_ = char_main_.symbol_freq(sym);
-                        phase_ = decode_phase::MAIN_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::MAIN_UPDATE) {
-                        if (!coder_.try_decode_update(in_ptr, in_end, nav_lt_, nav_lt_ + nav_freq_, combined_total_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        decoded_symbol_ = static_cast<u16>(nav_symbol_);
-                        phase_ = decode_phase::FINAL_UPDATE;
-                    }
-                }
-
-                if (phase_ == decode_phase::FINAL_UPDATE) {
-                    char_main_.add_frequency(decoded_symbol_, 1, CHAR_FREQ_MAX);
-
-                    if (char_main_.symbol_freq(decoded_symbol_) == 3) {
-                        if (char_escape_weight_ > 1) {
-                            char_escape_weight_--;
-                        }
-                    }
-
-                    // Output byte
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
-                    }
-
-                    u8 decoded_byte = static_cast<u8>(decoded_symbol_);
-                    *out_ptr++ = decoded_byte;
-                    window_[write_pos_++] = decoded_byte;
-                    if (write_pos_ >= WINDOW_CAPACITY) write_pos_ = 0;
-
-                    if (bytes_emitted_ < WINDOW_CAPACITY) bytes_emitted_++;
-
-                    phase_ = decode_phase::THRESHOLD;
-                    state_ = state::DECODE_TYPE;
-                }
+                // Do not train the model twice when the caller changes buffers.
+                if (io.out == io.out_end) return io.need_output();
+                if (!decode_symbol(io.in, io.in_end, input_finished)) return io.short_input(input_finished);
+                *io.out++ = window_[write_pos_++] = static_cast<u8>(code_value_);
+                if (write_pos_ >= WINDOW_CAPACITY) write_pos_ = 0;
+                if (bytes_emitted_ < WINDOW_CAPACITY) ++bytes_emitted_;
+                state_ = state::DECODE_TYPE;
                 break;
             }
 
@@ -484,12 +403,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 main_total_ = pos_table_.root_sum();
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, main_total_, threshold_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, main_total_, threshold_, input_finished)) return io.short_input(input_finished);
                     auto [code, lt] = pos_table_.navigate_to_symbol(threshold_);
                     code_value_ = code;
                     nav_lt_ = lt;
@@ -498,12 +412,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 }
 
                 if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(in_ptr, in_end, nav_lt_, nav_lt_ + nav_freq_, main_total_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, nav_lt_, nav_lt_ + nav_freq_, main_total_, input_finished)) return io.short_input(input_finished);
 
                     pos_table_.add_frequency(code_value_, POS_STEP, TOTAL_MAX);
 
@@ -527,22 +436,12 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                                 : base;
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, range, threshold_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, range, threshold_, input_finished)) return io.short_input(input_finished);
                     phase_ = decode_phase::MAIN_UPDATE;
                 }
 
                 if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(in_ptr, in_end, threshold_, threshold_ + 1, range, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, threshold_, threshold_ + 1, range, input_finished)) return io.short_input(input_finished);
                     match_position_ = threshold_ + base;
                     phase_ = decode_phase::THRESHOLD;
                     state_ = state::DECODE_LENGTH;
@@ -551,123 +450,14 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
             }
 
             case state::DECODE_LENGTH: {
-                // Decode length using len_main_ or len_escape_
-                main_total_ = len_main_.root_sum();
-                combined_total_ = main_total_ + len_escape_weight_;
-
-                if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, combined_total_, threshold_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
-                    phase_ = decode_phase::MAIN_NAVIGATE;
-                }
-
-                if (threshold_ >= main_total_) {
-                    // Escape
-                    if (phase_ == decode_phase::MAIN_NAVIGATE) {
-                        if (!coder_.try_decode_update(in_ptr, in_end, main_total_, combined_total_, combined_total_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        phase_ = decode_phase::ESCAPE_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::ESCAPE_UPDATE) {
-                        u16 esc_total = len_escape_.root_sum();
-                        if (!coder_.try_threshold_val(in_ptr, in_end, esc_total, threshold_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        auto [sym, lt] = len_escape_.navigate_to_symbol(threshold_);
-                        nav_symbol_ = sym;
-                        nav_lt_ = lt;
-                        nav_freq_ = len_escape_.symbol_freq(sym);
-                        phase_ = decode_phase::ESCAPE_SYMBOL_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::ESCAPE_SYMBOL_UPDATE) {
-                        u16 esc_total = len_escape_.root_sum();
-                        if (!coder_.try_decode_update(in_ptr, in_end, nav_lt_, nav_lt_ + nav_freq_, esc_total, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-
-                        len_escape_.remove_symbol(nav_symbol_);
-                        if (len_escape_.root_sum() != 0) {
-                            len_escape_weight_ += LEN_STEP;
-                        } else {
-                            len_escape_weight_ = 0;
-                        }
-
-                        // Boost locality
-                        size_t start = (nav_symbol_ > LEN_LOCALITY) ? nav_symbol_ - LEN_LOCALITY : 0;
-                        size_t end = std::min(nav_symbol_ + LEN_LOCALITY, LEN_TABLE_SIZE - 1);
-                        for (size_t i = start; i < end; i++) {
-                            if (len_escape_.symbol_freq(i) > 0) {
-                                len_escape_.add_frequency(i, 1, TOTAL_MAX);
-                            }
-                        }
-                        code_value_ = nav_symbol_;
-                        phase_ = decode_phase::FINAL_UPDATE;
-                    }
+                if (!decode_symbol(io.in, io.in_end, input_finished)) return io.short_input(input_finished);
+                if (code_value_ >= SHORT_LEN_COUNT) {
+                    state_ = state::DECODE_LEN_EXTRA;
                 } else {
-                    // Decode from main table
-                    if (phase_ == decode_phase::MAIN_NAVIGATE) {
-                        auto [sym, lt] = len_main_.navigate_to_symbol(threshold_);
-                        nav_symbol_ = sym;
-                        nav_lt_ = lt;
-                        nav_freq_ = len_main_.symbol_freq(sym);
-                        phase_ = decode_phase::MAIN_UPDATE;
-                    }
-
-                    if (phase_ == decode_phase::MAIN_UPDATE) {
-                        if (!coder_.try_decode_update(in_ptr, in_end, nav_lt_, nav_lt_ + nav_freq_, combined_total_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
-                        code_value_ = nav_symbol_;
-                        phase_ = decode_phase::FINAL_UPDATE;
-                    }
-                }
-
-                if (phase_ == decode_phase::FINAL_UPDATE) {
-                    len_main_.add_frequency(code_value_, LEN_STEP, TOTAL_MAX);
-
-                    if (len_main_.symbol_freq(code_value_) == 3 * LEN_STEP) {
-                        if (len_escape_weight_ > LEN_STEP) {
-                            len_escape_weight_ -= LEN_STEP;
-                        }
-                    }
-
-                    // Compute raw_length
-                    if (code_value_ == SHORT_LEN_COUNT - 1) {
-                        raw_length_ = TOTAL_LENGTHS - 1;
-                        match_length_ = raw_length_ + MIN_MATCH;
-                        match_remaining_ = match_length_;
-                        phase_ = decode_phase::THRESHOLD;
-                        state_ = state::COPY_MATCH;
-                    } else if (code_value_ >= SHORT_LEN_COUNT) {
-                        // Need extra bits
-                        phase_ = decode_phase::THRESHOLD;
-                        state_ = state::DECODE_LEN_EXTRA;
-                    } else {
-                        raw_length_ = static_cast<u16>(code_value_);
-                        match_length_ = raw_length_ + MIN_MATCH;
-                        match_remaining_ = match_length_;
-                        phase_ = decode_phase::THRESHOLD;
-                        state_ = state::COPY_MATCH;
-                    }
+                    raw_length_ = code_value_ == SHORT_LEN_COUNT - 1 ? TOTAL_LENGTHS - 1 : static_cast<u16>(code_value_);
+                    match_length_ = raw_length_ + MIN_MATCH;
+                    match_remaining_ = match_length_;
+                    state_ = state::COPY_MATCH;
                 }
                 break;
             }
@@ -675,22 +465,12 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
             case state::DECODE_LEN_EXTRA: {
                 // Decode extra bits for long length
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, LONG_LEN_RANGE, threshold_, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, LONG_LEN_RANGE, threshold_, input_finished)) return io.short_input(input_finished);
                     phase_ = decode_phase::MAIN_UPDATE;
                 }
 
                 if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(in_ptr, in_end, threshold_, threshold_ + 1, LONG_LEN_RANGE, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, threshold_, threshold_ + 1, LONG_LEN_RANGE, input_finished)) return io.short_input(input_finished);
 
                     u32 base = static_cast<u32>(code_value_ - SHORT_LEN_COUNT);
                     u32 computed = (base << LONG_LEN_BITS) + threshold_ + SHORT_LEN_COUNT - 1;
@@ -708,8 +488,8 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 size_t capacity = window_.size();
 
                 while (match_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
-                        return stream_result::need_output(bytes_read(), bytes_written());
+                    if (io.out >= io.out_end) {
+                        return io.need_output();
                     }
 
                     size_t read_pos = (write_pos_ > match_position_)
@@ -717,7 +497,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                                           : capacity - 1 - match_position_ + write_pos_;
 
                     u8 match_byte = window_[read_pos];
-                    *out_ptr++ = match_byte;
+                    *io.out++ = match_byte;
                     window_[write_pos_] = match_byte;
 
                     write_pos_++;
@@ -743,7 +523,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 // =============================================================================
@@ -1150,17 +930,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    const byte* in_ptr = input.data();
-    const byte* in_end = input.data() + input.size();
-    byte* out_ptr = output.data();
-    byte* out_end = output.data() + output.size();
-
-    auto bytes_read = [&]() -> size_t {
-        return static_cast<size_t>(in_ptr - input.data());
-    };
-    auto bytes_written = [&]() -> size_t {
-        return static_cast<size_t>(out_ptr - output.data());
-    };
+    detail::decode_cursor io(input, output);
 
     while (state_ != state::DONE) {
         switch (state_) {
@@ -1205,12 +975,12 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                     }
 
                     u16 scaled_total = (!has_exclusions && scale_ > 0) ? static_cast<u16>(total_ << scale_) : total_;
-                    if (!coder_.try_threshold_val(in_ptr, in_end, scaled_total + escape_, threshold_, input_finished)) {
+                    if (!coder_.try_threshold_val(io.in, io.in_end, scaled_total + escape_, threshold_, input_finished)) {
                         if (input_finished) {
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     if (!has_exclusions && scale_ > 0) {
                         threshold_ >>= scale_;
@@ -1254,12 +1024,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
 
                     if (block_ != NULL_PTR) {
                         // Found symbol
-                        if (!coder_.try_decode_update(in_ptr, in_end, cumulative_, cumulative_ + symbol_freq_, scaled_total + escape_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
+                        if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + symbol_freq_, scaled_total + escape_, input_finished)) return io.short_input(input_finished);
 
                         if (ctx_total_freq_[idx] == 1 && initial_escape_[ctx_length_[idx]] > 0) {
                             initial_escape_[ctx_length_[idx]]--;
@@ -1283,12 +1048,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                         state_ = (decoded_symbol_ == ESCAPE_SYMBOL) ? state::DONE : state::UPDATE_MODEL;
                     } else {
                         // Escape
-                        if (!coder_.try_decode_update(in_ptr, in_end, scaled_total, scaled_total + escape_, scaled_total + escape_, input_finished)) {
-                            if (input_finished) {
-                                return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                            }
-                            return stream_result::need_input(bytes_read(), bytes_written());
-                        }
+                        if (!coder_.try_decode_update(io.in, io.in_end, scaled_total, scaled_total + escape_, scaled_total + escape_, input_finished)) return io.short_input(input_finished);
 
                         if (ctx_total_freq_[idx] == 1 && initial_escape_[ctx_length_[idx]] < ESCAPE_COUNTER_LIMIT) {
                             initial_escape_[ctx_length_[idx]]++;
@@ -1332,12 +1092,12 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                 u16 unmasked_count = 257 - static_cast<u16>(excluded_stack_.size());
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(in_ptr, in_end, unmasked_count, threshold_, input_finished)) {
+                    if (!coder_.try_threshold_val(io.in, io.in_end, unmasked_count, threshold_, input_finished)) {
                         if (input_finished) {
                             state_ = state::DONE;
-                            return stream_result::done(bytes_read(), bytes_written());
+                            return io.done();
                         }
-                        return stream_result::need_input(bytes_read(), bytes_written());
+                        return io.need_input();
                     }
                     symbol_ = 0;
                     cumulative_ = 0;
@@ -1358,12 +1118,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                 }
 
                 if (phase_ == decode_phase::UPDATE) {
-                    if (!coder_.try_decode_update(in_ptr, in_end, cumulative_, cumulative_ + 1, unmasked_count, input_finished)) {
-                        if (input_finished) {
-                            return crate::make_unexpected(error{error_code::InputBufferUnderflow});
-                        }
-                        return stream_result::need_input(bytes_read(), bytes_written());
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + 1, unmasked_count, input_finished)) return io.short_input(input_finished);
                     decoded_symbol_ = symbol_;
                     phase_ = decode_phase::THRESHOLD;
                     state_ = (decoded_symbol_ == ESCAPE_SYMBOL) ? state::DONE : state::UPDATE_MODEL;
@@ -1388,10 +1143,10 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
             }
 
             case state::OUTPUT_CHAR: {
-                if (out_ptr >= out_end) {
-                    return stream_result::need_output(bytes_read(), bytes_written());
+                if (io.out >= io.out_end) {
+                    return io.need_output();
                 }
-                *out_ptr++ = decoded_char_;
+                *io.out++ = decoded_char_;
                 advance_context(decoded_char_);
                 phase_ = decode_phase::THRESHOLD;
                 state_ = state::FIND_CONTEXT;
@@ -1403,7 +1158,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
         }
     }
 
-    return stream_result::done(bytes_read(), bytes_written());
+    return io.done();
 }
 
 }  // namespace crate

@@ -26,7 +26,7 @@ private:
     std::unique_ptr<impl> pimpl_;
 };
 
-/// Raw LZMA streaming decompressor (without xz container)
+/// LZMA-Alone streaming decompressor (.lzma files)
 class CRATE_EXPORT lzma_decompressor : public decompressor {
 public:
     lzma_decompressor();

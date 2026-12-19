@@ -1,8 +1,10 @@
+#include "fixture_io.hh"
+#include <crate/fs/fat_directory.hh>
+#include <cstring>
 #include <doctest/doctest.h>
 #include <crate/formats/floppy.hh>
 #include <crate/test_config.hh>
 #include <array>
-#include <fstream>
 #include <set>
 
 using namespace crate;
@@ -10,11 +12,6 @@ using namespace crate;
 namespace {
     const auto FLOPPY_DIR = test::floppy_dir();
 
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return byte_vector((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-    }
 }
 
 TEST_SUITE("FloppyImage - Basic") {
@@ -36,7 +33,7 @@ TEST_SUITE("FloppyImage - Turbo Pascal Disks") {
         auto image_path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img";
         REQUIRE(std::filesystem::exists(image_path));
 
-        auto data = read_file(image_path);
+        auto data = ::test::read_file(image_path);
         REQUIRE(data.size() == 368640);  // 360KB floppy
 
         auto image = floppy_image::open(data);
@@ -59,7 +56,7 @@ TEST_SUITE("FloppyImage - Turbo Pascal Disks") {
         auto image_path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 2 of 3 - Help & Utilities.img";
         REQUIRE(std::filesystem::exists(image_path));
 
-        auto data = read_file(image_path);
+        auto data = ::test::read_file(image_path);
         REQUIRE(data.size() == 368640);
 
         auto image = floppy_image::open(data);
@@ -74,7 +71,7 @@ TEST_SUITE("FloppyImage - Turbo Pascal Disks") {
         auto image_path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 3 of 3 - BGI, Demos, Doc, & Turbo3.img";
         REQUIRE(std::filesystem::exists(image_path));
 
-        auto data = read_file(image_path);
+        auto data = ::test::read_file(image_path);
         REQUIRE(data.size() == 368640);
 
         auto image = floppy_image::open(data);
@@ -137,5 +134,29 @@ TEST_SUITE("FloppyImage - Turbo Pascal Disks") {
         }
 
         CHECK(failed == 0);
+    }
+}
+
+TEST_CASE("FAT only attaches a pending long name to the adjacent short entry") {
+    for (const auto marker : {'D', 'V', '.', '-'}) {
+        CAPTURE(marker);
+        byte_vector data(96, 0);
+        data[0] = 0x41;
+        data[1] = 'X';
+        data[11] = 0x0f;
+        if (marker == 'D') data[32] = 0xe5;
+        if (marker == 'V') {
+            data[32] = 'V';
+            data[43] = 8;
+        }
+        if (marker == '.') {
+            data[32] = '.';
+            data[33] = ' ';
+        }
+        std::memcpy(data.data() + (marker == '-' ? 32 : 64), "SHORT   TXT", 11);
+        fs::directory_reader reader(data);
+        auto entry = reader.next();
+        REQUIRE(entry.has_value());
+        CHECK(entry->name == (marker == '-' ? "X" : "SHORT.TXT"));
     }
 }

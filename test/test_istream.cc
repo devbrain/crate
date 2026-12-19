@@ -1,3 +1,8 @@
+#include "temp_directory.hh"
+#include "fixture_io.hh"
+#ifdef CRATE_WITH_BROTLI
+#include <crate/compression/brotli.hh>
+#endif
 #include <doctest/doctest.h>
 #include <crate/test_config.hh>
 #include <crate/core/system.hh>
@@ -52,14 +57,6 @@ namespace {
                           std::istreambuf_iterator<char>());
     }
 
-    // Helper: read a file into a byte_vector
-    byte_vector read_file(const std::filesystem::path& path) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return {};
-        return byte_vector((std::istreambuf_iterator<char>(f)),
-                           std::istreambuf_iterator<char>());
-    }
-
     // Helper: verify extract_stream matches extract for every file in an archive.
     // Requires at least one file to actually be verified (no vacuous passes).
     void verify_extract_stream(crate::archive& ar, const char* label) {
@@ -68,7 +65,7 @@ namespace {
             if (entry.is_directory) continue;
 
             auto content = ar.extract(entry);
-            if (!content.has_value()) continue; // skip encrypted / unsupported entries
+            REQUIRE_MESSAGE(content.has_value(), label << ": extract failed for " << entry.name);
 
             auto stream = ar.extract_stream(entry);
             REQUIRE_MESSAGE(stream.has_value(),
@@ -85,41 +82,50 @@ namespace {
         REQUIRE_MESSAGE(checked > 0, label << ": no files were verified — test is vacuous");
     }
 
-    // Helper: verify open(path) and open(istream) produce identical results.
-    // ArchiveT must have open(path) and open(istream&).
     template<typename ArchiveT>
-    void verify_path_vs_istream(const std::filesystem::path& path, const char* label) {
-        auto archive_path = ArchiveT::open(path);
-        REQUIRE_MESSAGE(archive_path.has_value(), label << ": open(path) failed");
+    void verify_open_modes(const std::filesystem::path& path, const char* label) {
+        INFO(label);
+        auto from_path = ArchiveT::open(path);
+        REQUIRE(from_path.has_value());
+        auto bytes = ::test::read_file(path);
+        auto from_span = ArchiveT::open(byte_span(bytes));
+        REQUIRE(from_span.has_value());
+        std::fill(bytes.begin(), bytes.end(), 0);
 
         std::ifstream file(path, std::ios::binary);
-        REQUIRE(file.good());
-        auto archive_stream = ArchiveT::open(file);
-        REQUIRE_MESSAGE(archive_stream.has_value(), label << ": open(istream) failed");
-
-        auto& files_path = (*archive_path)->files();
-        auto& files_stream = (*archive_stream)->files();
-        REQUIRE_MESSAGE(files_path.size() == files_stream.size(),
-            label << ": file count differs (path=" << files_path.size()
-                  << " stream=" << files_stream.size() << ")");
-
-        size_t compared = 0;
-        for (size_t i = 0; i < files_path.size(); ++i) {
-            CHECK(files_path[i].name == files_stream[i].name);
-            CHECK(files_path[i].uncompressed_size == files_stream[i].uncompressed_size);
-
-            if (files_path[i].is_directory) continue;
-
-            auto content_path = (*archive_path)->extract(files_path[i]);
-            auto content_stream = (*archive_stream)->extract(files_stream[i]);
-            if (!content_path.has_value()) continue; // skip unextractable
-            REQUIRE_MESSAGE(content_stream.has_value(),
-                label << ": stream extract failed for " << files_stream[i].name);
-            CHECK_MESSAGE(*content_path == *content_stream,
-                label << ": content differs for " << files_path[i].name);
-            ++compared;
+        auto from_stream = ArchiveT::open(file);
+        REQUIRE(from_stream.has_value());
+#ifdef CRATE_WITH_LIBARCHIVE
+        // libarchive callbacks seek on the caller's live stream.
+        if constexpr (!std::is_same_v<ArchiveT, libarchive_archive>)
+#endif
+        {
+            file.close();
         }
-        REQUIRE_MESSAGE(compared > 0, label << ": no files compared — test is vacuous");
+
+        const auto& expected = (*from_path)->files();
+        REQUIRE_FALSE(expected.empty());
+        for (auto* candidate : {from_span->get(), from_stream->get()}) {
+            REQUIRE(candidate->files().size() == expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const auto& file_entry = candidate->files()[i];
+                CAPTURE(file_entry.name);
+                CHECK(file_entry.name == expected[i].name);
+                CHECK(file_entry.is_directory == expected[i].is_directory);
+                CHECK(file_entry.is_encrypted == expected[i].is_encrypted);
+                CHECK(file_entry.compressed_size == expected[i].compressed_size);
+                CHECK(file_entry.uncompressed_size == expected[i].uncompressed_size);
+                if (file_entry.is_directory) continue;
+                auto content = (*from_path)->extract(expected[i]);
+                REQUIRE(content.has_value());
+                auto actual = candidate->extract(file_entry);
+                REQUIRE(actual.has_value());
+                CHECK(*actual == *content);
+            }
+        }
+        auto missing = ArchiveT::open(path / "missing");
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error().code() == error_code::FileNotFound);
     }
 
     // A streambuf that is non-seekable (returns -1 for tellg).
@@ -374,158 +380,7 @@ TEST_SUITE("Archive open(istream)") {
         CHECK(text == "This is a test file for ZIP archive testing.\n");
     }
 
-    TEST_CASE("ARJ: open from istream") {
-        auto path = ARJ_DIR / "stored.arj";
-        REQUIRE(std::filesystem::exists(path));
 
-        std::ifstream file(path, std::ios::binary);
-        auto archive = arj_archive::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-
-        for (const auto& entry : (*archive)->files()) {
-            if (entry.is_directory) continue;
-            auto content = (*archive)->extract(entry);
-            CHECK(content.has_value());
-        }
-    }
-
-    TEST_CASE("CAB: open from istream") {
-        auto path = CAB_DIR / "simple.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = cab_archive::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("ARC: open from istream") {
-        auto path = ARC_DIR / "store.arc";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = arc_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-    TEST_CASE("LHA: open from istream") {
-        auto path = LHA_DIR / "lha255e" / "lh5.lzh";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = lha_archive::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("ZOO: open from istream") {
-        auto path = ZOO_DIR / "store.zoo";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = zoo_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-    TEST_CASE("RAR: open from istream") {
-        auto path = RAR_DIR / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = rar_archive::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("ACE: open from istream") {
-        auto path = ACE_DIR / "license1.ace";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = ace_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-    TEST_CASE("HA: open from istream") {
-        auto path = HA_DIR / "copy.ha";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = ha_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-    TEST_CASE("HYP: open from istream") {
-        auto path = HYP_DIR / "stored.hyp";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = hyp_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-    TEST_CASE("CHM: open from istream") {
-        auto path = CHM_DIR / "main.chm";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = chm_archive::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Floppy: open from istream") {
-        auto path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = floppy_image::open(file);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("StuffIt: open from istream") {
-        auto path = STUFFIT_DIR / "test_m0.sit";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = stuffit_archive::open(file);
-        REQUIRE(archive.has_value());
-        REQUIRE(!(*archive)->files().empty());
-        auto content = (*archive)->extract((*archive)->files()[0]);
-        CHECK(content.has_value());
-    }
-
-#ifdef CRATE_WITH_LIBARCHIVE
-    TEST_CASE("libarchive: open from istream") {
-        auto path = ZIP_DIR / "stored.zip";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto archive = libarchive_archive::open(file);
-        REQUIRE(archive.has_value());
-        auto& files = (*archive)->files();
-        REQUIRE(!files.empty());
-        auto content = (*archive)->extract(files[0]);
-        CHECK(content.has_value());
-    }
-#endif
 }
 
 // ============================================================================
@@ -533,79 +388,53 @@ TEST_SUITE("Archive open(istream)") {
 // ============================================================================
 
 TEST_SUITE("Archive open(istream) equivalence") {
-    TEST_CASE("ZIP: path vs istream equivalence") {
-        auto path = ZIP_DIR / "multiple.zip";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<zip_archive>(path, "ZIP-multiple");
+    TEST_CASE("Owned input survives source closure across compression methods") {
+        verify_open_modes<ace_archive>(ACE_DIR / "license1.ace", "ACE1");
+        verify_open_modes<ace_archive>(ACE_DIR / "license2.ace", "ACE2");
+        for (const auto* file : {"crunch.arc", "crunch2.arc", "squashed.arc"}) {
+            verify_open_modes<arc_archive>(ARC_DIR / file, file);
+        }
+        verify_open_modes<arj_archive>(ARJ_DIR / "method1.arj", "ARJ1");
+        verify_open_modes<cab_archive>(CAB_DIR / "mspack/mszip_lzx_qtm.cab", "CAB mixed");
+        verify_open_modes<cab_archive>(CAB_DIR / "mspack/reserve_HFD.cab", "CAB reserve");
+        verify_open_modes<zoo_archive>(ZOO_DIR / "default.zoo", "ZOO LZW");
     }
 
-    TEST_CASE("ARJ: path vs istream equivalence") {
-        auto path = ARJ_DIR / "stored.arj";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<arj_archive>(path, "ARJ-stored");
+    TEST_CASE("A non-seekable ZIP is owned and empty archive errors agree") {
+        auto bytes = ::test::read_file(ZIP_DIR / "stored.zip");
+        auto from_stream = [&] {
+            non_seekable_streambuf buf(std::string(bytes.begin(), bytes.end()));
+            std::istream stream(&buf);
+            return zip_archive::open(stream);
+        }();
+        REQUIRE(from_stream.has_value());
+        REQUIRE_FALSE((*from_stream)->files().empty());
+        CHECK((*from_stream)->extract((*from_stream)->files().front()).has_value());
+        std::istringstream empty;
+        auto stream_error = zip_archive::open(empty);
+        auto span_error = zip_archive::open(byte_span{});
+        REQUIRE_FALSE(stream_error.has_value());
+        REQUIRE_FALSE(span_error.has_value());
+        CHECK(stream_error.error().code() == span_error.error().code());
     }
 
-    TEST_CASE("ARC: path vs istream equivalence") {
-        auto path = ARC_DIR / "store.arc";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<arc_archive>(path, "ARC-store");
-    }
-
-    TEST_CASE("CAB: path vs istream equivalence") {
-        auto path = CAB_DIR / "simple.cab";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<cab_archive>(path, "CAB-simple");
-    }
-
-    TEST_CASE("LHA: path vs istream equivalence") {
-        auto path = LHA_DIR / "lha255e" / "lh5.lzh";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<lha_archive>(path, "LHA-lh5");
-    }
-
-    TEST_CASE("ZOO: path vs istream equivalence") {
-        auto path = ZOO_DIR / "store.zoo";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<zoo_archive>(path, "ZOO-store");
-    }
-
-    TEST_CASE("RAR: path vs istream equivalence") {
-        auto path = RAR_DIR / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<rar_archive>(path, "RAR-test01");
-    }
-
-    TEST_CASE("HA: path vs istream equivalence") {
-        auto path = HA_DIR / "copy.ha";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<ha_archive>(path, "HA-copy");
-    }
-
-    TEST_CASE("HYP: path vs istream equivalence") {
-        auto path = HYP_DIR / "stored.hyp";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<hyp_archive>(path, "HYP-stored");
-    }
-
-    TEST_CASE("CHM: path vs istream equivalence") {
-        auto path = CHM_DIR / "main.chm";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<chm_archive>(path, "CHM-main");
-    }
-
-    TEST_CASE("Floppy: path vs istream equivalence") {
-        auto path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<floppy_image>(path, "Floppy-disk1");
-    }
-
+    TEST_CASE("Path, memory and stream listings and extracted bytes agree") {
+        verify_open_modes<zip_archive>(ZIP_DIR / "multiple.zip", "ZIP-multiple");
+        verify_open_modes<zip_archive>(ZIP_DIR / "with_empty.zip", "ZIP-empty");
+        verify_open_modes<arj_archive>(ARJ_DIR / "stored.arj", "ARJ-stored");
+        verify_open_modes<arc_archive>(ARC_DIR / "store.arc", "ARC-store");
+        verify_open_modes<cab_archive>(CAB_DIR / "simple.cab", "CAB-simple");
+        verify_open_modes<lha_archive>(LHA_DIR / "lha255e" / "lh5.lzh", "LHA-lh5");
+        verify_open_modes<zoo_archive>(ZOO_DIR / "store.zoo", "ZOO-store");
+        verify_open_modes<rar_archive>(RAR_DIR / "unrar_test_01.rar", "RAR-test01");
+        verify_open_modes<ha_archive>(HA_DIR / "copy.ha", "HA-copy");
+        verify_open_modes<hyp_archive>(HYP_DIR / "stored.hyp", "HYP-stored");
+        verify_open_modes<chm_archive>(CHM_DIR / "main.chm", "CHM-main");
+        verify_open_modes<floppy_image>(FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img", "Floppy-disk1");
 #ifdef CRATE_WITH_LIBARCHIVE
-    TEST_CASE("libarchive: path vs istream equivalence") {
-        auto path = ZIP_DIR / "stored.zip";
-        REQUIRE(std::filesystem::exists(path));
-        verify_path_vs_istream<libarchive_archive>(path, "libarchive-zip");
-    }
+        verify_open_modes<libarchive_archive>(ZIP_DIR / "stored.zip", "libarchive-zip");
 #endif
+    }
 }
 
 // ============================================================================
@@ -618,7 +447,7 @@ TEST_SUITE("Archive open(istream) non-zero offset") {
         auto zip_path = ZIP_DIR / "stored.zip";
         REQUIRE(std::filesystem::exists(zip_path));
 
-        auto zip_data = read_file(zip_path);
+        auto zip_data = ::test::read_file(zip_path);
         REQUIRE(!zip_data.empty());
 
         // Prepend 16 garbage bytes
@@ -626,7 +455,8 @@ TEST_SUITE("Archive open(istream) non-zero offset") {
         combined.insert(combined.end(), zip_data.begin(), zip_data.end());
 
         // Write to a temp file
-        auto tmp_path = std::filesystem::temp_directory_path() / "test_offset.bin";
+        ::test::temp_directory tmp;
+        const auto tmp_path = tmp.path / "test_offset.bin";
         {
             std::ofstream out(tmp_path, std::ios::binary);
             out.write(reinterpret_cast<const char*>(combined.data()),
@@ -651,7 +481,6 @@ TEST_SUITE("Archive open(istream) non-zero offset") {
             CHECK(text == "Hello, World!\n");
         }
 
-        std::filesystem::remove(tmp_path);
     }
 }
 
@@ -675,143 +504,33 @@ TEST_SUITE("extract_stream") {
         CHECK(read_all(**stream) == "Hello, World!\n");
     }
 
-    TEST_CASE("ZIP deflated: extract_stream matches extract") {
-        auto path = ZIP_DIR / "deflated.zip";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = zip_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ZIP-deflated");
-    }
-
-    TEST_CASE("ZIP multiple files: extract_stream matches extract") {
-        auto path = ZIP_DIR / "multiple.zip";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = zip_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ZIP-multiple");
-    }
-
-    TEST_CASE("ARJ: extract_stream matches extract") {
-        auto path = ARJ_DIR / "stored.arj";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = arj_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ARJ-stored");
-    }
-
-    TEST_CASE("ARC: extract_stream matches extract") {
-        auto path = ARC_DIR / "store.arc";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = arc_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ARC-store");
-    }
-
-    TEST_CASE("CAB: extract_stream matches extract") {
-        auto path = CAB_DIR / "simple.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = cab_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "CAB-simple");
-    }
-
-    TEST_CASE("LHA: extract_stream matches extract") {
-        auto path = LHA_DIR / "lha255e" / "lh5.lzh";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = lha_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "LHA-lh5");
-    }
-
-    TEST_CASE("ZOO: extract_stream matches extract") {
-        auto path = ZOO_DIR / "store.zoo";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = zoo_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ZOO-store");
-    }
-
-    TEST_CASE("RAR: extract_stream matches extract") {
-        auto path = RAR_DIR / "unrar_test_01.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = rar_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "RAR-test01");
-    }
-
-    TEST_CASE("ACE: extract_stream matches extract") {
-        auto path = ACE_DIR / "license1.ace";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = ace_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "ACE-license1");
-    }
-
-    TEST_CASE("HA: extract_stream matches extract") {
-        auto path = HA_DIR / "copy.ha";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = ha_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "HA-copy");
-    }
-
-    TEST_CASE("HYP: extract_stream matches extract") {
-        auto path = HYP_DIR / "stored.hyp";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = hyp_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "HYP-stored");
-    }
-
-    TEST_CASE("CHM: extract_stream matches extract") {
-        auto path = CHM_DIR / "main.chm";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = chm_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "CHM-main");
-    }
-
-    TEST_CASE("Floppy: extract_stream matches extract") {
-        auto path = FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = floppy_image::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "Floppy-disk1");
-    }
-
-    TEST_CASE("StuffIt: extract_stream matches extract") {
-        auto path = STUFFIT_DIR / "test_m0.sit";
-        REQUIRE(std::filesystem::exists(path));
-
-        std::ifstream file(path, std::ios::binary);
-        auto ar = stuffit_archive::open(file);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "StuffIt-m0");
-    }
-
+    TEST_CASE("Archive extract_stream matches member bytes") {
+        auto check = []<class Archive>(const std::filesystem::path& path, const char* label) {
+            CAPTURE(path);
+            std::ifstream file(path, std::ios::binary);
+            REQUIRE(file.good());
+            auto archive = Archive::open(file);
+            REQUIRE(archive);
+            verify_extract_stream(**archive, label);
+        };
+        check.operator()<zip_archive>(ZIP_DIR / "deflated.zip", "ZIP-deflated");
+        check.operator()<zip_archive>(ZIP_DIR / "multiple.zip", "ZIP-multiple");
+        check.operator()<arj_archive>(ARJ_DIR / "stored.arj", "ARJ-stored");
+        check.operator()<arc_archive>(ARC_DIR / "store.arc", "ARC-store");
+        check.operator()<cab_archive>(CAB_DIR / "simple.cab", "CAB-simple");
+        check.operator()<lha_archive>(LHA_DIR / "lha255e" / "lh5.lzh", "LHA-lh5");
+        check.operator()<zoo_archive>(ZOO_DIR / "store.zoo", "ZOO-store");
+        check.operator()<rar_archive>(RAR_DIR / "unrar_test_01.rar", "RAR-test01");
+        check.operator()<ace_archive>(ACE_DIR / "license1.ace", "ACE-license1");
+        check.operator()<ha_archive>(HA_DIR / "copy.ha", "HA-copy");
+        check.operator()<hyp_archive>(HYP_DIR / "stored.hyp", "HYP-stored");
+        check.operator()<chm_archive>(CHM_DIR / "main.chm", "CHM-main");
+        check.operator()<floppy_image>(FLOPPY_DIR / "Borland - Turbo Pascal v5.0 - Disk 1 of 3 - Install & Compiler.img", "Floppy-disk1");
+        check.operator()<stuffit_archive>(STUFFIT_DIR / "test_m0.sit", "StuffIt-m0");
 #ifdef CRATE_WITH_LIBARCHIVE
-    TEST_CASE("libarchive: extract_stream matches extract") {
-        auto path = ZIP_DIR / "stored.zip";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto ar = libarchive_archive::open(path);
-        REQUIRE(ar.has_value());
-        verify_extract_stream(**ar, "libarchive-zip");
-    }
+        check.operator()<libarchive_archive>(ZIP_DIR / "stored.zip", "libarchive-zip");
 #endif
+    }
 
     TEST_CASE("extract_stream from istream-opened archive") {
         auto path = ZIP_DIR / "stored.zip";
@@ -833,9 +552,9 @@ TEST_SUITE("Decompressor istream factories") {
         auto gz_path = GZ_DIR / "LICENSE.gz";
         REQUIRE(std::filesystem::exists(gz_path));
 
-        auto gz_data = read_file(gz_path);
+        auto gz_data = ::test::read_file(gz_path);
         REQUIRE(!gz_data.empty());
-        auto expected = read_file(LICENSE_FILE);
+        auto expected = ::test::read_file(LICENSE_FILE);
         REQUIRE(!expected.empty());
 
         gzip_decompressor dec;
@@ -851,118 +570,187 @@ TEST_SUITE("Decompressor istream factories") {
         CHECK(result->finished());
     }
 
-    TEST_CASE("make_gzip_istream decompresses LICENSE.gz") {
-        auto gz_path = GZ_DIR / "LICENSE.gz";
-        REQUIRE(std::filesystem::exists(gz_path));
-
-        auto expected = read_file(LICENSE_FILE);
-        REQUIRE(!expected.empty());
-
-        std::ifstream gz_file(gz_path, std::ios::binary);
-        REQUIRE(gz_file.good());
-        auto stream = make_gzip_istream(gz_file);
-        REQUIRE(stream != nullptr);
-
-        std::string decompressed = read_all(*stream);
-        CHECK(decompressed.size() == expected.size());
-        CHECK(std::equal(expected.begin(), expected.end(),
-                         reinterpret_cast<const byte*>(decompressed.data()),
-                         reinterpret_cast<const byte*>(decompressed.data()) + decompressed.size()));
-    }
-
-    TEST_CASE("make_inflate_istream factory creates valid stream") {
-        std::istringstream empty_stream("");
-        auto stream = make_inflate_istream(empty_stream);
-        REQUIRE(stream != nullptr);
-    }
-
-    TEST_CASE("make_zlib_istream factory creates valid stream") {
-        std::istringstream empty_stream("");
-        auto stream = make_zlib_istream(empty_stream);
-        REQUIRE(stream != nullptr);
-    }
-
+    TEST_CASE("Stream factories decode the complete LICENSE payload") {
+        const auto expected = ::test::read_file(LICENSE_FILE);
+        REQUIRE(expected.size() == 11357);
+        auto check = [&](const std::filesystem::path& path, auto factory) {
+            CAPTURE(path);
+            std::ifstream input(path, std::ios::binary);
+            REQUIRE(input.good());
+            auto stream = factory(input);
+            REQUIRE(stream);
+            CHECK(read_all(*stream) == std::string(expected.begin(), expected.end()));
+        };
+        check(GZ_DIR / "LICENSE.gz", make_gzip_istream);
 #ifdef CRATE_WITH_BZIP2
-    TEST_CASE("make_bzip2_istream decompresses LICENSE.bz2") {
-        auto bz2_path = BZ2_DIR / "LICENSE.bz2";
-        REQUIRE(std::filesystem::exists(bz2_path));
-
-        auto expected = read_file(LICENSE_FILE);
-        REQUIRE(!expected.empty());
-
-        std::ifstream bz2_file(bz2_path, std::ios::binary);
-        REQUIRE(bz2_file.good());
-        auto stream = make_bzip2_istream(bz2_file);
-        REQUIRE(stream != nullptr);
-
-        std::string decompressed = read_all(*stream);
-        CHECK(decompressed.size() == expected.size());
-        CHECK(std::equal(expected.begin(), expected.end(),
-                         reinterpret_cast<const byte*>(decompressed.data()),
-                         reinterpret_cast<const byte*>(decompressed.data()) + decompressed.size()));
-    }
+        check(BZ2_DIR / "LICENSE.bz2", make_bzip2_istream);
 #endif
-
 #ifdef CRATE_WITH_XZ
-    TEST_CASE("make_xz_istream decompresses LICENSE.xz") {
-        auto xz_path = XZ_DIR / "LICENSE.xz";
-        REQUIRE(std::filesystem::exists(xz_path));
-
-        auto expected = read_file(LICENSE_FILE);
-        REQUIRE(!expected.empty());
-
-        std::ifstream xz_file(xz_path, std::ios::binary);
-        REQUIRE(xz_file.good());
-        auto stream = make_xz_istream(xz_file);
-        REQUIRE(stream != nullptr);
-
-        std::string decompressed = read_all(*stream);
-        CHECK(decompressed.size() == expected.size());
-        CHECK(std::equal(expected.begin(), expected.end(),
-                         reinterpret_cast<const byte*>(decompressed.data()),
-                         reinterpret_cast<const byte*>(decompressed.data()) + decompressed.size()));
-    }
+        check(XZ_DIR / "LICENSE.xz", make_xz_istream);
 #endif
-
 #ifdef CRATE_WITH_ZSTD
-    TEST_CASE("make_zstd_istream decompresses LICENSE.zst") {
-        auto zst_path = ZSTD_DIR / "LICENSE.zst";
-        REQUIRE(std::filesystem::exists(zst_path));
-
-        auto expected = read_file(LICENSE_FILE);
-        REQUIRE(!expected.empty());
-
-        std::ifstream zst_file(zst_path, std::ios::binary);
-        REQUIRE(zst_file.good());
-        auto stream = make_zstd_istream(zst_file);
-        REQUIRE(stream != nullptr);
-
-        std::string decompressed = read_all(*stream);
-        CHECK(decompressed.size() == expected.size());
-        CHECK(std::equal(expected.begin(), expected.end(),
-                         reinterpret_cast<const byte*>(decompressed.data()),
-                         reinterpret_cast<const byte*>(decompressed.data()) + decompressed.size()));
-    }
+        check(ZSTD_DIR / "LICENSE.zst", make_zstd_istream);
 #endif
+#ifdef CRATE_WITH_BROTLI
+        check(BROTLI_DIR / "LICENSE.br", make_brotli_istream);
+#endif
+    }
+
+    TEST_CASE("DEFLATE wrappers retain history across output buffers") {
+        // Python zlib.compressobj with wbits -15, 15 and 31 respectively.
+        auto check = []<class Decoder>(const char* suffix, auto factory) {
+            CAPTURE(suffix);
+            for (unsigned repeats : {64u, 6000u}) {
+                CAPTURE(repeats);
+                std::string expected;
+                for (unsigned i = 0; i < repeats; ++i) expected += "Crate streaming review. ";
+                auto path = TESTDATA_DIR / "inflate" / (std::to_string(repeats) + suffix);
+                std::ifstream input(path, std::ios::binary);
+                REQUIRE(input.good());
+                CHECK(read_all(*factory(input)) == expected);
+                const auto bytes = ::test::read_file(path);
+                Decoder decoder;
+                for (size_t size : {size_t{128}, size_t{8192}, expected.size()}) {
+                    CAPTURE(size);
+                    decoder.reset();
+                    size_t total = 0;
+                    decoder.set_progress_callback([&](size_t n, size_t) { total += n; });
+                    std::string result;
+                    byte_vector buffer(size);
+                    byte_span unread(bytes);
+                    for (;;) {
+                        auto r = decoder.decompress_some(unread, buffer, true);
+                        REQUIRE(r.has_value());
+                        REQUIRE(r->bytes_read <= unread.size());
+                        REQUIRE(r->bytes_written <= size);
+                        unread = unread.subspan(r->bytes_read);
+                        result.append(reinterpret_cast<const char*>(buffer.data()), r->bytes_written);
+                        if (r->finished()) break;
+                        REQUIRE(r->progressed());
+                        REQUIRE(result.size() <= expected.size());
+                    }
+                    CHECK(total == expected.size());
+                    CHECK(result == expected);
+                }
+            }
+        };
+        SUBCASE("raw") { check.operator()<inflate_decompressor>(".raw", make_inflate_istream); }
+        SUBCASE("zlib") { check.operator()<zlib_decompressor>(".zlib", make_zlib_istream); }
+        SUBCASE("gzip") { check.operator()<gzip_decompressor>(".gzip", make_gzip_istream); }
+    }
+
+    TEST_CASE("Inflate rejects truncated data and preserves zlib checksum errors until reset") {
+        const auto raw = ::test::read_file(TESTDATA_DIR / "inflate/64.raw");
+        auto zlib = ::test::read_file(TESTDATA_DIR / "inflate/64.zlib");
+        REQUIRE_FALSE(raw.empty());
+        REQUIRE_FALSE(zlib.empty());
+        byte_vector output(1536);
+        CHECK_FALSE(inflate_decompressor{}.decompress(byte_span(raw).first(raw.size() - 1), output));
+        zlib_decompressor decoder;
+        zlib.back() ^= 1;
+        auto result = decoder.decompress_some(zlib, output, true);
+        REQUIRE_FALSE(result);
+        CHECK(result.error().code() == error_code::CorruptData);
+        CHECK_FALSE(decoder.decompress_some({}, output, true));
+        decoder.reset();
+        zlib.back() ^= 1;
+        auto valid = decoder.decompress(zlib, output);
+        REQUIRE(valid);
+        CHECK(*valid == output.size());
+    }
+
+    TEST_CASE("Split gzip header reports output pressure and accounts for each input byte once") {
+        const auto input = ::test::read_file(TESTDATA_DIR / "inflate/6000.gzip");
+        for (size_t split = 1; split <= 10; ++split) {
+            CAPTURE(split);
+            gzip_decompressor decoder;
+            byte_vector buffer(128);
+            auto prefix = decoder.decompress_some(byte_span(input).first(split), buffer, false);
+            REQUIRE(prefix.has_value());
+            REQUIRE(prefix->bytes_read == split);
+            REQUIRE(prefix->bytes_written == 0);
+            auto r = decoder.decompress_some(byte_span(input).subspan(split), buffer, true);
+            REQUIRE(r.has_value());
+            CHECK(r->status == decode_status::needs_more_output);
+            CHECK(r->bytes_written == buffer.size());
+            CHECK(r->bytes_read < input.size() - split);
+            auto drain = decoder.decompress_some({}, buffer, false);
+            REQUIRE(drain.has_value());
+            CHECK(drain->bytes_read == 0);
+            CHECK(drain->bytes_written == buffer.size());
+        }
+    }
+}
 
 #ifdef CRATE_WITH_BROTLI
-    TEST_CASE("make_brotli_istream decompresses LICENSE.br") {
-        auto br_path = BROTLI_DIR / "LICENSE.br";
-        REQUIRE(std::filesystem::exists(br_path));
-
-        auto expected = read_file(LICENSE_FILE);
-        REQUIRE(!expected.empty());
-
-        std::ifstream br_file(br_path, std::ios::binary);
-        REQUIRE(br_file.good());
-        auto stream = make_brotli_istream(br_file);
-        REQUIRE(stream != nullptr);
-
-        std::string decompressed = read_all(*stream);
-        CHECK(decompressed.size() == expected.size());
-        CHECK(std::equal(expected.begin(), expected.end(),
-                         reinterpret_cast<const byte*>(decompressed.data()),
-                         reinterpret_cast<const byte*>(decompressed.data()) + decompressed.size()));
+TEST_CASE("One-shot Brotli rejects incomplete output even when all input is consumed") {
+    const auto input = ::test::read_file(BROTLI_DIR / "LICENSE.br");
+    const auto expected = ::test::read_file(LICENSE_FILE);
+    REQUIRE(expected.size() == 11357);
+    REQUIRE_FALSE(input.empty());
+    for (size_t n : {1u, 128u, 11356u, 11357u, 16384u}) {
+        CAPTURE(n);
+        byte_vector out(n);
+        if (n < expected.size()) {
+            const auto step = brotli_decompressor{}.decompress_some(input, out, true);
+            REQUIRE(step.has_value());
+            CHECK(step->status == decode_status::needs_more_output);
+            CHECK(step->bytes_read == input.size());
+            const auto result = brotli_decompressor{}.decompress(input, out);
+            CHECK_FALSE(result.has_value());
+            if (!result) CHECK(result.error().code() == error_code::OutputBufferOverflow);
+        } else {
+            const auto result = brotli_decompressor{}.decompress(input, out);
+            REQUIRE(result.has_value());
+            REQUIRE(*result == expected.size());
+            out.resize(*result);
+            CHECK(out == expected);
+        }
     }
+}
 #endif
+
+TEST_CASE("Gzip istream reads through header-only chunks") {
+    const auto expected = ::test::read_file(LICENSE_FILE);
+    REQUIRE(expected.size() == 11357);
+    for (size_t n : {1u, 4u, 8u, 16u, 32u, 64u, 1024u, 8192u}) {
+        CAPTURE(n);
+        std::ifstream file(GZ_DIR / "LICENSE.gz", std::ios::binary);
+        REQUIRE(file.good());
+        idecompressing_stream stream(file, std::make_unique<gzip_decompressor>(), n, 8192);
+        const auto data = read_all(stream);
+        CHECK(byte_vector(data.begin(), data.end()) == expected);
+        CHECK_FALSE(stream.has_decompression_error());
+    }
+}
+
+TEST_CASE("read_stream preserves an existing input failure") {
+    std::istringstream input("abc");
+    input.setstate(std::ios::failbit);
+    auto result = read_stream(input);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code() == error_code::ReadError);
+    CHECK(input.fail());
+}
+
+TEST_CASE("Gzip optional fields may cross any input boundary") {
+    auto input = ::test::read_file(TESTDATA_DIR / "inflate/64.gzip");
+    input[3] = 0x1e;
+    input.insert(input.begin() + 10, {2, 0, 'X', 'Y', 'f', 0, 'c', 0, 0, 0});
+    gzip_decompressor decoder;
+    byte_vector output(1600);
+    for (size_t i = 0; i < 20; ++i) {
+        auto step = decoder.decompress_some(byte_span(input).subspan(i, 1), output, false);
+        REQUIRE(step.has_value());
+        CHECK(step->bytes_read == 1);
+        CHECK(step->bytes_written == 0);
+    }
+    auto result = decoder.decompress_some(byte_span(input).subspan(20), output, true);
+    REQUIRE(result.has_value());
+    CHECK(result->finished());
+    CHECK(result->bytes_written == 1536);
+    for (size_t n : {9u, 11u, 15u, 19u, 22u}) {
+        decoder.reset();
+        CHECK_FALSE(decoder.decompress_some(byte_span(input).first(n), output, true).has_value());
+    }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
-#include <crate/core/bit_reader.hh>
+#include <crate/core/huffman.hh>
+#include <optional>
 
 #include <algorithm>
 #include <array>
@@ -17,75 +18,27 @@ enum class lzh_format {
     LH7   // 64KB window (used by ARJZ)
 };
 
-// Huffman tree for LZH decompression (streaming-capable)
-class CRATE_EXPORT lzh_huffman_tree {
+// LZH stores a constant tree as a symbol without any coded bits.
+class lzh_huffman_tree {
 public:
-    static constexpr unsigned MAX_CODES = 512;
-    static constexpr unsigned MAX_CODE_LENGTH = 16;
+    bool build_from_lengths(const std::vector<u8>& lengths) {
+        single_.reset();
+        return std::any_of(lengths.begin(), lengths.end(), [](u8 n) { return n != 0; }) &&
+               table_.build_msb(lengths).has_value();
+    }
 
-    lzh_huffman_tree() = default;
+    void build_single(unsigned symbol) { single_ = static_cast<u16>(symbol); }
 
-    void clear();
-
-    bool build_from_lengths(const std::vector<unsigned>& lengths);
-
-    // Build a tree with a single value (for ncodes=0 case)
-    void build_single(unsigned value);
-
-    // Try to decode a symbol using streaming bit reader
-    // Returns: true if symbol decoded, false if needs more input
-    // On success, 'out' contains the decoded symbol
-    // The reader must provide: try_peek_bits(n, out), remove_bits(n)
     template<typename Reader>
     result_t<bool> try_decode(Reader& reader, u16& out) {
-        if (is_single_) {
-            out = static_cast<u16>(single_value_);
-            return true;
-        }
-
-        if (max_length_ == 0) {
-            return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Empty Huffman tree"});
-        }
-
-        // Try lookup table first (8 bits) - but only if we have enough bits
-        u32 bits = 0;
-        if (reader.try_peek_bits(8, bits)) {
-            u16 entry = lookup_[bits & 0xFF];
-            if (entry != 0xFFFF) {
-                unsigned len = entry >> 12;
-                unsigned value = entry & 0x0FFF;
-                reader.remove_bits(len);
-                out = static_cast<u16>(value);
-                return true;
-            }
-        }
-
-        // A failed lookahead must leave the whole prefix for the retry.
-        for (unsigned len = 1; len <= max_length_; ++len) {
-            u32 code = 0;
-            if (!reader.try_peek_bits(len, code)) return false;
-            // Search for matching code
-            for (unsigned i = 0; i < codes_.size(); i++) {
-                if (lengths_[i] == len && codes_[i] == code) {
-                    reader.remove_bits(len);
-                    out = static_cast<u16>(i);
-                    return true;
-                }
-            }
-        }
-
-        return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Failed to decode Huffman symbol"});
+        if (!single_) return table_.try_decode_msb(reader, out);
+        out = *single_;
+        return true;
     }
 
 private:
-    void build_lookup_table();
-
-    std::vector<unsigned> codes_;
-    std::vector<unsigned> lengths_;
-    std::array<u16, 256> lookup_{};
-    unsigned max_length_ = 0;
-    unsigned single_value_ = 0;
-    bool is_single_ = false;
+    huffman_decoder<510> table_;
+    std::optional<u16> single_;
 };
 
 // LZH (LH5/LH6/LH7) decompressor - true streaming implementation
@@ -120,7 +73,6 @@ private:
         READ_CL_TREE_NCODES,     // Read 5 bits for codelengths tree size
         READ_CL_TREE_SINGLE,     // Read single value (if ncodes == 0)
         READ_CL_TREE_LENGTH,     // Read a code length (3 bits)
-        READ_CL_TREE_LENGTH_EXT, // Read extension bits for code length == 7
         READ_CL_TREE_SKIP,       // Read optional skip after position 2
         BUILD_CL_TREE,           // Build the codelengths tree
         READ_LIT_TREE_NCODES,    // Read 9 bits for literals tree size
@@ -131,7 +83,6 @@ private:
         READ_OFF_TREE_NCODES,    // Read offset tree size
         READ_OFF_TREE_SINGLE,    // Read single value (if ncodes == 0)
         READ_OFF_TREE_LENGTH,    // Read code lengths for offsets tree
-        READ_OFF_TREE_LENGTH_EXT,// Read extension bits for offset code length == 7
         BUILD_OFF_TREE,          // Build the offsets tree
         DECODE_SYMBOL,           // Decode a symbol from literals tree
         DECODE_OFFSET,           // Decode offset for a match
@@ -142,6 +93,7 @@ private:
 
     // Format parameters
     size_t window_size_ = 0;
+    bool lha_ = false;
     unsigned offsets_bits_ = 0;
     unsigned max_offset_codes_ = 0;
 
@@ -167,7 +119,7 @@ private:
     // Tree building state
     unsigned tree_ncodes_ = 0;          // Number of codes for current tree
     unsigned tree_index_ = 0;           // Current position in tree building
-    std::vector<unsigned> tree_lengths_; // Code lengths being built
+    std::vector<u8> tree_lengths_; // Code lengths being built
 
     // Code length reading state (for 3-bit + extension)
     unsigned code_length_value_ = 0;    // Current code length being read

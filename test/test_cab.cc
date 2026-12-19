@@ -334,117 +334,62 @@ TEST_SUITE("CabArchive - Bad Data") {
     }
 }
 
-TEST_SUITE("CabArchive - Reserve Headers") {
-    TEST_CASE("Reserve ---") {
-        auto path = test::mspack_test_dir() / "reserve_---.cab";
-        REQUIRE(std::filesystem::exists(path));
+TEST_CASE("CAB out-of-order offsets, eviction and callback reentry") {
+    auto archive = cab_archive::open(test::cab_dir() / "cache.cab");
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    REQUIRE(files.size() == 6);
+    auto check = [&](size_t i) {
+        CAPTURE(i);
+        auto data = (*archive)->extract(files[i]);
+        REQUIRE(data);
+        CHECK(*data == byte_vector{static_cast<byte>('A' + i)});
+        data->clear();
+    };
+    check(1);
+    bool nested = false;
+    (*archive)->set_byte_progress_callback([&](const file_entry&, size_t, size_t) {
+        if (nested) return;
+        nested = true;
+        // The four other folders evict the outer call's folder.
+        for (size_t i = 2; i < files.size(); ++i) check(i);
+    });
+    check(0);
+    CHECK(nested);
+    check(1);
+    check(0);
+    auto invalid = files[0];
+    invalid.folder_index = 0xfffd;
+    auto result = (*archive)->extract(invalid);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code() == error_code::FolderNotFound);
+}
 
+namespace {
+    void check_cab_members(const std::filesystem::path& path) {
+        CAPTURE(path);
         auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
+        REQUIRE(archive);
+        REQUIRE_FALSE((*archive)->files().empty());
         for (const auto& file : (*archive)->files()) {
+            CAPTURE(file.name);
             auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
+            REQUIRE(data);
             CHECK(data->size() == file.uncompressed_size);
         }
     }
+}
 
-    TEST_CASE("Reserve --D") {
-        auto path = test::mspack_test_dir() / "reserve_--D.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve -F-") {
-        auto path = test::mspack_test_dir() / "reserve_-F-.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve -FD") {
-        auto path = test::mspack_test_dir() / "reserve_-FD.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve H--") {
-        auto path = test::mspack_test_dir() / "reserve_H--.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve H-D") {
-        auto path = test::mspack_test_dir() / "reserve_H-D.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve HF-") {
-        auto path = test::mspack_test_dir() / "reserve_HF-.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Reserve HFD") {
-        auto path = test::mspack_test_dir() / "reserve_HFD.cab";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
+TEST_CASE("CabArchive - Reserve Headers") {
+    for (const auto* name : {"reserve_---.cab",
+                             "reserve_--D.cab",
+                             "reserve_-F-.cab",
+                             "reserve_-FD.cab",
+                             "reserve_H--.cab",
+                             "reserve_H-D.cab",
+                             "reserve_HF-.cab",
+                             "reserve_HFD.cab"}) {
+        check_cab_members(test::mspack_test_dir() / name);
     }
 }
 
@@ -718,83 +663,14 @@ TEST_SUITE("CabArchive - Partial Strings") {
     }
 }
 
-TEST_SUITE("CabArchive - Encoding Tests (test-cab)") {
-    TEST_CASE("Case-insensitive ASCII filenames") {
-        auto path = test::cab_dir() / "case-ascii.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("UTF-8 filenames") {
-        auto path = test::cab_dir() / "case-utf8.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("KOI8 encoded filenames") {
-        auto path = test::cab_dir() / "encoding-koi8.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Latin1 encoded filenames") {
-        auto path = test::cab_dir() / "encoding-latin1.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("Shift-JIS encoded filenames") {
-        auto path = test::cab_dir() / "encoding-sjis.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
-    }
-
-    TEST_CASE("UTF-8 stress test") {
-        auto path = test::cab_dir() / "utf8-stresstest.cab";
-        REQUIRE(std::filesystem::exists(path));
-        auto archive = cab_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-        for (const auto& file : (*archive)->files()) {
-            auto data = (*archive)->extract(file);
-            REQUIRE(data.has_value());
-            CHECK(data->size() == file.uncompressed_size);
-        }
+TEST_CASE("CabArchive - Encoding Tests (test-cab)") {
+    for (const auto* name : {"case-ascii.cab",
+                             "case-utf8.cab",
+                             "encoding-koi8.cab",
+                             "encoding-latin1.cab",
+                             "encoding-sjis.cab",
+                             "utf8-stresstest.cab"}) {
+        check_cab_members(test::cab_dir() / name);
     }
 }
 
