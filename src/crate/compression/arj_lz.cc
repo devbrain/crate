@@ -9,17 +9,16 @@ arj_method4_decompressor::arj_method4_decompressor(bool old_format) : old_format
 
 void arj_method4_decompressor::reset() {
     init_state();
+    clear_expected_output_size();
 }
 
 void arj_method4_decompressor::init_state() {
-    window_pos_ = 0;
-    std::fill(window_.begin(), window_.end(), u8(0));
+    window_.reset();
 
     reader_.reset();
 
     state_ = state::READ_LENGTH_PREFIX;
     length_ones_count_ = 0;
-    length_value_ = 0;
     match_length_ = 0;
     match_offset_ = 0;
     match_remaining_ = 0;
@@ -27,24 +26,45 @@ void arj_method4_decompressor::init_state() {
 }
 
 result_t<stream_result> arj_method4_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished), expected_output_size());
+}
+
+result_t<stream_result> arj_method4_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
 ) {
-    detail::decode_cursor io(input, output);
+    // Like ARJ's decode_f, stop at the member size: the zero bits that pad
+    // the last byte would otherwise start a literal.
+    const auto bounded = bounded_output(output);
+    if (!bounded) return crate::make_unexpected(bounded.error());
+    detail::decode_cursor io(input, *bounded);
+    auto finish = [&](decode_status status) {
+        auto result = account_output(io.bytes_read(), io.bytes_written(), status);
+        if (result.finished()) state_ = state::DONE;
+        return result;
+    };
+    auto short_input = [&]() -> result_t<stream_result> {
+        if (input_finished) return crate::make_unexpected(detail::unexpected_end("ARJ method 4"));
+        return finish(decode_status::needs_more_input);
+    };
 
     while (state_ != state::DONE) {
+        if (total_output_written() + io.bytes_written() >= expected_output_size()) {
+            state_ = state::DONE;
+            break;
+        }
         switch (state_) {
             case state::READ_LENGTH_PREFIX: {
                 // Read unary prefix: count consecutive 1s until we see a 0 (max 7)
                 while (length_ones_count_ < 7) {
                     u32 bit = 0;
                     if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) {
-                        if (input_finished) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
+                        // Input may end between tokens, short of the expected size.
+                        if (input_finished && length_ones_count_ == 0) return finish(decode_status::done);
+                        return short_input();
                     }
                     if (bit == 0) {
                         break;  // End of unary prefix
@@ -55,7 +75,7 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
                 // Old format has an extra bit after 7 ones
                 if (length_ones_count_ >= 7 && old_format_) {
                     u32 extra = 0;
-                    if (!reader_.try_read_bits(io.in, io.in_end, 1, extra)) return io.short_input(input_finished);
+                    if (!reader_.try_read_bits(io.in, io.in_end, 1, extra)) return short_input();
                     // Extra bit is consumed but not used
                 }
 
@@ -72,12 +92,10 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
             case state::READ_LENGTH_EXTRA: {
                 // Read 'length_ones_count_' more bits for the length value
                 u32 value_bits = 0;
-                if (!reader_.try_read_bits(io.in, io.in_end, length_ones_count_, value_bits)) return io.short_input(input_finished);
+                if (!reader_.try_read_bits(io.in, io.in_end, length_ones_count_, value_bits)) return short_input();
 
-                // length_value = (1 << ones_count) - 1 + value_bits
-                // This gives the length code, actual length = length_code + 2
-                length_value_ = ((1u << length_ones_count_) - 1) + value_bits;
-                match_length_ = length_value_ + 2;
+                // The length code is (1 << ones_count) - 1 + value_bits; the match is 2 longer.
+                match_length_ = ((1u << length_ones_count_) - 1) + value_bits + 2;
 
                 // Reset for next code
                 length_ones_count_ = 0;
@@ -89,32 +107,29 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
             }
 
             case state::READ_LITERAL: {
-                if (io.out == io.out_end) return io.need_output();
+                if (io.out == io.out_end) return finish(decode_status::needs_more_output);
                 u32 value = 0;
                 if (!reader_.try_read_bits(io.in, io.in_end, 8, value)) {
-                    if (input_finished) {
-                        // End of stream - if we have output, that's success
-                        if (io.bytes_written() > 0) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return crate::make_unexpected(error{error_code::InputBufferUnderflow});
+                    // The encoder pads the last byte with 1-7 zero bits, the first
+                    // of which reads as a literal prefix. A caller that offers more
+                    // output than the member holds reaches them.
+                    const unsigned rest = reader_.bits_in_buffer();
+                    u32 padding = 0;
+                    if (input_finished && rest < 7 && reader_.try_peek_bits(io.in, io.in_end, rest, padding) &&
+                        padding == 0) {
+                        return finish(decode_status::done);
                     }
-                    return io.need_input();
+                    return short_input();
                 }
 
                 u8 b = static_cast<u8>(value);
                 *io.out++ = b;
-                window_[window_pos_++ & WINDOW_MASK] = b;
+                window_.put(b);
 
                 // Reset for next code
                 length_ones_count_ = 0;
                 state_ = state::READ_LENGTH_PREFIX;
 
-                // Check if output buffer is full
-                if (io.out >= io.out_end) {
-                    return io.need_output();
-                }
                 break;
             }
 
@@ -122,7 +137,7 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
                 // Read unary prefix for offset: count consecutive 1s until 0 (max 4)
                 while (offset_ones_count_ < 4) {
                     u32 bit = 0;
-                    if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) return io.short_input(input_finished);
+                    if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) return short_input();
                     if (bit == 0) {
                         break;
                     }
@@ -132,7 +147,7 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
                 // Old format has an extra bit after 4 ones
                 if (offset_ones_count_ >= 4 && old_format_) {
                     u32 extra = 0;
-                    if (!reader_.try_read_bits(io.in, io.in_end, 1, extra)) return io.short_input(input_finished);
+                    if (!reader_.try_read_bits(io.in, io.in_end, 1, extra)) return short_input();
                 }
 
                 state_ = state::READ_OFFSET_EXTRA;
@@ -143,7 +158,7 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
                 // Read (9 + offset_ones_count_) bits for offset value
                 unsigned extra_bits = 9 + offset_ones_count_;
                 u32 value_bits = 0;
-                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits, value_bits)) return io.short_input(input_finished);
+                if (!reader_.try_read_bits(io.in, io.in_end, extra_bits, value_bits)) return short_input();
 
                 // offset = (1 << (9 + ones_count)) - 512 + value_bits
                 match_offset_ = ((1u << extra_bits) - 512) + value_bits;
@@ -154,25 +169,13 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
             }
 
             case state::COPY_MATCH: {
-                while (match_remaining_ > 0) {
-                    if (io.out >= io.out_end) {
-                        return io.need_output();
-                    }
-
-                    u8 value = window_[(window_pos_ - match_offset_ - 1) & WINDOW_MASK];
-                    *io.out++ = value;
-                    window_[window_pos_++ & WINDOW_MASK] = value;
-                    match_remaining_--;
+                if (!window_.copy(io, match_offset_ + size_t{1}, match_remaining_)) {
+                    return finish(decode_status::needs_more_output);
                 }
 
                 // Reset for next code
                 length_ones_count_ = 0;
                 state_ = state::READ_LENGTH_PREFIX;
-
-                // Check if output buffer is full
-                if (io.out >= io.out_end) {
-                    return io.need_output();
-                }
                 break;
             }
 
@@ -181,7 +184,7 @@ result_t<stream_result> arj_method4_decompressor::decompress_some(
         }
     }
 
-    return io.done();
+    return finish(decode_status::done);
 }
 
 }  // namespace crate

@@ -42,7 +42,6 @@ namespace kwaj {
 /// Supports multiple compression methods: none, XOR, SZDD/LZSS, LZH, and MSZIP.
 ///
 /// Streaming decompressor that buffers the header and then decodes the payload.
-/// Some compression methods may buffer compressed data internally.
 class CRATE_EXPORT kwaj_decompressor : public decompressor {
 public:
     kwaj_decompressor();
@@ -62,11 +61,6 @@ public:
     static result_t<kwaj::header> parse_header(byte_span data);
 
 private:
-    result_t<size_t> decompress_xor(byte_span data, mutable_byte_span output);
-    result_t<size_t> decompress_szdd(byte_span data, mutable_byte_span output, u32 expected_size);
-    result_t<size_t> decompress_lzh(byte_span data, mutable_byte_span output, u32 expected_size);
-    result_t<size_t> decompress_mszip(byte_span data, mutable_byte_span output, u32 expected_size);
-
     struct impl;
     std::unique_ptr<impl> pimpl_;
 };

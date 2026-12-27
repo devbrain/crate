@@ -37,24 +37,31 @@ void ace_lz_decompressor::set_dictionary_size(size_t size) {
     dic_size_ = std::min(std::max(size, MINDICSIZE), MAXDICSIZE);
 }
 
-bool ace_lz_decompressor::try_read_huffman_symbol(
-    const byte*& ptr, const byte* end,
+result_t<bool> ace_lz_decompressor::try_read_huffman_symbol(
+    const byte*& ptr, const byte* end, bool final,
     const huffman_tree& tree, u16& symbol
 ) {
+    // A short code may end in the last bits of the input, before a full
+    // lookup key: at the end, pad what is left with zeros and check the
+    // code's width. Earlier, wait for the key so that every split consumes
+    // the same words.
+    const auto width = static_cast<unsigned>(tree.max_width);
+    unsigned available = width;
     u32 code = 0;
-    if (!reader_.try_peek_bits(ptr, end, static_cast<unsigned>(tree.max_width), code)) {
-        return false;
+    if (!reader_.try_peek_bits(ptr, end, width, code)) {
+        available = reader_.bits_in_buffer();
+        if (!final || !available || !reader_.try_peek_bits(ptr, end, available, code)) return false;
+        code <<= width - available;
     }
 
+    // Codes are assigned from index 0, so an index past them stays invalid
+    // whatever bits follow.
     if (code >= tree.codes.size()) {
-        return false;
+        return crate::make_unexpected(error{error_code::CorruptData, "ACE LZ77 invalid code"});
     }
 
     symbol = tree.codes[code];
-    if (symbol >= tree.widths.size()) {
-        return false;
-    }
-
+    if (tree.widths[symbol] > available) return false;
     reader_.remove_bits(tree.widths[symbol]);
     return true;
 }
@@ -149,14 +156,14 @@ result_t<bool> ace_lz_decompressor::build_huffman_tree(
         int sym = sorted_symbols[i];
         int wdt = sorted_widths[i];
         if (wdt > max_width) {
-            return crate::make_unexpected(error{error_code::CorruptData, "Huffman: width > max_width"});
+            return crate::make_unexpected(error{error_code::CorruptData, "ACE LZ77 Huffman code is longer than its table allows"});
         }
         size_t repeat = size_t{1} << (max_width - wdt);
         for (size_t j = 0; j < repeat; j++) {
             tree.codes.push_back(static_cast<u16>(sym));
         }
         if (tree.codes.size() > max_codes) {
-            return crate::make_unexpected(error{error_code::CorruptData, "Huffman: codes > max_codes"});
+            return crate::make_unexpected(error{error_code::CorruptData, "ACE LZ77 Huffman table has more codes than its alphabet"});
         }
     }
 
@@ -164,17 +171,19 @@ result_t<bool> ace_lz_decompressor::build_huffman_tree(
 }
 
 result_t<stream_result> ace_lz_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished), expected_output_size());
+}
+
+result_t<stream_result> ace_lz_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
 ) {
-    if (!expected_output_set()) {
-        return crate::make_unexpected(error{
-            error_code::InvalidParameter,
-            "Expected size required for bounded decompression"
-        });
-    }
-    detail::decode_cursor io(input, output.first(output_limit(output.size())));
+    const auto bounded = bounded_output(output);
+    if (!bounded) return crate::make_unexpected(bounded.error());
+    detail::decode_cursor io(input, *bounded);
     auto finalize = [&](decode_status status) {
         auto result = account_output(io.bytes_read(), io.bytes_written(), status);
         if (result.finished()) state_ = state::DONE;
@@ -237,7 +246,9 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
             case state::READ_TREE_WIDTHS: {
                 if (tree_widths_.size() < static_cast<size_t>(tree_num_widths_)) {
                     u16 symbol = 0;
-                    if (!try_read_huffman_symbol(io.in, io.in_end, width_tree_, symbol)) goto short_input;
+                    auto read = try_read_huffman_symbol(io.in, io.in_end, input_finished, width_tree_, symbol);
+                    if (!read) return crate::make_unexpected(read.error());
+                    if (!*read) goto short_input;
                     if (symbol < tree_upper_width_) tree_widths_.push_back(static_cast<u8>(symbol));
                     else state_ = state::READ_ZERO_RUN;
                     break;
@@ -275,9 +286,9 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
                 }
 
                 u16 symbol = 0;
-                if (!try_read_huffman_symbol(io.in, io.in_end, main_tree_, symbol)) {
-                    goto short_input;
-                }
+                auto read = try_read_huffman_symbol(io.in, io.in_end, input_finished, main_tree_, symbol);
+                if (!read) return crate::make_unexpected(read.error());
+                if (!*read) goto short_input;
                 syms_to_read_--;
                 current_symbol_ = symbol;
 
@@ -310,9 +321,9 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_LEN_SYMBOL_HIST: {
                 u16 len_sym = 0;
-                if (!try_read_huffman_symbol(io.in, io.in_end, len_tree_, len_sym)) {
-                    goto short_input;
-                }
+                auto read = try_read_huffman_symbol(io.in, io.in_end, input_finished, len_tree_, len_sym);
+                if (!read) return crate::make_unexpected(read.error());
+                if (!*read) goto short_input;
 
                 int offset = current_symbol_ & 0x03;
                 // Retrieve from history (pop and push to end)
@@ -362,9 +373,9 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
 
             case state::READ_LEN_SYMBOL_NEW: {
                 u16 len_sym = 0;
-                if (!try_read_huffman_symbol(io.in, io.in_end, len_tree_, len_sym)) {
-                    goto short_input;
-                }
+                auto read = try_read_huffman_symbol(io.in, io.in_end, input_finished, len_tree_, len_sym);
+                if (!read) return crate::make_unexpected(read.error());
+                if (!*read) goto short_input;
 
                 copy_len_ = len_sym;
                 if (copy_dist_ <= MAXDISTATLEN2) {
@@ -442,7 +453,7 @@ result_t<stream_result> ace_lz_decompressor::decompress_some(
     return finalize(decode_status::done);
 
 short_input:
-    if (input_finished) return crate::make_unexpected(error{error_code::InputBufferUnderflow});
+    if (input_finished) return crate::make_unexpected(detail::unexpected_end("ACE LZ77"));
     return finalize(decode_status::needs_more_input);
 }
 

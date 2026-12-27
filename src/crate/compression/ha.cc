@@ -4,6 +4,15 @@
 
 namespace crate {
 
+namespace {
+    result_t<stream_result> short_input(const detail::decode_cursor& io, bool final) {
+        if (final) {
+            return make_unexpected(error{error_code::InputBufferUnderflow, "HA: compressed data ends early"});
+        }
+        return io.need_input();
+    }
+}
+
 // =============================================================================
 // Streaming Arithmetic Decoder
 // =============================================================================
@@ -14,19 +23,17 @@ void ha_arithmetic_decoder::reset() {
     code_ = 0;
     byte_buffer_ = 0;
     bits_remaining_ = 0;
+    padding_ = 0;
     bootstrapped_ = false;
 }
 
 bool ha_arithmetic_decoder::read_bit(const byte*& ptr, const byte* end, u16& out, bool end_of_stream) {
     if (bits_remaining_ == 0) {
         if (ptr >= end) {
-            if (end_of_stream) {
-                // Pad with zeros at end of stream
-                byte_buffer_ = 0;
-                bits_remaining_ = 8;
-            } else {
-                return false;
-            }
+            if (!end_of_stream || padding_ >= MAX_PADDING) return false;
+            ++padding_;
+            byte_buffer_ = 0;
+            bits_remaining_ = 8;
         } else {
             byte_buffer_ = *ptr++;
             bits_remaining_ = 8;
@@ -70,19 +77,18 @@ bool ha_arithmetic_decoder::renormalize(const byte*& ptr, const byte* end, bool 
 bool ha_arithmetic_decoder::try_threshold_val(const byte*& ptr, const byte* end, u16 total, u16& out, bool end_of_stream) {
     // Bootstrap: read initial 16-bit code value (big-endian)
     if (!bootstrapped_) {
-        if (ptr + 2 > end) {
-            if (end_of_stream) {
-                // Pad with zeros if at end of stream
-                if (ptr + 1 == end) {
-                    code_ = static_cast<u16>(static_cast<u16>(ptr[0]) << 8);
-                    ptr++;
-                } else {
-                    code_ = 0;
-                }
-                bootstrapped_ = true;
+        if (end - ptr < 2) {
+            if (!end_of_stream) return false;
+            // Both missing bytes fit the padding a valid stream may read.
+            if (ptr < end) {
+                code_ = static_cast<u16>(static_cast<u16>(ptr[0]) << 8);
+                ptr++;
+                padding_ = 1;
             } else {
-                return false;
+                code_ = 0;
+                padding_ = 2;
             }
+            bootstrapped_ = true;
         } else {
             code_ = static_cast<u16>((static_cast<u16>(ptr[0]) << 8) | ptr[1]);
             ptr += 2;
@@ -104,6 +110,7 @@ bool ha_arithmetic_decoder::try_decode_update(const byte*& ptr, const byte* end,
     u16 saved_code = code_;
     u8 saved_byte_buffer = byte_buffer_;
     u8 saved_bits_remaining = bits_remaining_;
+    u8 saved_padding = padding_;
     const byte* saved_ptr = ptr;
 
     // Calculate and apply new range bounds
@@ -120,6 +127,7 @@ bool ha_arithmetic_decoder::try_decode_update(const byte*& ptr, const byte* end,
         code_ = saved_code;
         byte_buffer_ = saved_byte_buffer;
         bits_remaining_ = saved_bits_remaining;
+        padding_ = saved_padding;
         ptr = saved_ptr;
         return false;
     }
@@ -130,14 +138,6 @@ bool ha_arithmetic_decoder::try_decode_update(const byte*& ptr, const byte* end,
 // =============================================================================
 // Binary Tree Frequency Table
 // =============================================================================
-
-ha_binary_tree_table::ha_binary_tree_table(size_t leaf_count, u16 initial_value)
-    : leaf_count_(leaf_count), storage_(leaf_count * 2, 0) {
-    for (size_t i = leaf_count_; i < 2 * leaf_count_; i++) {
-        storage_[i] = initial_value;
-    }
-    recompute_internals();
-}
 
 void ha_binary_tree_table::init(size_t leaf_count, u16 initial_value) {
     leaf_count_ = leaf_count;
@@ -278,7 +278,7 @@ void ha_asc_decompressor::scale_type_context() {
 
 // The arithmetic coder rolls back an incomplete update. Save the phase
 // separately because the escape threshold replaces the main threshold.
-bool ha_asc_decompressor::decode_symbol(const byte*& ptr, const byte* end, bool final) {
+result_t<bool> ha_asc_decompressor::decode_symbol(const byte*& ptr, const byte* end, bool final) {
     const bool literal = state_ == state::DECODE_LITERAL;
     auto& main = literal ? char_main_ : len_main_;
     auto& escape = literal ? char_escape_ : len_escape_;
@@ -291,6 +291,10 @@ bool ha_asc_decompressor::decode_symbol(const byte*& ptr, const byte* end, bool 
         phase_ = decode_phase::MAIN_NAVIGATE;
     }
     if (phase_ == decode_phase::MAIN_NAVIGATE && threshold_ >= main.root_sum()) {
+        // The weight stays at one once every symbol is seen, so only a corrupt stream lands here then.
+        if (!escape.root_sum()) {
+            return make_unexpected(error{error_code::CorruptData, "HA: escape after every symbol was seen"});
+        }
         if (!coder_.try_decode_update(ptr, end, main.root_sum(), total, total, final)) return false;
         phase_ = decode_phase::ESCAPE_UPDATE;
     }
@@ -317,12 +321,32 @@ bool ha_asc_decompressor::decode_symbol(const byte*& ptr, const byte* end, bool 
         }
     }
     main.add_frequency(code_value_, step, limit);
-    if (main.symbol_freq(code_value_) == 3 * step && weight > step) weight -= step;
+    // As HA's unsigned `w -= step < w ? step : w - 1`: a weight of one step or less becomes one.
+    if (main.symbol_freq(code_value_) == 3 * step) weight = weight > step ? static_cast<u16>(weight - step) : 1;
     phase_ = decode_phase::THRESHOLD;
     return true;
 }
 
+// A value spread evenly over `range`. The phase keeps the threshold while the
+// update waits for input.
+bool ha_asc_decompressor::decode_uniform(const byte*& ptr, const byte* end, u16 range, bool final, u16& value) {
+    if (phase_ == decode_phase::THRESHOLD) {
+        if (!coder_.try_threshold_val(ptr, end, range, threshold_, final)) return false;
+        phase_ = decode_phase::MAIN_UPDATE;
+    }
+    if (!coder_.try_decode_update(ptr, end, threshold_, threshold_ + 1, range, final)) return false;
+    phase_ = decode_phase::THRESHOLD;
+    value = threshold_;
+    return true;
+}
+
 result_t<stream_result> ha_asc_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> ha_asc_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -336,13 +360,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 u16 type_total = type_frequencies_[type_context_][0] + type_frequencies_[type_context_][1];
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(io.in, io.in_end, type_total + 1, threshold_, input_finished)) {
-                        if (input_finished) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, type_total + 1, threshold_, input_finished)) return short_input(io, input_finished);
                     phase_ = decode_phase::MAIN_UPDATE;
                 }
 
@@ -350,26 +368,19 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
 
                 if (lit_freq > threshold_) {
                     // Literal
-                    if (!coder_.try_decode_update(io.in, io.in_end, 0, lit_freq, type_total + 1, input_finished)) return io.short_input(input_finished);
+                    if (!coder_.try_decode_update(io.in, io.in_end, 0, lit_freq, type_total + 1, input_finished)) return short_input(io, input_finished);
                     record_literal();
                     phase_ = decode_phase::THRESHOLD;
                     state_ = state::DECODE_LITERAL;
                 } else if (type_total > threshold_) {
                     // Match
-                    if (!coder_.try_decode_update(io.in, io.in_end, lit_freq, type_total, type_total + 1, input_finished)) return io.short_input(input_finished);
+                    if (!coder_.try_decode_update(io.in, io.in_end, lit_freq, type_total, type_total + 1, input_finished)) return short_input(io, input_finished);
                     record_match();
                     phase_ = decode_phase::THRESHOLD;
                     state_ = state::EXPAND_POS_TABLE;
                 } else {
                     // End of stream
-                    if (!coder_.try_decode_update(io.in, io.in_end, type_total, type_total + 1, type_total + 1, input_finished)) {
-                        if (input_finished) {
-                            // OK to end here
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
-                    }
+                    if (!coder_.try_decode_update(io.in, io.in_end, type_total, type_total + 1, type_total + 1, input_finished)) return short_input(io, input_finished);
                     state_ = state::DONE;
                 }
                 break;
@@ -378,7 +389,9 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
             case state::DECODE_LITERAL: {
                 // Do not train the model twice when the caller changes buffers.
                 if (io.out == io.out_end) return io.need_output();
-                if (!decode_symbol(io.in, io.in_end, input_finished)) return io.short_input(input_finished);
+                auto decoded = decode_symbol(io.in, io.in_end, input_finished);
+                if (!decoded) return make_unexpected(decoded.error());
+                if (!*decoded) return short_input(io, input_finished);
                 *io.out++ = window_[write_pos_++] = static_cast<u8>(code_value_);
                 if (write_pos_ >= WINDOW_CAPACITY) write_pos_ = 0;
                 if (bytes_emitted_ < WINDOW_CAPACITY) ++bytes_emitted_;
@@ -400,10 +413,10 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
 
             case state::DECODE_POSITION: {
                 // Decode position code
-                main_total_ = pos_table_.root_sum();
+                const u16 main_total = pos_table_.root_sum();
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(io.in, io.in_end, main_total_, threshold_, input_finished)) return io.short_input(input_finished);
+                    if (!coder_.try_threshold_val(io.in, io.in_end, main_total, threshold_, input_finished)) return short_input(io, input_finished);
                     auto [code, lt] = pos_table_.navigate_to_symbol(threshold_);
                     code_value_ = code;
                     nav_lt_ = lt;
@@ -412,7 +425,7 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                 }
 
                 if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(io.in, io.in_end, nav_lt_, nav_lt_ + nav_freq_, main_total_, input_finished)) return io.short_input(input_finished);
+                    if (!coder_.try_decode_update(io.in, io.in_end, nav_lt_, nav_lt_ + nav_freq_, main_total, input_finished)) return short_input(io, input_finished);
 
                     pos_table_.add_frequency(code_value_, POS_STEP, TOTAL_MAX);
 
@@ -435,27 +448,22 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
                                 ? bytes_emitted_ - (pos_max_value_ >> 1)
                                 : base;
 
-                if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(io.in, io.in_end, range, threshold_, input_finished)) return io.short_input(input_finished);
-                    phase_ = decode_phase::MAIN_UPDATE;
-                }
-
-                if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(io.in, io.in_end, threshold_, threshold_ + 1, range, input_finished)) return io.short_input(input_finished);
-                    match_position_ = threshold_ + base;
-                    phase_ = decode_phase::THRESHOLD;
-                    state_ = state::DECODE_LENGTH;
-                }
+                u16 extra = 0;
+                if (!decode_uniform(io.in, io.in_end, range, input_finished, extra)) return short_input(io, input_finished);
+                match_position_ = extra + base;
+                state_ = state::DECODE_LENGTH;
                 break;
             }
 
             case state::DECODE_LENGTH: {
-                if (!decode_symbol(io.in, io.in_end, input_finished)) return io.short_input(input_finished);
+                auto decoded = decode_symbol(io.in, io.in_end, input_finished);
+                if (!decoded) return make_unexpected(decoded.error());
+                if (!*decoded) return short_input(io, input_finished);
                 if (code_value_ >= SHORT_LEN_COUNT) {
                     state_ = state::DECODE_LEN_EXTRA;
                 } else {
-                    raw_length_ = code_value_ == SHORT_LEN_COUNT - 1 ? TOTAL_LENGTHS - 1 : static_cast<u16>(code_value_);
-                    match_length_ = raw_length_ + MIN_MATCH;
+                    const u16 length_code = code_value_ == SHORT_LEN_COUNT - 1 ? TOTAL_LENGTHS - 1 : static_cast<u16>(code_value_);
+                    match_length_ = length_code + MIN_MATCH;
                     match_remaining_ = match_length_;
                     state_ = state::COPY_MATCH;
                 }
@@ -464,22 +472,13 @@ result_t<stream_result> ha_asc_decompressor::decompress_some(
 
             case state::DECODE_LEN_EXTRA: {
                 // Decode extra bits for long length
-                if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(io.in, io.in_end, LONG_LEN_RANGE, threshold_, input_finished)) return io.short_input(input_finished);
-                    phase_ = decode_phase::MAIN_UPDATE;
-                }
-
-                if (phase_ == decode_phase::MAIN_UPDATE) {
-                    if (!coder_.try_decode_update(io.in, io.in_end, threshold_, threshold_ + 1, LONG_LEN_RANGE, input_finished)) return io.short_input(input_finished);
-
-                    u32 base = static_cast<u32>(code_value_ - SHORT_LEN_COUNT);
-                    u32 computed = (base << LONG_LEN_BITS) + threshold_ + SHORT_LEN_COUNT - 1;
-                    raw_length_ = static_cast<u16>(computed);
-                    match_length_ = raw_length_ + MIN_MATCH;
-                    match_remaining_ = match_length_;
-                    phase_ = decode_phase::THRESHOLD;
-                    state_ = state::COPY_MATCH;
-                }
+                u16 extra = 0;
+                if (!decode_uniform(io.in, io.in_end, LONG_LEN_RANGE, input_finished, extra)) return short_input(io, input_finished);
+                u32 base = static_cast<u32>(code_value_ - SHORT_LEN_COUNT);
+                u32 computed = (base << LONG_LEN_BITS) + extra + SHORT_LEN_COUNT - 1;
+                match_length_ = static_cast<u16>(computed) + MIN_MATCH;
+                match_remaining_ = match_length_;
+                state_ = state::COPY_MATCH;
                 break;
             }
 
@@ -926,6 +925,12 @@ void ha_hsc_decompressor::update_context_stats(size_t idx, u16 block) {
 }
 
 result_t<stream_result> ha_hsc_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> ha_hsc_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -975,13 +980,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                     }
 
                     u16 scaled_total = (!has_exclusions && scale_ > 0) ? static_cast<u16>(total_ << scale_) : total_;
-                    if (!coder_.try_threshold_val(io.in, io.in_end, scaled_total + escape_, threshold_, input_finished)) {
-                        if (input_finished) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, scaled_total + escape_, threshold_, input_finished)) return short_input(io, input_finished);
                     if (!has_exclusions && scale_ > 0) {
                         threshold_ >>= scale_;
                     }
@@ -1024,7 +1023,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
 
                     if (block_ != NULL_PTR) {
                         // Found symbol
-                        if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + symbol_freq_, scaled_total + escape_, input_finished)) return io.short_input(input_finished);
+                        if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + symbol_freq_, scaled_total + escape_, input_finished)) return short_input(io, input_finished);
 
                         if (ctx_total_freq_[idx] == 1 && initial_escape_[ctx_length_[idx]] > 0) {
                             initial_escape_[ctx_length_[idx]]--;
@@ -1048,7 +1047,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                         state_ = (decoded_symbol_ == ESCAPE_SYMBOL) ? state::DONE : state::UPDATE_MODEL;
                     } else {
                         // Escape
-                        if (!coder_.try_decode_update(io.in, io.in_end, scaled_total, scaled_total + escape_, scaled_total + escape_, input_finished)) return io.short_input(input_finished);
+                        if (!coder_.try_decode_update(io.in, io.in_end, scaled_total, scaled_total + escape_, scaled_total + escape_, input_finished)) return short_input(io, input_finished);
 
                         if (ctx_total_freq_[idx] == 1 && initial_escape_[ctx_length_[idx]] < ESCAPE_COUNTER_LIMIT) {
                             initial_escape_[ctx_length_[idx]]++;
@@ -1092,13 +1091,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                 u16 unmasked_count = 257 - static_cast<u16>(excluded_stack_.size());
 
                 if (phase_ == decode_phase::THRESHOLD) {
-                    if (!coder_.try_threshold_val(io.in, io.in_end, unmasked_count, threshold_, input_finished)) {
-                        if (input_finished) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
-                    }
+                    if (!coder_.try_threshold_val(io.in, io.in_end, unmasked_count, threshold_, input_finished)) return short_input(io, input_finished);
                     symbol_ = 0;
                     cumulative_ = 0;
                     phase_ = decode_phase::UNIFORM_SCAN;
@@ -1118,7 +1111,7 @@ result_t<stream_result> ha_hsc_decompressor::decompress_some(
                 }
 
                 if (phase_ == decode_phase::UPDATE) {
-                    if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + 1, unmasked_count, input_finished)) return io.short_input(input_finished);
+                    if (!coder_.try_decode_update(io.in, io.in_end, cumulative_, cumulative_ + 1, unmasked_count, input_finished)) return short_input(io, input_finished);
                     decoded_symbol_ = symbol_;
                     phase_ = decode_phase::THRESHOLD;
                     state_ = (decoded_symbol_ == ESCAPE_SYMBOL) ? state::DONE : state::UPDATE_MODEL;

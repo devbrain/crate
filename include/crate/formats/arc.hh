@@ -23,8 +23,6 @@ namespace crate {
 
             result_t <byte_vector> extract(const file_entry& entry) override;
 
-      //      [[nodiscard]] const std::vector <arc::member_header>& members() const;
-
         private:
             arc_archive();
 

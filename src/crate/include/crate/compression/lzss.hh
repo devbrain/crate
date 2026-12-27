@@ -2,6 +2,7 @@
 
 #include <crate/core/bit_reader.hh>
 #include <crate/core/decompressor.hh>
+#include <crate/core/lz_window.hh>
 #include <crate/core/types.hh>
 
 namespace crate {
@@ -27,8 +28,19 @@ public:
 
     void reset() override;
 
+protected:
+    // For formats with these tokens whose ring starts with other contents, and whose
+    // first byte goes to another position in it.
+    szdd_lzss_decompressor(const std::array<u8, WINDOW_SIZE>& ring, size_t start);
+
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     void init_state();
+
+    const std::array<u8, WINDOW_SIZE>* preset_ = nullptr;  // spaces when null
+    size_t start_ = INITIAL_POS;
 
     // State machine states
     enum class state : u8 {
@@ -40,28 +52,36 @@ private:
         DONE            // Decompression complete
     };
 
-    // Window buffer
-    std::array<u8, WINDOW_SIZE> window_{};
-    u32 window_pos_ = INITIAL_POS;
+    detail::lz_window<WINDOW_SIZE> window_;
 
     // State machine
     state state_ = state::READ_CONTROL;
     u8 control_byte_ = 0;       // Current control byte
-    u8 current_bit_ = 0;        // Which bit we're processing (0-7)
+    u8 current_bit_ = 0;        // Control bit for the next token; 8 when the group is spent
 
     // Match state (for COPY_MATCH)
     u8 match_lo_ = 0;           // Low byte of match reference
-    u16 match_pos_ = 0;         // Position in window to copy from
+    u16 match_distance_ = 0;    // How far back the match source is, 1 to 4096
     u8 match_remaining_ = 0;    // Bytes remaining to copy
+};
 
-    // For tracking if we've seen any input (to detect empty streams)
+// LArc's -lz5- method, also read by LHA: SZDD's tokens over a ring preset with runs
+// of every byte value, whose first byte goes 18 bytes before its end.
+class CRATE_EXPORT larc_lz5_decompressor final : public szdd_lzss_decompressor {
+public:
+    static constexpr size_t START = WINDOW_SIZE - 18;
+
+    larc_lz5_decompressor();
+
+    // The ring before the first byte, which goes to START. The Unarchiver starts the
+    // window of StuffIt's LZAH (-lh1-) data with it too.
+    static const std::array<u8, WINDOW_SIZE>& preset();
 };
 
 // LZSS + Huffman decompressor for KWAJ format
 class CRATE_EXPORT kwaj_lzss_decompressor : public decompressor {
 public:
     static constexpr size_t WINDOW_SIZE = 4096;
-    static constexpr size_t WINDOW_MASK = WINDOW_SIZE - 1;
 
     kwaj_lzss_decompressor() { init_state(); }
 
@@ -76,6 +96,9 @@ public:
     void reset() override { init_state(); }
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     enum class state : u8 {
         READ_FLAG,
         READ_LITERAL,
@@ -87,24 +110,18 @@ private:
     };
 
     void init_state() {
-        window_pos_ = 0;
-        std::fill(window_.begin(), window_.end(), u8(0));
+        window_.reset();
         state_ = state::READ_FLAG;
         reader_.reset();
         pending_literal_ = 0;
-        match_length_ = 0;
         match_offset_ = 0;
-        match_pos_ = 0;
         match_remaining_ = 0;
     }
-    std::array <u8, WINDOW_SIZE> window_{};
-    u32 window_pos_ = 0;
+    detail::lz_window<WINDOW_SIZE> window_;
     state state_ = state::READ_FLAG;
     lsb_reader reader_;
     u8 pending_literal_ = 0;
-    u8 match_length_ = 0;
     u16 match_offset_ = 0;
-    u32 match_pos_ = 0;
     u16 match_remaining_ = 0;
 };
 

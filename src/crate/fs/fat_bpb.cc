@@ -5,7 +5,6 @@ namespace crate::fs {
 // BPB structure offsets (from start of boot sector)
 namespace offsets {
     constexpr size_t JUMP_BOOT = 0;         // 3 bytes
-    [[maybe_unused]] constexpr size_t OEM_NAME = 3;          // 8 bytes
     constexpr size_t BYTES_PER_SEC = 11;    // 2 bytes
     constexpr size_t SEC_PER_CLUS = 13;     // 1 byte
     constexpr size_t RSVD_SEC_CNT = 14;     // 2 bytes
@@ -14,28 +13,21 @@ namespace offsets {
     constexpr size_t TOT_SEC_16 = 19;       // 2 bytes
     constexpr size_t MEDIA = 21;            // 1 byte
     constexpr size_t FAT_SZ_16 = 22;        // 2 bytes
-    [[maybe_unused]] constexpr size_t SEC_PER_TRK = 24;      // 2 bytes
-    [[maybe_unused]] constexpr size_t NUM_HEADS = 26;        // 2 bytes
-    [[maybe_unused]] constexpr size_t HIDD_SEC = 28;         // 4 bytes
     constexpr size_t TOT_SEC_32 = 32;       // 4 bytes
 }
 
 result_t<bpb> parse_bpb(byte_span data) {
+    // The boot sector starts with a short jump, usually followed by a NOP, or a near jump:
+    // what tells a FAT image from other input.
+    if (data.empty() || (data[offsets::JUMP_BOOT] != 0xEB && data[offsets::JUMP_BOOT] != 0xE9)) {
+        return crate::make_unexpected(error{error_code::InvalidSignature,
+            "Not a FAT image: the boot sector does not start with a jump instruction"});
+    }
     if (data.size() < 512) {
-        return crate::make_unexpected(error{error_code::InvalidHeader, "Boot sector too small"});
+        return crate::make_unexpected(error{error_code::TruncatedArchive, "FAT boot sector ends before its 512 bytes"});
     }
 
     const u8* p = data.data();
-
-    // Validate jump instruction
-    // Must be 0xEB ?? 0x90 (short jump + NOP) or 0xE9 ?? ?? (near jump)
-    if (p[offsets::JUMP_BOOT] == 0xEB) {
-        if (p[offsets::JUMP_BOOT + 2] != 0x90) {
-            // Some images have different third byte, just warn mentally
-        }
-    } else if (p[offsets::JUMP_BOOT] != 0xE9) {
-        return crate::make_unexpected(error{error_code::InvalidHeader, "Invalid boot sector jump instruction"});
-    }
 
     bpb result{};
 
@@ -96,28 +88,28 @@ result_t<bpb> parse_bpb(byte_span data) {
     // Calculate derived values
     u32 root_dir_sectors = (result.root_entry_count * 32 + result.bytes_per_sector - 1)
                            / result.bytes_per_sector;
-
-    u32 data_sectors = result.total_sectors
-                       - result.reserved_sectors
-                       - (result.num_fats * result.sectors_per_fat)
-                       - root_dir_sectors;
-
-    result.cluster_count = data_sectors / result.sectors_per_cluster;
-
-    // Determine FAT type based on cluster count (Microsoft specification)
-    if (result.cluster_count < 4085) {
-        result.type = fat_type::FAT12;
-    } else if (result.cluster_count < 65525) {
-        result.type = fat_type::FAT16;
-    } else {
-        return crate::make_unexpected(error{error_code::UnsupportedCompression,
-            "FAT32 is not supported"});
+    const u64 fat_sectors = static_cast<u64>(result.num_fats) * result.sectors_per_fat;
+    const u64 system_sectors = result.reserved_sectors + fat_sectors + root_dir_sectors;
+    if (system_sectors > result.total_sectors) {
+        return crate::make_unexpected(error{error_code::InvalidHeader,
+            "Reserved sectors, FATs and root directory exceed the volume"});
     }
 
+    const u64 cluster_count = (result.total_sectors - system_sectors) / result.sectors_per_cluster;
+
+    // Determine FAT type based on cluster count (Microsoft specification)
+    if (cluster_count < 4085) {
+        result.type = fat_type::FAT12;
+    } else if (cluster_count < 65525) {
+        result.type = fat_type::FAT16;
+    } else {
+        return crate::make_unexpected(error{error_code::UnsupportedVersion, "FAT32 is not supported"});
+    }
+    result.cluster_count = static_cast<u32>(cluster_count);
+
     // Calculate byte offsets
-    result.fat_offset = result.reserved_sectors * result.bytes_per_sector;
-    result.root_dir_offset = result.fat_offset +
-                             (result.num_fats * result.sectors_per_fat * result.bytes_per_sector);
+    result.fat_offset = static_cast<u64>(result.reserved_sectors) * result.bytes_per_sector;
+    result.root_dir_offset = result.fat_offset + fat_sectors * result.bytes_per_sector;
     result.root_dir_size = root_dir_sectors * result.bytes_per_sector;
     result.data_offset = result.root_dir_offset + result.root_dir_size;
     result.bytes_per_cluster = result.sectors_per_cluster * result.bytes_per_sector;

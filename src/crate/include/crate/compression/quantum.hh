@@ -1,6 +1,7 @@
 #pragma once
 
 #include <crate/core/bit_reader.hh>
+#include <crate/core/lz_window.hh>
 
 #include <array>
 #include <crate/core/decompressor.hh>
@@ -30,7 +31,8 @@ struct CRATE_EXPORT quantum_model {
 
     void init(u16 start, unsigned len);
 
-    void update(unsigned i);
+    // Records that symbols[decoded] was decoded.
+    void update(unsigned decoded);
 };
 
 class CRATE_EXPORT quantum_decompressor : public bounded_decompressor {
@@ -47,7 +49,9 @@ public:
 
     /// Constructor (prefer using create() for validation)
     /// @param window_bits Window size in bits (10-21, unchecked)
-    explicit quantum_decompressor(unsigned window_bits) : window_size_(1u << window_bits), window_(window_size_, 0) {
+    explicit quantum_decompressor(unsigned window_bits)
+        : window_bits_(window_bits),
+          window_(size_t{1} << window_bits) {
         init_state();
     }
 
@@ -63,12 +67,16 @@ public:
     void set_expected_output_size(size_t size) override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     enum class state : u8 {
         READ_INIT,
         READ_SELECTOR,
         READ_LITERAL,
         WRITE_LITERAL,
         READ_MATCH_LEN,
+        READ_LENGTH_BITS,
         READ_MATCH_OFFSET_SYMBOL,
         READ_OFFSET_BITS,
         COPY_MATCH,
@@ -79,6 +87,7 @@ private:
     void reset_block();
 
     bool try_read_bit(const byte*& ptr, const byte* end, bool input_finished, u8& out);
+    bool try_read_extra(const byte*& ptr, const byte* end, bool input_finished);
 
     bool try_renorm(const byte*& ptr, const byte* end, bool input_finished);
 
@@ -90,9 +99,8 @@ private:
         bool input_finished
     );
 
-    u32 window_size_ = 0;
-    byte_vector window_;
-    u32 window_pos_ = 0;
+    unsigned window_bits_ = 0;
+    detail::lz_window<> window_;
 
     state state_ = state::READ_INIT;
     u16 init_word_ = 0;
@@ -106,18 +114,22 @@ private:
     unsigned match_length_ = 0;
     u32 match_offset_ = 0;
     unsigned match_remaining_ = 0;
-    quantum_model* offset_model_ = nullptr;
+    unsigned offset_model_ = 0;  // index into offset_models_
 
-    unsigned offset_extra_bits_ = 0;
-    unsigned offset_bits_read_ = 0;
+    // Extra bits after a length or offset symbol, read most significant first.
+    unsigned extra_bits_ = 0;
+    unsigned extra_bits_read_ = 0;
+    u32 extra_value_ = 0;
     u32 offset_base_ = 0;
-    u32 offset_extra_value_ = 0;
+    u8 length_symbol_ = 0;
 
     u16 H_ = 0, L_ = 0, C_ = 0;
     bool renorm_waiting_for_bit_ = false;
 
-    quantum_model model0_, model1_, model2_, model3_;
-    quantum_model model4_, model5_, model6_, model6len_, model7_;
+    // Literals for selectors 0-3; match offsets for selectors 4, 5 and 6.
+    std::array<quantum_model, 4> literal_models_;
+    std::array<quantum_model, 3> offset_models_;
+    quantum_model model6len_, model7_;
 };
 
 }  // namespace crate

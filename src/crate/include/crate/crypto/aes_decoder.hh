@@ -1,6 +1,7 @@
 #pragma once
 
 #include <crate/core/types.hh>
+#include <crate/crypto/secure_hash.hh>
 #include <array>
 #include <cstring>
 
@@ -10,6 +11,15 @@ namespace crate::crypto {
     class CRATE_EXPORT aes_decoder {
         public:
             static constexpr size_t BLOCK_SIZE = 16;
+
+            aes_decoder() = default;
+            aes_decoder(const aes_decoder&) = default;
+            aes_decoder& operator=(const aes_decoder&) = default;
+            // The round keys begin with the key itself.
+            ~aes_decoder() {
+                wipe(round_key_.data(), round_key_.size());
+                wipe(iv_.data(), iv_.size());
+            }
 
             // Initialize for decryption with key and IV
             // key_bits must be 128, 192, or 256

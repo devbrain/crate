@@ -33,11 +33,11 @@ public:
     // Returns nullopt when no more entries
     [[nodiscard]] std::optional<dir_entry> next();
 
-    // Reset to beginning of directory
-    void reset();
-
     // Check if more entries might be available
     [[nodiscard]] bool has_more() const;
+
+    // Byte offset in the data of the entry next() returned last
+    [[nodiscard]] size_t entry_offset() const { return entry_offset_; }
 
 private:
     // Internal entry types
@@ -57,19 +57,25 @@ private:
     // Convert 8.3 name to string
     static std::string parse_short_name(const u8* name, u8 lowercase_flags);
 
-    // Convert accumulated LFN parts to string
+    // Convert accumulated LFN parts to string; empty unless they form a whole run that belongs
+    // to the current short entry
     std::string build_long_name() const;
+
+    // Forget the long-name parts gathered so far
+    void drop_long_name();
 
     byte_span data_;
     u32 max_entries_;
     u32 pos_;                           // Current entry index
 
-    // LFN accumulation
+    // LFN accumulation, parts in the order stored: the flagged highest part first
     struct lfn_part {
-        u8 sequence;                    // 1-based sequence number
         char16_t chars[13];             // Up to 13 UTF-16 characters
     };
     std::vector<lfn_part> lfn_parts_;
+    u8 lfn_next_ = 0;                   // Sequence number the next part must carry; 0 once complete
+    u8 lfn_checksum_ = 0;               // Short-name checksum every part of the run carries
+    size_t entry_offset_ = 0;
 
     // Current entry data (for building dir_entry)
     u32 current_size_;
@@ -80,6 +86,11 @@ private:
     u8 current_name_[11];
     u8 current_lowercase_;
 };
+
+// Most bytes of paths one floppy listing may build, directories included. Paths are capped at
+// 4096 bytes, but a deep tree of long names over a directory of many entries could still list
+// about 128 bytes per byte of directory read. Only tests change it, to reach it with small images.
+CRATE_EXPORT extern size_t max_listing_path_bytes;
 
 // Directory entry attribute bits
 namespace dir_attr {

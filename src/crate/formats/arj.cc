@@ -1,20 +1,20 @@
 #include <bstream/span_reader.hh>
 #include <crate/formats/arj.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/core/growing_output.hh>
+#include <crate/formats/member_table.hh>
 #include <crate/compression/arj_lz.hh>
 #include <crate/compression/lzh.hh>
 #include <crate/core/crc.hh>
 #include <crate/core/crc_output_stream.hh>
+#include <crate/core/dos_attributes.hh>
+#include <crate/core/dos_time.hh>
 #include <crate/core/path.hh>
+#include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace crate {
-
-    namespace {
-        // Maximum size for a single file extraction to prevent zip bomb attacks
-        // 1GB is a reasonable limit for in-memory extraction
-        constexpr size_t MAX_EXTRACTION_SIZE = 1ULL * 1024 * 1024 * 1024;
-    }
 
     namespace arj {
         constexpr u8 SIGNATURE[] = {0x60, 0xEA};
@@ -67,171 +67,151 @@ namespace crate {
             ALTNAME = 0x80 // main header only
         };
 
-        struct  main_header {
+        // What extraction needs; names, times and attributes live only in the listing.
+        struct member_header {
             u8 archiver_version = 0;
             u8 min_version = 0;
-            u8 host_os = 0;
-            u8 flags = 0;
-            u8 security_version = 0;
-            dos_date_time created{};
-            dos_date_time modified{};
-            u32 archive_size = 0;
-            u32 security_pos = 0;
-            u16 filespec_pos = 0;
-            u16 security_len = 0;
-            std::string filename;
-            std::string comment;
-        };
-
-        struct  member_header {
-            u8 archiver_version = 0;
-            u8 min_version = 0;
-            u8 host_os = 0;
             u8 flags = 0;
             u8 method = 0;
             u8 file_type = 0;
-            dos_date_time modified{};
             u32 compressed_size = 0;
             u32 original_size = 0;
             u32 crc = 0;
-            u16 filespec_pos = 0;
-            u16 file_mode = 0;
-            u8 first_chapter = 0;
-            u8 last_chapter = 0;
-            std::string filename;
-            std::string comment;
+            u64 data_offset = 0; // Where the stored bytes start; the caller's entry does not decide.
         };
     }
-    struct arj_archive::impl {
-        byte_vector data_;
-        arj::main_header main_header_;
-        std::vector <arj::member_header> members_;
-        std::vector <file_entry> files_;
-    };
+    namespace {
+        // What parse_member returns for the end-of-archive marker.
+        constexpr size_t END_OF_ARCHIVE = std::numeric_limits<size_t>::max();
 
-    result_t<std::unique_ptr<arj_archive>> arj_archive::open(byte_span data) {
-        return archive_loader::open<arj_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<arj_archive>> arj_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<arj_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<arj_archive>> arj_archive::open(std::istream& stream) {
-        return archive_loader::open<arj_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& arj_archive::files() const { return pimpl_->files_; }
-
-    result_t <byte_vector> arj_archive::extract(const file_entry& entry) {
-        // Guard against zip bombs - reject unreasonably large allocations
-        if (entry.uncompressed_size > MAX_EXTRACTION_SIZE) {
-            return crate::make_unexpected(error{error_code::AllocationLimitExceeded,
-                "Uncompressed size exceeds maximum allowed (" + std::to_string(entry.uncompressed_size) + " bytes)"});
+        // Consume a NUL-terminated string without keeping it; a missing terminator throws.
+        void skip_cstring(bstream::span_reader& reader) {
+            const auto rest = reader.read_span(reader.remaining());
+            const auto end = std::find(rest.begin(), rest.end(), u8{0});
+            if (end == rest.end()) throw bstream::eof_error("ARJ string without terminator");
+            reader.seek(reader.tell() - rest.size() + static_cast<size_t>(end - rest.begin()) + 1);
         }
 
-        vector_output_stream output(entry.uncompressed_size);
-        auto result = extract_to(entry, output);
-        if (!result) return crate::make_unexpected(result.error());
-        return output.take();
+        error header_crc_error(const std::string& header) {
+            return error{error_code::InvalidChecksum, "ARJ " + header + " fails its CRC-32"};
+        }
+
+        // The `size` bytes of the basic header that follow its size field, which the reader
+        // is at, once the CRC-32 after them matches; the reader moves past the CRC. A header
+        // that runs past the archive throws bstream::eof_error.
+        result_t<bstream::span_reader> checked_header(bstream::span_reader& reader, size_t size,
+                                                       const std::string& header) {
+            const auto body = reader.read_span(size);
+            if (reader.read<u32>() != eval_crc_32(body)) return make_unexpected(header_crc_error(header));
+            return bstream::span_reader(body, bstream::endian::little);
+        }
+
+        // Where the data after the extended headers at pos starts, once each one's CRC-32
+        // matches. Headers that run past the archive throw bstream::eof_error.
+        result_t<size_t> skip_extended_headers(byte_span data, size_t pos) {
+            bstream::span_reader reader(data, bstream::endian::little);
+            reader.seek(pos);
+            for (;;) {
+                const size_t at = reader.tell();
+                const auto size = reader.read<u16>();
+                if (!size) return reader.tell();
+                const auto body = reader.read_span(size);
+                if (reader.read<u32>() != eval_crc_32(body)) {
+                    return make_unexpected(header_crc_error("extended header at offset " + std::to_string(at)));
+                }
+            }
+        }
+
+        // ARJZ (ARJ32 with LH7) writes this minimum version; ARJ 1 wrote the old method 4.
+        constexpr u8 ARJZ_MIN_VERSION = 51;
+        constexpr u8 OLD_METHOD_4_VERSION = 1;
+
+        // Decodes the member's stored bytes into dest; the bytes written.
+        result_t<size_t> decode_member(const arj::member_header& member, byte_span compressed, output_stream& dest) {
+            switch (member.method) {
+                case arj::STORED: {
+                    if (compressed.size() != member.original_size) {
+                        return crate::make_unexpected(error{error_code::CorruptData, "Stored data size mismatch"});
+                    }
+                    auto write = dest.write(compressed);
+                    if (!write) return crate::make_unexpected(write.error());
+                    return compressed.size();
+                }
+                case arj::METHOD_1:
+                case arj::METHOD_2:
+                case arj::METHOD_3: {
+                    // LZH (LH6 or LH7) has no end marker: the member's declared size ends it.
+                    lzh_decompressor decompressor(member.min_version == ARJZ_MIN_VERSION ? lzh_format::LH7 : lzh_format::LH6);
+                    return detail::stream_member(decompressor, compressed, member.original_size, dest, "LZH");
+                }
+                case arj::METHOD_4: {
+                    // Custom LZ77, bounded by the member size; the CRC checks an empty member.
+                    if (!member.original_size) return 0;
+                    arj_method4_decompressor decompressor(member.archiver_version == OLD_METHOD_4_VERSION);
+                    memory_input_stream input(compressed);
+                    auto result = decompressor.decompress_stream(input, dest, member.original_size);
+                    if (!result) return crate::make_unexpected(result.error());
+                    // Its tokens may end with the input, short of the member.
+                    if (*result < member.original_size) return crate::make_unexpected(detail::short_member("ARJ method 4"));
+                    return *result;
+                }
+                default:
+                    return crate::make_unexpected(error{error_code::UnsupportedCompression, "Unknown ARJ compression method"});
+            }
+        }
+    }
+
+    struct arj_archive::impl {
+        byte_vector data_;
+        detail::member_table<arj::member_header> members_;
+    };
+
+    CRATE_DEFINE_BUFFERED_ARCHIVE(arj_archive)
+
+    result_t <byte_vector> arj_archive::extract(const file_entry& entry) {
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        if (auto size = detail::check_member_size((*found)->original_size); !size) {
+            return crate::make_unexpected(size.error());
+        }
+
+        // The output grows with the decoded bytes, up to the declared size that bounds them.
+        return detail::catch_out_of_memory([&]() -> result_t<byte_vector> {
+            detail::member_output_stream output(static_cast<size_t>((*found)->original_size));
+            auto result = extract_to(entry, output);
+            if (!result) return crate::make_unexpected(result.error());
+            return output.take();
+        });
     }
 
     result_t <size_t> arj_archive::extract_to(const file_entry& entry, output_stream& dest) {
-        // Find the member by index
-        if (entry.folder_index >= pimpl_->members_.size()) {
-            return crate::make_unexpected(error{error_code::FileNotInArchive});
-        }
-
-        const auto& member = pimpl_->members_[entry.folder_index];
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        const auto& member = **found;
 
         if (member.file_type == arj::DIRECTORY) {
+            detail::report_member(byte_progress_cb_, entry, 0);
             return 0;
         }
 
         if (member.flags & arj::GARBLED) {
-            return crate::make_unexpected(error{
-                error_code::UnsupportedCompression,
-                "Encrypted ARJ files are not supported"
-            });
+            return crate::make_unexpected(error{error_code::EncryptionError, "Encrypted ARJ files are not supported"});
         }
 
-        // Get compressed data
-        if (entry.folder_offset + member.compressed_size > pimpl_->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
-        memory_input_stream input(compressed);
+        auto compressed = detail::member_payload(pimpl_->data_, member.data_offset, member.compressed_size);
+        if (!compressed) return crate::make_unexpected(compressed.error());
         detail::crc_output_stream<crc_32> crc_dest(dest);
-        size_t written = 0;
+        auto written = decode_member(member, *compressed, crc_dest);
+        if (!written) return crate::make_unexpected(written.error());
 
-        switch (member.method) {
-            case arj::STORED: {
-                if (compressed.size() != member.original_size) {
-                    return crate::make_unexpected(error{
-                        error_code::CorruptData,
-                        "Stored data size mismatch"
-                    });
-                }
-                auto write = crc_dest.write(compressed);
-                if (!write) return crate::make_unexpected(write.error());
-                written = compressed.size();
-                break;
-            }
-
-            case arj::METHOD_1:
-            case arj::METHOD_2:
-            case arj::METHOD_3: {
-                // LZH (LH6 or LH7)
-                lzh_format fmt = (member.min_version == 51) ? lzh_format::LH7 : lzh_format::LH6;
-                lzh_decompressor decompressor(fmt);
-                auto result = decompressor.decompress_stream(input, crc_dest, member.original_size);
-                if (!result) return crate::make_unexpected(result.error());
-                written = *result;
-                break;
-            }
-
-            case arj::METHOD_4: {
-                // Custom LZ77
-                bool old_format = (member.archiver_version == 1);
-                arj_method4_decompressor decompressor(old_format);
-                auto result = decompressor.decompress_stream(input, crc_dest, member.original_size);
-                if (!result) return crate::make_unexpected(result.error());
-                written = *result;
-                break;
-            }
-
-            default:
-                return crate::make_unexpected(error{
-                    error_code::UnsupportedCompression,
-                    "Unknown ARJ compression method"
-                });
+        if (auto sum = detail::check_checksum(crc_dest.crc.finalize(), member.crc, "ARJ CRC-32"); !sum) {
+            return crate::make_unexpected(sum.error());
         }
 
-        // Verify CRC
-        if (crc_dest.crc.finalize() != member.crc) {
-            return crate::make_unexpected(error{
-                error_code::InvalidChecksum,
-                "CRC mismatch"
-            });
-        }
-
-        // Report byte-level progress
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, written, member.original_size);
-        }
-
-        return written;
+        detail::report_member(byte_progress_cb_, entry, *written);
+        return *written;
     }
 
-   // const arj::main_header& arj_archive::main_header() const { return pimpl_->main_header_; }
-
-   // const std::vector <arj::member_header>& arj_archive::members() const { return pimpl_->members_; }
-
-    arj_archive::arj_archive()
-        :pimpl_(std::make_unique<impl>()) {}
-
-    arj_archive::~arj_archive() = default;
 
     void_result_t arj_archive::parse() {
         size_t pos = 0;
@@ -241,19 +221,19 @@ namespace crate {
         if (!main_result) return crate::make_unexpected(main_result.error());
         pos = *main_result;
 
-        // Parse member headers
-        while (pos + 2 <= pimpl_->data_.size()) {
-            auto member_result = parse_member(pos);
-            if (!member_result) {
-                if (member_result.error().code() == error_code::TruncatedArchive) {
-                    break; // End of archive
-                }
-                return crate::make_unexpected(member_result.error());
+        // Every member header and the end-of-archive marker must be in the input. As arj
+        // does, a cut archive fails, rather than listing the members before the cut; bytes
+        // after the marker are ignored.
+        for (;;) {
+            if (pos + 2 > pimpl_->data_.size()) {
+                return crate::make_unexpected(error{error_code::TruncatedArchive,
+                                                    "ARJ archive ends before its end-of-archive marker"});
             }
+            auto member_result = parse_member(pos);
+            if (!member_result) return crate::make_unexpected(member_result.error());
+            if (*member_result == END_OF_ARCHIVE) return {};
             pos = *member_result;
         }
-
-        return {};
     }
 
     result_t <size_t> arj_archive::find_and_parse_main_header(size_t pos) try {
@@ -284,23 +264,23 @@ namespace crate {
             });
         }
 
-        auto header = reader.subreader(basic_header_size);
-        auto& main = pimpl_->main_header_;
+        // Nothing in the main header is kept. Its CRC-32 and type must match and the archive
+        // name and comment must end inside the header.
+        auto checked = checked_header(reader, basic_header_size, "main header");
+        if (!checked) return crate::make_unexpected(checked.error());
+        auto& header = *checked;
         const auto fixed = header.read<u8>();
-        header >> main.archiver_version >> main.min_version >> main.host_os >> main.flags >> main.security_version;
+        header.skip(5); // Versions, host, flags and security version
         if (header.read<u8>() != arj::MAIN_HEADER) {
             return crate::make_unexpected(error{error_code::InvalidHeader, "Expected main header"});
         }
-        header.skip(1);
-        header >> main.created.time >> main.created.date >> main.modified.time >> main.modified.date;
-        header >> main.archive_size >> main.security_pos >> main.filespec_pos >> main.security_len;
+        header.skip(21); // Reserved byte, times, archive size and security fields
         header.seek(fixed);
-        main.filename = header.read_cstring();
-        main.comment = header.read_cstring();
-        reader.skip(4); // Header CRC has historically been advisory.
-        return skip_extended_headers(reader.tell());
+        skip_cstring(header);
+        skip_cstring(header);
+        return skip_extended_headers(pimpl_->data_, reader.tell());
     } catch (const bstream::eof_error&) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
+        return crate::make_unexpected(error{error_code::TruncatedArchive, "ARJ main header is cut short"});
     }
 
     result_t <size_t> arj_archive::parse_member(size_t pos) try {
@@ -310,58 +290,62 @@ namespace crate {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Invalid member signature"});
         }
         const auto size = reader.read<u16>();
-        if (!size) return pimpl_->data_.size(); // End marker
+        if (!size) return END_OF_ARCHIVE;
 
-        auto header = reader.subreader(size);
+        auto checked = checked_header(reader, size, "member header at offset " + std::to_string(pos));
+        if (!checked) return crate::make_unexpected(checked.error());
+        auto& header = *checked;
         arj::member_header member;
+        file_entry entry;
+        u8 host_os = 0;
+        u16 file_mode = 0;
         const auto fixed = header.read<u8>();
-        header >> member.archiver_version >> member.min_version >> member.host_os >> member.flags
+        header >> member.archiver_version >> member.min_version >> host_os >> member.flags
                >> member.method >> member.file_type;
         header.skip(1);
-        header >> member.modified.time >> member.modified.date;
+        const auto stamp = header.read<u32>();
         header >> member.compressed_size >> member.original_size >> member.crc;
-        header >> member.filespec_pos >> member.file_mode >> member.first_chapter >> member.last_chapter;
+        header.skip(2); // Filespec position
+        header >> file_mode;
+        header.skip(2); // First and last chapter
         header.seek(fixed);
-        member.filename = header.read_cstring();
-        member.comment = header.read_cstring();
-        reader.skip(4);
-        const auto data_pos = skip_extended_headers(reader.tell());
-        if (!data_pos) return crate::make_unexpected(data_pos.error());
-
-        // Create file entry
-        file_entry entry;
         // Sanitize filename (convert backslashes, remove path traversal)
-        entry.name = sanitize_path(member.filename);
+        entry.name = sanitize_path(header.read_cstring());
+        skip_cstring(header); // The comment is not exposed but must end inside the header.
+        const auto extended = skip_extended_headers(pimpl_->data_, reader.tell());
+        if (!extended) return crate::make_unexpected(extended.error());
+        const auto data_pos = *extended;
+
         entry.uncompressed_size = member.original_size;
         entry.compressed_size = member.compressed_size;
-        entry.datetime = member.modified;
-        entry.folder_index = static_cast <u32>(pimpl_->members_.size());
-        entry.folder_offset = *data_pos;
+        entry.is_directory = member.file_type == arj::DIRECTORY;
+        entry.is_encrypted = (member.flags & arj::GARBLED) != 0;
+        // As in arj, Unix and NeXT hosts store a Unix time, the others a DOS stamp with
+        // the time in the low word.
+        if (host_os == arj::OS_UNIX || host_os == arj::OS_NEXT) {
+            entry.datetime = detail::unix_to_dos_datetime(stamp);
+        } else {
+            entry.datetime.time = static_cast<u16>(stamp);
+            entry.datetime.date = static_cast<u16>(stamp >> 16);
+        }
+        member.data_offset = data_pos;
+        entry.folder_offset = data_pos;
 
-        // Set attributes
-        if (member.host_os == arj::OS_DOS || member.host_os == arj::OS_OS2 ||
-            member.host_os == arj::OS_WIN95 || member.host_os == arj::OS_WIN32) {
-            entry.attribs.readonly = member.file_mode & 0x01;
-            entry.attribs.hidden = member.file_mode & 0x02;
-            entry.attribs.system = member.file_mode & 0x04;
-            entry.attribs.archive = member.file_mode & 0x20;
+        // Other hosts store their own file mode.
+        if (host_os == arj::OS_DOS || host_os == arj::OS_OS2 || host_os == arj::OS_WIN95 || host_os == arj::OS_WIN32) {
+            entry.attribs = detail::dos_attributes(file_mode);
         }
 
-        pimpl_->files_.push_back(entry);
-        pimpl_->members_.push_back(member);
+        pimpl_->members_.add(member, std::move(entry));
 
-        if (member.compressed_size > pimpl_->data_.size() - *data_pos) return pimpl_->data_.size();
-        return *data_pos + member.compressed_size;
+        if (member.compressed_size > pimpl_->data_.size() - data_pos) {
+            return crate::make_unexpected(error{error_code::TruncatedArchive,
+                "ARJ member data at offset " + std::to_string(data_pos) + " runs past the end of the input"});
+        }
+        return data_pos + member.compressed_size;
     } catch (const bstream::eof_error&) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
+        return crate::make_unexpected(error{error_code::TruncatedArchive,
+                                            "ARJ member header at offset " + std::to_string(pos) + " is cut short"});
     }
 
-    result_t <size_t> arj_archive::skip_extended_headers(size_t pos) const {
-        bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
-        reader.seek(pos);
-        while (const auto size = reader.read<u16>()) {
-            reader.skip(size + 4); // Data and CRC
-        }
-        return reader.tell();
-    }
-} // namespace crate::arj
+} // namespace crate

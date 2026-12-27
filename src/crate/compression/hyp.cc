@@ -34,8 +34,8 @@ void hp_decompressor::init_state() {
 
     // Block state
     teststrings_index_ = 255;
+    block_end_bytes_ = 0;
     low_tsi_ = 2 * 255;
-    lastposition_ = BASE_LASTPOSITION;
     huff_max_ = 2;
     maxlocal_ = 0;
     maxlocal255_ = 0;
@@ -47,10 +47,6 @@ void hp_decompressor::init_state() {
 
     // State machine
     state_ = state::BUFFERING_INPUT;
-    rs_state_ = read_smart_state::INIT;
-    rs_di_ = 0;
-    rs_symbol_ = 0;
-    rs_pos_ = 0;
 
     // decode_data state
     dd_si_ = 0;
@@ -58,12 +54,6 @@ void hp_decompressor::init_state() {
     dd_stack_.clear();
     dd_stack_.reserve(64);
     dd_need_next_entry_ = true;
-
-    // tab_decode state
-    td_in_progress_ = false;
-
-    // Huffman decode state
-    hd_in_progress_ = false;
 }
 
 // Bit reading
@@ -85,26 +75,14 @@ bool hp_decompressor::try_read_bit(bool& out) {
 }
 
 bool hp_decompressor::try_read_bits(u8 count, u16& out) {
-    // Save state for rollback
-    size_t saved_pos = input_pos_;
-    u8 saved_bit_cnt = bit_cnt_;
-    u8 saved_puffer = puffer_byte_;
-
-    u16 value = 0;
+    out = 0;
     for (u8 i = 0; i < count; i++) {
         bool bit;
-        if (!try_read_bit(bit)) {
-            // Rollback
-            input_pos_ = saved_pos;
-            bit_cnt_ = saved_bit_cnt;
-            puffer_byte_ = saved_puffer;
-            return false;
-        }
+        if (!try_read_bit(bit)) return false;
         if (bit) {
-            value |= (1u << i);
+            out = static_cast<u16>(out | (1u << i));
         }
     }
-    out = value;
     return true;
 }
 
@@ -272,30 +250,7 @@ void hp_decompressor::ninsert() {
     nfreq_[3] += 2;
     huff_max_ = leaf_slot + 2;
 
-    inc_frequency_ientry(parent);
-}
-
-void hp_decompressor::inc_frequency_ientry(u16 di) {
-    u16 limit = 2 * MAX_REC_FREQUENCY;
-
-    while (true) {
-        u16 freq = read_word(the_freq_, di);
-        if (freq >= limit) return;
-
-        u16 si = get_nfreqmax(freq);
-        set_nfreqmax(freq, si + 2);
-
-        if (di != si) {
-            u16 bx_child = read_word(sohn_, di);
-            write_word(vater_, bx_child, si);
-            write_word(vater_, bx_child + 2, si);
-            inc_frequency_entry_swap(di, si, bx_child);
-        }
-
-        write_word(the_freq_, si, read_word(the_freq_, si) + 2);
-        di = read_word(vater_, si);
-        if (si == 0) return;
-    }
+    inc_frequency(parent);
 }
 
 void hp_decompressor::inc_posfreq(u16 si) {
@@ -341,6 +296,10 @@ void hp_decompressor::inc_frequency_entry_swap(u16 di, u16 si, u16 bx) {
     write_word(sohn_, di, bx);
 }
 
+// Raises the frequency of node di and its ancestors, swapping each node with the last one
+// of its old frequency to keep the nodes ordered. Only the first node may be a leaf, when
+// a decoded symbol starts the walk; after an insert the walk starts at the leaf that was
+// split, now an internal node.
 void hp_decompressor::inc_frequency(u16 di) {
     u16 limit = 2 * MAX_REC_FREQUENCY;
 
@@ -369,19 +328,14 @@ void hp_decompressor::inc_frequency(u16 di) {
 }
 
 bool hp_decompressor::try_decode_huff_entry(u16& out) {
-    if (!hd_in_progress_) {
-        hd_si_ = 0;
-        hd_in_progress_ = true;
-    }
-
+    u16 node = 0;
     while (true) {
-        u16 child = read_word(sohn_, hd_si_);
+        u16 child = read_word(sohn_, node);
         if (child & 1) {
             u16 leaf = child - 1;
             u16 freq_ptr = read_word(frequencys_, leaf);
             inc_frequency(freq_ptr);
             out = leaf;
-            hd_in_progress_ = false;
             return true;
         }
 
@@ -389,22 +343,19 @@ bool hp_decompressor::try_decode_huff_entry(u16& out) {
         if (!try_read_bit(bit)) {
             return false;
         }
-        hd_si_ = bit ? (child + 2) : child;
+        node = bit ? (child + 2) : child;
     }
 }
 
 bool hp_decompressor::try_tab_decode(u16 freq, u16& out) {
-    if (!td_in_progress_) {
-        td_base_ = freq - pos_offset_;
-        td_ax_ = read_word(nfreq_, td_base_);
-        td_si_ = read_word(nfreq_, td_base_ + 2);
-        td_ax_ -= td_si_;
-        td_ax_ >>= 1;
-        td_dx_ = td_ax_;
-        td_cx_ = 1;
-        td_ax_ = 1;
-        td_in_progress_ = true;
-    }
+    u16 base = freq - pos_offset_;
+    u16 ax = read_word(nfreq_, base);
+    u16 si = read_word(nfreq_, base + 2);
+    ax -= si;
+    ax >>= 1;
+    const u16 dx = ax;
+    u16 cx = 1;
+    ax = 1;
 
     while (true) {
         bool bit;
@@ -412,150 +363,104 @@ bool hp_decompressor::try_tab_decode(u16 freq, u16& out) {
             return false;
         }
         if (!bit) {
-            td_ax_ ^= td_cx_;
+            ax ^= cx;
         }
-        td_cx_ <<= 1;
-        td_ax_ |= td_cx_;
-        if (td_ax_ <= td_dx_) continue;
-        td_ax_ ^= td_cx_;
+        cx = static_cast<u16>(cx << 1);
+        ax |= cx;
+        if (ax <= dx) continue;
+        ax ^= cx;
         break;
     }
 
-    td_ax_ <<= 1;
-    td_si_ += td_ax_;
-    u16 value = read_word(nvalue_, td_si_);
-    inc_posfreq(td_si_);
+    ax = static_cast<u16>(ax << 1);
+    si += ax;
+    u16 value = read_word(nvalue_, si);
+    inc_posfreq(si);
     out = value;
-    td_in_progress_ = false;
     return true;
 }
 
 bool hp_decompressor::process_read_smart() {
-    switch (rs_state_) {
-        case read_smart_state::INIT: {
-            u16 tsi;
-            if (!try_read_bits(13, tsi)) {
-                return false;
-            }
-            tsi &= 0x1fff;
-            teststrings_index_ = tsi;
-            set_vars();
-            init_huff_tables();
+    u16 tsi;
+    if (!try_read_bits(13, tsi)) {
+        return false;
+    }
+    teststrings_index_ = tsi;
+    block_end_bytes_ = static_cast<u16>(tsi << 1);
+    set_vars();
+    init_huff_tables();
 
-            teststrings_index_ <<= 1;
-            rs_di_ = low_tsi_ - 2;
-            lastposition_ = BASE_LASTPOSITION;
-            nfreq_[0] = char_offset_ + 2 * 255;
-            rs_state_ = read_smart_state::DECODE_LOOP;
+    u16 lastposition = BASE_LASTPOSITION;
+    nfreq_[0] = char_offset_ + 2 * 255;
+
+    for (u16 di = low_tsi_; di < block_end_bytes_; di += 2) {
+        if (di > maxlocal255_) {
+            nfreq_[0] = static_cast<u16>(di + char_offset_ - maxlocal_);
         }
-        [[fallthrough]];
 
-        case read_smart_state::DECODE_LOOP:
-        decode_loop:
-            while (true) {
-                rs_di_ += 2;
-                if (rs_di_ >= teststrings_index_) {
-                    rs_state_ = read_smart_state::DONE;
-                    return true;
-                }
+        u16 symbol;
+        if (!try_decode_huff_entry(symbol)) {
+            return false;
+        }
 
-                if (rs_di_ > maxlocal255_) {
-                    nfreq_[0] = static_cast<u16>(rs_di_ + char_offset_ - maxlocal_);
-                }
-
-                if (!try_decode_huff_entry(rs_symbol_)) {
-                    rs_di_ -= 2;  // Will retry this iteration
+        if (symbol == 2 * LSEQUENCE_KEY) {
+            // Positions 4 apart from the last one: two entries, and one more
+            // for each 1 bit that follows.
+            u16 pos = lastposition + 4;
+            write_word(str_ind_buf_, di, pos);
+            bool more = true;
+            while (more) {
+                di += 2;
+                pos += 4;
+                write_word(str_ind_buf_, di, pos);
+                if (!try_read_bit(more)) {
                     return false;
                 }
-
-                if (rs_symbol_ == 2 * LSEQUENCE_KEY) {
-                    rs_pos_ = lastposition_ + 4;
-                    write_word(str_ind_buf_, rs_di_, rs_pos_);
-                    rs_di_ += 2;
-                    rs_state_ = read_smart_state::LSEQUENCE_LOOP;
-                    goto lsequence_loop;
-                } else if (rs_symbol_ < local_offset_) {
-                    u16 adjust = static_cast<u16>(2 * DIFF_OFFSET - mindiff_);
-                    u16 new_pos = static_cast<u16>(lastposition_ + rs_symbol_ - adjust);
-                    write_word(str_ind_buf_, rs_di_, new_pos);
-                    lastposition_ = new_pos;
-                } else if (rs_symbol_ < pos_offset_) {
-                    u16 offset = rs_symbol_ - local_offset_;
-                    u16 new_pos = rs_di_ - offset;
-                    write_word(str_ind_buf_, rs_di_, new_pos);
-                    lastposition_ = new_pos;
-                } else if (rs_symbol_ < char_offset_) {
-                    u16 value;
-                    if (!try_tab_decode(rs_symbol_, value)) {
-                        rs_di_ -= 2;  // Will retry
-                        return false;
-                    }
-                    if (value >= 512) {
-                        write_word(str_ind_buf_, rs_di_, value);
-                        lastposition_ = value;
-                    } else {
-                        write_word(str_ind_buf_, rs_di_, value >> 1);
-                    }
-                } else {
-                    u16 value = read_word(nvalue_, rs_symbol_);
-                    if (value >= 512) {
-                        write_word(str_ind_buf_, rs_di_, value);
-                        lastposition_ = value;
-                    } else {
-                        write_word(str_ind_buf_, rs_di_, value >> 1);
-                    }
-                }
             }
-
-        case read_smart_state::LSEQUENCE_LOOP:
-        lsequence_loop:
-            while (true) {
-                rs_pos_ += 4;
-                write_word(str_ind_buf_, rs_di_, rs_pos_);
-                rs_di_ += 2;
-
-                bool bit;
-                if (!try_read_bit(bit)) {
-                    rs_di_ -= 2;
-                    rs_pos_ -= 4;
+            lastposition = pos;
+        } else if (symbol < local_offset_) {
+            u16 adjust = static_cast<u16>(2 * DIFF_OFFSET - mindiff_);
+            u16 new_pos = static_cast<u16>(lastposition + symbol - adjust);
+            write_word(str_ind_buf_, di, new_pos);
+            lastposition = new_pos;
+        } else if (symbol < pos_offset_) {
+            u16 offset = symbol - local_offset_;
+            u16 new_pos = di - offset;
+            write_word(str_ind_buf_, di, new_pos);
+            lastposition = new_pos;
+        } else {
+            u16 value;
+            if (symbol < char_offset_) {
+                if (!try_tab_decode(symbol, value)) {
                     return false;
                 }
-
-                if (bit) continue;
-
-                rs_di_ -= 2;
-                lastposition_ = rs_pos_;
-                rs_state_ = read_smart_state::DECODE_LOOP;
-                break;
+            } else {
+                value = read_word(nvalue_, symbol);
             }
-            goto decode_loop;  // Continue decode loop after LSEQUENCE
-
-        case read_smart_state::DONE:
-            return true;
+            if (value >= 512) {
+                write_word(str_ind_buf_, di, value);
+                lastposition = value;
+            } else {
+                write_word(str_ind_buf_, di, value >> 1);
+            }
+        }
     }
     return true;
 }
 
-bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
-    u16 tsi_bytes = teststrings_index_;  // Already shifted in read_smart
-
-    while (dd_si_ < tsi_bytes && bytes_written_ < original_size_) {
+result_t<decode_status> hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
+    // An entry that the output suspended continues, even the block's last.
+    while ((!dd_need_next_entry_ || dd_si_ < block_end_bytes_) && bytes_written_ < original_size_) {
         if (dd_need_next_entry_) {
             dd_ax_ = read_word(str_ind_buf_, dd_si_);
             dd_si_ += 2;
             dd_need_next_entry_ = false;
         }
 
-        size_t steps = 0;
         while (true) {
-            steps++;
-            if (steps > 65536) {
-                return true;  // Error, but let caller handle
-            }
-
             if ((dd_ax_ & 0xFF00) == 0) {
                 if (out_ptr >= out_end) {
-                    return false;  // Need more output space
+                    return decode_status::needs_more_output;
                 }
 
                 u8 value = static_cast<u8>(dd_ax_ & 0x00FF);
@@ -563,7 +468,7 @@ bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
                 bytes_written_++;
 
                 if (bytes_written_ >= original_size_) {
-                    return true;
+                    return decode_status::done;
                 }
 
                 if (!dd_stack_.empty()) {
@@ -574,6 +479,12 @@ bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
                 dd_need_next_entry_ = true;
                 break;
             } else {
+                // A string joins two entries that a valid table wrote earlier, so
+                // the pending halves cannot outnumber the entries. A cycle in the
+                // table would push forever without reaching a byte.
+                if (dd_stack_.size() > STR_IND_BUF_LEN) {
+                    return crate::make_unexpected(error{error_code::CorruptData, "HYP: cyclic string table"});
+                }
                 u16 bx = dd_ax_;
                 u16 tail = read_word(str_ind_buf_, bx);
                 if (tail == bx) {
@@ -585,10 +496,16 @@ bool hp_decompressor::process_decode_data(byte*& out_ptr, byte* out_end) {
         }
     }
 
-    return true;
+    return decode_status::done;
 }
 
 result_t<stream_result> hp_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished), original_size_);
+}
+
+result_t<stream_result> hp_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -609,64 +526,47 @@ result_t<stream_result> hp_decompressor::decompress_some(
                     return io.need_input();
                 }
 
-                // Initialize bit reading from buffer
-                // Note: Don't pre-load puffer_byte_, let try_read_bit do it
-                // when bit_cnt_ == 8
-                if (!input_buffer_.empty()) {
-                    input_pos_ = 0;
-                    bit_cnt_ = 8;  // Will trigger load on first try_read_bit
-                    puffer_byte_ = 0;
-                }
-
                 state_ = state::READ_BLOCK_HEADER;
                 break;
             }
 
             case state::READ_BLOCK_HEADER: {
                 clear_when_full();
-                rs_state_ = read_smart_state::INIT;
                 state_ = state::READ_SMART;
                 break;
             }
 
             case state::READ_SMART: {
+                // All input is buffered, so a block that runs out of bits is cut.
                 if (!process_read_smart()) {
-                    // Shouldn't happen after buffering all input
                     return crate::make_unexpected(error{error_code::InputBufferUnderflow, "HYP: unexpected end of input"});
                 }
-
-                teststrings_index_ >>= 1;
 
                 // Reset decode_data state
                 dd_si_ = low_tsi_;
                 dd_stack_.clear();
                 dd_need_next_entry_ = true;
-                teststrings_index_ <<= 1;  // Back to byte offset for decode
 
                 state_ = state::DECODE_DATA;
                 break;
             }
 
             case state::DECODE_DATA: {
-                if (!process_decode_data(io.out, io.out_end)) {
-                    // Need more output space
-                    return io.need_output();
-                }
+                auto status = process_decode_data(io.out, io.out_end);
+                if (!status) return crate::make_unexpected(status.error());
+                if (*status == decode_status::needs_more_output) return io.need_output();
 
                 state_ = state::BLOCK_COMPLETE;
                 break;
             }
 
             case state::BLOCK_COMPLETE: {
-                teststrings_index_ >>= 1;
-
                 // Update low_tsi
-                u16 block_end = static_cast<u16>(teststrings_index_ << 1);
-                if (block_end >= 2 * 255) {
-                    if (low_tsi_ > block_end) {
+                if (block_end_bytes_ >= 2 * 255) {
+                    if (low_tsi_ > block_end_bytes_) {
                         low_tsi_ = 2 * 255;
                     } else {
-                        low_tsi_ = block_end;
+                        low_tsi_ = block_end_bytes_;
                     }
                 }
 

@@ -4,6 +4,7 @@ docs/
 /docs/*
 !/docs/BSTREAM.md
 !/docs/QUALITY.md
+!/docs/RAR_RELEASE_NOTES.md
 
 # Local tooling and cache
 .cache/

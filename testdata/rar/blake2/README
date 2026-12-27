@@ -1,0 +1,35 @@
+RAR5 archives whose members store a BLAKE2sp hash in place of a CRC-32 (rar a -htb).
+
+Made with RAR 7.00 (Linux, trial version, 26 Feb 2024) from inputs written by this Python:
+
+    import random
+    r = random.Random(23)
+    words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta']
+    open('text.txt', 'w').write(' '.join(r.choice(words) for _ in range(500)) + '\n')
+    open('rand.bin', 'wb').write(bytes(r.randrange(256) for _ in range(1500)))
+    open('empty.bin', 'wb').close()
+
+each dated with touch -d "2024-03-04 05:06:07 UTC", then:
+
+    rar a -htb -m0 blake2_m0.rar text.txt rand.bin empty.bin
+    rar a -htb -m3 blake2_m3.rar text.txt rand.bin empty.bin
+    rar a -htb -m3 -s blake2_solid.rar text.txt rand.bin empty.bin
+    rar a -htb -m3 -v1k blake2_split.rar text.txt rand.bin
+    rar a -htb -m3 -ppassword blake2_crypt.rar text.txt rand.bin empty.bin
+    rar a -htb -m3 -s -v1k -ppassword blake2_crypt_split.rar text.txt rand.bin empty.bin
+
+    member     size  CRC-32    BLAKE2sp
+    text.txt   2869  18233955  6dd9fdc7fd1ab14128ec05d9748ec35d45d94eaae45587dd309f26f433e9a5cb
+    rand.bin   1500  1c1dff7f  45318fa86194dd071f0faf848497d6a5890b838fcbac348c090b3ac73591fa4c
+    empty.bin     0  00000000  dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f
+
+The headers also store each member's modification time in their Unix time field. The
+encrypted archives store the hashes in MAC form, keyed by the password (unrar lt: BLAKE2
+MAC). In a split member every part before the last stores the hash of its own packed bytes,
+and the last part the file's hash. unrar 7.00 `unrar t -ppassword` reports All OK for every
+archive.
+
+test_read_format_rar5_blake2.rar is from libarchive 3.7.7 (https://github.com/libarchive/libarchive),
+decoded unchanged from libarchive/test/test_read_format_rar5_blake2.rar.uu and distributed
+under libarchive's two-clause BSD license (its COPYING): one member, cebula.txt, 814 bytes,
+CRC-32 7e5ec49e, BLAKE2sp e67b86259a1cd0d51b6d6776ce10b5a5cf619559903c009ca8c346d6453853a5.

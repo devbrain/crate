@@ -39,13 +39,45 @@ struct stream_result {
     }
 };
 
+namespace detail {
+    // Compressed input that a stream driver has read ahead of its decoder; buffer[pos, size)
+    // is unread. The driver reads into make_room() when the decoder wants more.
+    struct input_window {
+        byte_vector buffer;
+        size_t pos = 0;
+        size_t size = 0;
+
+        explicit input_window(size_t capacity = 0) : buffer(capacity) {}
+
+        [[nodiscard]] byte_span unread() const { return byte_span(buffer).subspan(pos, size - pos); }
+
+        // Moves the unread bytes to the front and returns the room after them.
+        [[nodiscard]] mutable_byte_span make_room() {
+            if (pos) {
+                size -= pos;
+                if (size) std::memmove(buffer.data(), buffer.data() + pos, size);
+                pos = 0;
+            }
+            return mutable_byte_span(buffer).subspan(size);
+        }
+
+        // A step that wants input before the source has ended gets more while there is room.
+        [[nodiscard]] bool wants_refill(const stream_result& step, bool final) const {
+            return step.status == decode_status::needs_more_input && !final && size - pos < buffer.size();
+        }
+    };
+}
+
 // Abstract decompressor interface with streaming as the core API
 class CRATE_EXPORT decompressor {
 public:
     virtual ~decompressor();
 
-    // Progress callback: (bytes_written, total_expected)
-    // total_expected may be 0 if unknown
+    // Progress callback: (bytes_written, total_expected). Each decompress_some call that
+    // produces output calls it once: bytes_written is what that call produced, so callers
+    // add the values up, and total_expected is the declared output size, or 0 when the
+    // decoder knows none. Calls that produce nothing, or fail, do not call it, nor does
+    // decompress() for the byte it lets a decoder write past a full buffer.
     using progress_callback_t = std::function<void(size_t bytes_written, size_t total_expected)>;
 
     // Set progress callback for byte-level progress reporting
@@ -148,28 +180,23 @@ public:
         }
 
         expected_size_scope scope(*this, expected_size);
-        byte_vector input_buffer(64 * 1024);
+        detail::input_window window(64 * 1024);
         byte_vector output_buffer(64 * 1024);
-        byte_span unread;
         bool final = false;
         bool refill = true;
         size_t total_written = 0;
 
         for (;;) {
             if (refill && !final) {
-                if (!unread.empty()) {
-                    std::memmove(input_buffer.data(), unread.data(), unread.size());
-                }
-                auto space = mutable_byte_span(input_buffer).subspan(unread.size());
-                auto read = input.read(space);
+                auto read = input.read(window.make_room());
                 if (!read) return crate::make_unexpected(read.error());
                 final = *read == 0;
-                unread = byte_span(input_buffer).first(unread.size() + *read);
+                window.size += *read;
             }
 
-            auto result = decompress_some(unread, output_buffer, final);
+            auto result = decompress_some(window.unread(), output_buffer, final);
             if (!result) return crate::make_unexpected(result.error());
-            unread = unread.subspan(result->bytes_read);
+            window.pos += result->bytes_read;
             if (result->bytes_written) {
                 auto write = output.write(byte_span(output_buffer).first(result->bytes_written));
                 if (!write) return crate::make_unexpected(write.error());
@@ -177,8 +204,7 @@ public:
             }
             if (result->finished()) return total_written;
 
-            refill = !final && unread.size() < input_buffer.size() &&
-                     result->status == decode_status::needs_more_input;
+            refill = window.wants_refill(*result, final);
             if (!result->progressed() && !refill) {
                 return crate::make_unexpected(error{error_code::CorruptData, "Decompression stalled"});
             }
@@ -204,7 +230,18 @@ private:
     };
 
 protected:
-    // Call this from derived classes to report progress
+    // Reports what one decompress_some call produced, with the declared total or 0. A
+    // call that produced nothing reports nothing.
+    void note_output(size_t bytes, size_t total = 0) const;
+
+    // Notes a successful call's output, then passes its result on.
+    [[nodiscard]] result_t<stream_result> noted(result_t<stream_result> result, size_t total = 0) const {
+        if (result) note_output(result->bytes_written, total);
+        return result;
+    }
+
+    // Passes its arguments to the callback as they are.
+    [[deprecated("use note_output, which reports each call's output once")]]
     void report_progress(size_t bytes_written, size_t total_expected = 0) const;
 
     progress_callback_t progress_cb_;
@@ -238,6 +275,17 @@ protected:
         return std::min(capacity, expected_output_size_ - total_output_);
     }
 
+    // The part of `output` a decode may fill before it reaches the expected size, which
+    // must have been set.
+    [[nodiscard]] result_t<mutable_byte_span> bounded_output(mutable_byte_span output) const {
+        if (!expected_output_set_) {
+            return crate::make_unexpected(error{
+                error_code::InvalidParameter, "Expected size required for bounded decompression"
+            });
+        }
+        return output.first(output_limit(output.size()));
+    }
+
     [[nodiscard]] stream_result account_output(size_t read, size_t written, decode_status status) {
         advance_output(written);
         if (total_output_ >= expected_output_size_) status = decode_status::done;
@@ -253,6 +301,7 @@ private:
 };
 
 // Factory function type
-using decompressor_factory = std::unique_ptr<decompressor>(*)();
+using decompressor_factory [[deprecated("unused by Crate; will be removed")]] =
+    std::unique_ptr<decompressor>(*)();
 
 } // namespace crate

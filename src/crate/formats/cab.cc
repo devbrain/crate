@@ -1,24 +1,28 @@
 #include <crate/formats/cab.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/core/dos_attributes.hh>
+#include <crate/core/growing_output.hh>
 #include <crate/core/lru_cache.hh>
 #include <crate/core/path.hh>
+#include <crate/formats/member_table.hh>
 #include <crate/compression/mszip.hh>
 #include <crate/compression/lzx.hh>
 #include <crate/compression/quantum.hh>
 #include <bstream/span_reader.hh>
 #include <algorithm>
 #include <cstring>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace crate {
 
-namespace {
-    // Maximum size for folder decompression to prevent zip bomb attacks
-    constexpr size_t MAX_FOLDER_SIZE = 1ULL * 1024 * 1024 * 1024; // 1GB
-}
     // CAB file header structures
     namespace cab {
         constexpr u8 SIGNATURE[] = {'M', 'S', 'C', 'F'};
         constexpr size_t HEADER_SIZE = 36;
+        // A file attribute bit of CAB's own, beside the DOS ones
+        constexpr u16 ATTRIBUTE_NAME_IS_UTF8 = 0x80;
 
         // Header flags
         enum flags : u16 {
@@ -48,6 +52,29 @@ namespace {
             u16 comp_type = 0;
             u64 extent = 0;
         };
+
+        // A decoded folder: the bytes of its blocks up to the first that fails its
+        // checksum, and that failure, which members past those bytes report.
+        struct decoded_folder {
+            byte_vector bytes;
+            std::optional <error> damage;
+        };
+
+        // The MS-CAB checksum of a data block, as libmspack computes it: the XOR of the
+        // data's little-endian 32-bit words and of its last one to three bytes taken as
+        // one value with the first byte highest, then of the word that holds the block's
+        // two sizes. The reserved bytes are not covered.
+        u32 block_checksum(byte_span data, u16 compressed_size, u16 uncompressed_size) {
+            u32 sum = 0;
+            size_t i = 0;
+            for (; i + 4 <= data.size(); i += 4) {
+                sum ^= static_cast <u32>(data[i]) | static_cast <u32>(data[i + 1]) << 8 |
+                       static_cast <u32>(data[i + 2]) << 16 | static_cast <u32>(data[i + 3]) << 24;
+            }
+            u32 tail = 0;
+            for (; i < data.size(); ++i) tail = tail << 8 | data[i];
+            return sum ^ tail ^ (static_cast <u32>(compressed_size) | static_cast <u32>(uncompressed_size) << 16);
+        }
     }
 
     // PIMPL implementation struct for cab_archive
@@ -57,67 +84,74 @@ namespace {
         cab::header header_{};
         std::vector <cab::folder> folders_;
         std::vector <file_entry> files_;
-        lru_cache <u32, byte_vector> folder_cache{DEFAULT_FOLDER_CACHE_SIZE};
+        // The folders listed members name that the cabinet lacks, continuations aside,
+        // in order.
+        std::vector <u32> missing_folders_;
+        lru_cache <u32, cab::decoded_folder> folder_cache{DEFAULT_FOLDER_CACHE_SIZE};
+        // Set by decompress_folder when a data block fails its checksum.
+        std::optional <error> block_damage;
     };
 
-    cab_archive::cab_archive()
-        : pimpl_(std::make_unique <impl>()) {
-    }
-
-    result_t<std::unique_ptr<cab_archive>> cab_archive::open(byte_span data) {
-        return archive_loader::open<cab_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<cab_archive>> cab_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<cab_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<cab_archive>> cab_archive::open(std::istream& stream) {
-        return archive_loader::open<cab_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& cab_archive::files() const { return pimpl_->files_; }
+    CRATE_DEFINE_BUFFERED_ARCHIVE(cab_archive)
 
     result_t <byte_vector> cab_archive::extract(const file_entry& entry) {
         if (entry.folder_index >= pimpl_->folders_.size()) {
-            return make_unexpected(error{error_code::FolderNotFound});
+            // 0xFFFD, 0xFFFE and 0xFFFF mark a member that starts in the previous cabinet,
+            // ends in the next, or both: valid in a set, but each cabinet is read alone.
+            if (entry.folder_index >= 0xFFFD && entry.folder_index <= 0xFFFF) {
+                return make_unexpected(error{error_code::FileNotInArchive,
+                    "CAB member continues in another cabinet, which this reader does not join"});
+            }
+            // A listed member naming a folder the cabinet lacks has a damaged entry; any
+            // other folder index is one no member has.
+            const auto& missing = pimpl_->missing_folders_;
+            if (std::binary_search(missing.begin(), missing.end(), entry.folder_index)) {
+                return make_unexpected(error{error_code::InvalidHeader, "CAB member names a folder the cabinet does not have"});
+            }
+            return make_unexpected(detail::member_not_found());
         }
         auto& cache = pimpl_->folder_cache;
-        auto* bytes = cache.get(entry.folder_index);
-        if (!bytes) {
+        auto* folder = cache.get(entry.folder_index);
+        if (!folder) {
+            // A folder is decoded whole, so the members' extent in it is what memory holds.
             const auto extent = pimpl_->folders_[entry.folder_index].extent;
-            if (extent > MAX_FOLDER_SIZE) {
-                return make_unexpected(error{error_code::AllocationLimitExceeded, "Folder size exceeds maximum allowed"});
-            }
+            if (auto size = detail::check_member_size(extent); !size) return make_unexpected(size.error());
+            pimpl_->block_damage.reset();
             auto decoded = decompress_folder(entry.folder_index, static_cast<size_t>(extent));
             if (!decoded) return make_unexpected(decoded.error());
-            bytes = &cache.put(entry.folder_index, std::move(*decoded));
+            folder = &cache.put(entry.folder_index,
+                                cab::decoded_folder{std::move(*decoded), std::exchange(pimpl_->block_damage, std::nullopt)});
         }
-        if (entry.folder_offset > bytes->size() || entry.uncompressed_size > bytes->size() - entry.folder_offset) {
+        const auto* bytes = &folder->bytes;
+        if (!has_bytes(*bytes, entry.folder_offset, entry.uncompressed_size)) {
+            if (folder->damage) return make_unexpected(*folder->damage);
             return make_unexpected(error{error_code::CorruptData, "File extends beyond folder data"});
         }
         // A progress callback can extract another member and evict the folder.
         const auto member = byte_span(*bytes).subspan(static_cast<size_t>(entry.folder_offset),
                                                       static_cast<size_t>(entry.uncompressed_size));
-        byte_vector result(member.begin(), member.end());
-
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, result.size(), result.size());
-        }
-
+        auto result = detail::catch_out_of_memory([&]() -> result_t<byte_vector> {
+            return byte_vector(member.begin(), member.end());
+        });
+        if (result) detail::report_member(byte_progress_cb_, entry, result->size());
         return result;
     }
 
-    void_result_t cab_archive::parse() try {
-        auto result = parse_header();
-        if (!result) return result;
+    void_result_t cab_archive::parse() {
+        const char* cut = "CAB header extends beyond the input";
+        try {
+            auto result = parse_header();
+            if (!result) return result;
 
-        result = parse_folders();
-        if (!result) return result;
+            cut = "CAB folder entries extend beyond the input";
+            result = parse_folders();
+            if (!result) return result;
 
-        return parse_files();
-    } catch (const bstream::eof_error&) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
+            cut = "CAB file entries extend beyond the input";
+            return parse_files();
+        } catch (const bstream::eof_error&) {
+            return crate::make_unexpected(error{error_code::TruncatedArchive, cut});
+        }
     }
 
     void_result_t cab_archive::parse_header() {
@@ -195,24 +229,27 @@ namespace {
             entry.folder_index = reader.read<u16>();
             reader >> entry.datetime.date >> entry.datetime.time;
             const auto attribs = reader.read<u16>();
-            entry.attribs.readonly = attribs & 0x01;
-            entry.attribs.hidden = attribs & 0x02;
-            entry.attribs.system = attribs & 0x04;
-            entry.attribs.archive = attribs & 0x20;
-            entry.attribs.name_is_utf8 = attribs & 0x80;
+            entry.attribs = detail::dos_attributes(attribs);
+            entry.attribs.name_is_utf8 = (attribs & cab::ATTRIBUTE_NAME_IS_UTF8) != 0;
 
             try {
                 entry.name = sanitize_path(reader.read_cstring());
             } catch (const bstream::eof_error&) {
                 return crate::make_unexpected(error{error_code::TruncatedArchive, "Truncated filename in file entry"});
             }
-            // Continuation markers are resolved only at extraction time.
+            // A member continued from or into another cabinet names no folder of this one;
+            // it is listed, and extracting it fails.
             if (entry.folder_index < pimpl_->folders_.size()) {
                 auto& extent = pimpl_->folders_[entry.folder_index].extent;
                 extent = std::max(extent, entry.folder_offset + entry.uncompressed_size);
+            } else if (entry.folder_index < 0xFFFD) {
+                pimpl_->missing_folders_.push_back(entry.folder_index);
             }
             pimpl_->files_.push_back(std::move(entry));
         }
+        auto& missing = pimpl_->missing_folders_;
+        std::sort(missing.begin(), missing.end());
+        missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
 
         return {};
     }
@@ -223,12 +260,16 @@ namespace {
 
         // Create appropriate decompressor
         std::unique_ptr<decompressor> decompressor;
+        mszip_decompressor* mszip = nullptr;
         switch (comp) {
             case CompressionType::None:
                 break;
-            case CompressionType::MSZIP:
-                decompressor = std::make_unique <mszip_decompressor>();
+            case CompressionType::MSZIP: {
+                auto frames = std::make_unique<mszip_decompressor>();
+                mszip = frames.get();
+                decompressor = std::move(frames);
                 break;
+            }
             case CompressionType::LZX: {
                 unsigned window_bits = lzx_window_bits(folder.comp_type);
                 if (window_bits < 15 || window_bits > 21)
@@ -237,37 +278,52 @@ namespace {
                 break;
             }
             case CompressionType::Quantum: {
-                unsigned window_bits = (folder.comp_type >> 8) & 0x1F;
+                // As in libmspack, a folder with any other window size cannot be decoded.
+                const unsigned window_bits = (folder.comp_type >> 8) & 0x1F;
                 if (window_bits < 10 || window_bits > 21)
-                    window_bits = 21;
+                    return crate::make_unexpected(error{error_code::CorruptData, "Quantum window size must be 10-21 bits"});
                 decompressor = std::make_unique <quantum_decompressor>(window_bits);
                 break;
             }
             default:
-                return crate::make_unexpected(error{error_code::UnsupportedCompression});
+                return crate::make_unexpected(error{error_code::UnsupportedCompression,
+                    "CAB folder uses unsupported compression type " + std::to_string(folder.comp_type & 0x000F)});
         }
 
+        // The output grows with the decoded blocks; the members' extent only ends decoding.
         byte_vector output;
-        output.reserve(max_size);
 
         bstream::span_reader reader(pimpl_->data_, bstream::endian::little);
         if (folder.num_blocks != 0) reader.seek(folder.data_offset);
         for (u16 block = 0; block < folder.num_blocks; ++block) {
-            reader.skip(4); // Checksum
+            const auto checksum = reader.read<u32>();
             const auto compressed_size = reader.read<u16>();
             const auto uncompressed_size = reader.read<u16>();
             reader.skip(pimpl_->header_.data_reserve_size);
             const auto compressed = reader.read_span(compressed_size);
+            // Zero means the block has no checksum. On a mismatch the folder ends before
+            // the block: members in the blocks before it still extract, as with cabextract.
+            if (checksum != 0 && checksum != cab::block_checksum(compressed, compressed_size, uncompressed_size)) {
+                pimpl_->block_damage = error{error_code::InvalidChecksum,
+                    "CAB data block " + std::to_string(block) + " of folder " + std::to_string(folder_index) +
+                    " fails its checksum"};
+                break;
+            }
 
             if (comp == CompressionType::None) {
                 output.insert(output.end(), compressed.begin(), compressed.end());
             } else {
-                byte_vector block_output(uncompressed_size);
-                auto result = decompressor->decompress(compressed, block_output);
+                // Each MSZIP block is a complete frame; later frames of a folder keep its history.
+                if (mszip && block) mszip->next_frame();
+                // Decode in place after the folder's earlier blocks.
+                const auto start = output.size();
+                output.resize(start + uncompressed_size);
+                auto result = decompressor->decompress(compressed, mutable_byte_span(output.data() + start, uncompressed_size));
                 if (!result)
                     return crate::make_unexpected(result.error());
-                output.insert(output.end(), block_output.begin(),
-                              block_output.begin() + static_cast <std::ptrdiff_t>(*result));
+                if (mszip && *result != uncompressed_size)
+                    return crate::make_unexpected(error{error_code::CorruptData, "MSZIP block length mismatch"});
+                output.resize(start + *result);
             }
 
             if (output.size() >= max_size)
@@ -276,8 +332,9 @@ namespace {
 
         return output;
     } catch (const bstream::eof_error&) {
-        return crate::make_unexpected(error{error_code::TruncatedArchive});
+        return crate::make_unexpected(error{error_code::TruncatedArchive, "CAB data block extends beyond the input"});
+    } catch (const std::bad_alloc&) {
+        return crate::make_unexpected(error{error_code::AllocationLimitExceeded, "Out of memory for the decoded folder"});
     }
 
-    cab_archive::~cab_archive() = default;
 } // namespace crate

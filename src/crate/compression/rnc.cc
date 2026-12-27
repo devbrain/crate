@@ -1,21 +1,16 @@
 #include <crate/compression/rnc.hh>
 #include <crate/core/crc.hh>
-#include <cstring>
+#include <crate/core/decode_cursor.hh>
+#include <crate/core/lz_window.hh>
+#include <algorithm>
+#include <array>
+#include <vector>
 
 namespace crate {
 
-namespace rnc {
-
-// Retain the exported table for existing consumers.
-const std::array<u16, 256> crc_table = detail::CRC16_IBM_TABLE;
-
-u16 calculate_crc(byte_span data) {
-    return eval_crc16_ibm(data);
-}
-
-}  // namespace rnc
-
 namespace {
+    constexpr size_t HEADER_SIZE = 18;
+    constexpr u32 SIGNATURE = 0x524E43; // "RNC" in big-endian
     constexpr size_t WINDOW_SIZE = 65536;
 }
 
@@ -32,10 +27,7 @@ struct rnc_decompressor::impl {
         READ_INIT_BITS,
 
         // Method 1 states
-        M1_READ_RAW_TABLE,
-        M1_READ_LEN_TABLE,
-        M1_READ_POS_TABLE,
-        M1_READ_SUBCHUNK_COUNT,
+        M1_READ_TABLES,
         M1_DECODE_RAW_LENGTH,
         M1_COPY_LITERALS,
         M1_CHECK_SUBCHUNK,
@@ -44,22 +36,10 @@ struct rnc_decompressor::impl {
         M1_COPY_MATCH,
 
         // Method 2 states
-        M2_DECODE_SYMBOL,
+        M2_READ_TOKEN,
         M2_COPY_LITERAL,
-        M2_DECODE_MATCH_COUNT_1,
-        M2_DECODE_MATCH_COUNT_2,
-        M2_DECODE_MATCH_COUNT_3,
-        M2_DECODE_MATCH_COUNT_4,
-        M2_DECODE_MATCH_COUNT_5,
-        M2_DECODE_MATCH_OFFSET_1,
-        M2_DECODE_MATCH_OFFSET_2,
-        M2_DECODE_MATCH_OFFSET_3,
-        M2_DECODE_MATCH_OFFSET_4,
-        M2_DECODE_MATCH_OFFSET_5,
-        M2_DECODE_LONG_LITERAL_COUNT,
         M2_COPY_LONG_LITERALS,
         M2_COPY_MATCH,
-        M2_CHECK_END,
 
         DONE
     };
@@ -67,7 +47,7 @@ struct rnc_decompressor::impl {
     state state_ = state::READ_HEADER;
 
     // Header data
-    std::array<u8, rnc::HEADER_SIZE> header_buf_{};
+    std::array<u8, HEADER_SIZE> header_buf_{};
     size_t header_pos_ = 0;
     u8 method_ = 0;
     u32 unpacked_size_ = 0;
@@ -78,25 +58,18 @@ struct rnc_decompressor::impl {
     u32 bit_buffer_ = 0;
     unsigned bits_left_ = 0;
 
-    // For method 1: track byte position for literal access
-    const byte* m1_data_ = nullptr;
+    // Method 1 decodes from its whole packed stream, which is collected here so
+    // that nothing points into a caller's input after a call returns.
+    byte_vector m1_data_;
     size_t m1_byte_pos_ = 0;
-    size_t m1_data_size_ = 0;
 
-    // History buffer for back-references
-    std::vector<u8> window_;
-    size_t window_pos_ = 0;
-    size_t total_output_ = 0;
+    // History for back-references; its position counts the bytes written.
+    detail::lz_window<WINDOW_SIZE> window_;
 
-    // Huffman tables for method 1
+    // Huffman tables for method 1: literal run lengths, match offsets and match lengths
     std::array<huf_entry, 16> raw_table_{};
-    std::array<huf_entry, 16> len_table_{};
-    std::array<huf_entry, 16> pos_table_{};
-
-    // Current table being built
-    std::array<huf_entry, 16>* current_table_ = nullptr;
-    unsigned table_count_ = 0;
-    unsigned table_index_ = 0;
+    std::array<huf_entry, 16> offset_table_{};
+    std::array<huf_entry, 16> length_table_{};
 
     // Decoding state
     u32 subchunk_count_ = 0;
@@ -111,7 +84,11 @@ struct rnc_decompressor::impl {
     // Encryption key (not fully supported, just parsed)
     bool key_required_ = false;
 
-    impl() : window_(WINDOW_SIZE, 0) {}
+    // Frees method 1's copy of the packed data, which clear() would keep allocated.
+    void release_packed() {
+        byte_vector().swap(m1_data_);
+        m1_byte_pos_ = 0;
+    }
 
     void reset() {
         state_ = state::READ_HEADER;
@@ -122,12 +99,8 @@ struct rnc_decompressor::impl {
         unpacked_crc_ = 0;
         bit_buffer_ = 0;
         bits_left_ = 0;
-        m1_data_ = nullptr;
-        m1_byte_pos_ = 0;
-        m1_data_size_ = 0;
-        std::fill(window_.begin(), window_.end(), u8(0));
-        window_pos_ = 0;
-        total_output_ = 0;
+        release_packed();
+        window_.reset();
         subchunk_count_ = 0;
         raw_length_ = 0;
         match_offset_ = 0;
@@ -137,19 +110,42 @@ struct rnc_decompressor::impl {
         key_required_ = false;
     }
 
-    // Write byte to output and history
-    void write_byte(u8 value, byte*& out_ptr, byte* out_end) {
-        if (out_ptr < out_end) {
-            *out_ptr++ = static_cast<byte>(value);
-        }
-        window_[window_pos_++ & (WINDOW_SIZE - 1)] = value;
-        total_output_++;
+    // Writes a literal to the output, which has room, and to the history.
+    void write_byte(u8 value, detail::decode_cursor& io) {
+        *io.out++ = static_cast<byte>(value);
+        window_.put(value);
         computed_crc_.update(value);
     }
 
-    // Get byte from history
-    u8 get_history(size_t distance) const {
-        return window_[(window_pos_ - distance) & (WINDOW_SIZE - 1)];
+    // Whether count more bytes stay within the unpacked size in the header. The copy
+    // states check it before they write, so that a literal run or match that would
+    // cross it fails, also when called again. Single literals need no check, since a
+    // token is read only below that size.
+    bool fits(u32 count) const {
+        return count <= unpacked_size_ - window_.written();
+    }
+
+    static result_t<stream_result> overrun() {
+        return crate::make_unexpected(error{
+            error_code::CorruptData,
+            "RNC data runs past the unpacked size"
+        });
+    }
+
+    static result_t<stream_result> ends_short() {
+        return crate::make_unexpected(error{
+            error_code::CorruptData,
+            "RNC data ends before the unpacked size"
+        });
+    }
+
+    // Copies the pending match. Returns false when output fills first; the remaining
+    // count stays in match_count_.
+    bool copy_match(detail::decode_cursor& io) {
+        byte* const start = io.out;
+        const bool done = window_.copy(io, match_offset_, match_count_);
+        computed_crc_.update(byte_span(start, io.out));
+        return done;
     }
 
     // ========================= Method 1 bit operations (LSB-first) =========================
@@ -160,7 +156,7 @@ struct rnc_decompressor::impl {
 
     // Read a byte from the source at current position
     u8 m1_read_byte() {
-        if (m1_byte_pos_ < m1_data_size_) {
+        if (m1_byte_pos_ < m1_data_.size()) {
             return static_cast<u8>(m1_data_[m1_byte_pos_++]);
         }
         return 0;
@@ -168,7 +164,7 @@ struct rnc_decompressor::impl {
 
     // Peek a byte at offset from current position (for lookahead)
     u8 m1_peek_byte(size_t offset) const {
-        if (m1_byte_pos_ + offset < m1_data_size_) {
+        if (m1_byte_pos_ + offset < m1_data_.size()) {
             return static_cast<u8>(m1_data_[m1_byte_pos_ + offset]);
         }
         return 0;
@@ -204,6 +200,12 @@ struct rnc_decompressor::impl {
         return result;
     }
 
+    // Packed bits not yet read (method 1). Zero bytes read past the end count too, but
+    // at most 16 of them.
+    [[nodiscard]] size_t m1_bits_left() const {
+        return bits_left_ + 8 * (m1_data_.size() - std::min(m1_byte_pos_, m1_data_.size()));
+    }
+
     // Refill buffer after literal copy (syncs lookahead)
     // Mimics: bit_buffer = (lookahead << bit_count) | (bit_buffer & ((1 << bit_count) - 1))
     void m1_refill_after_literals() {
@@ -216,11 +218,11 @@ struct rnc_decompressor::impl {
 
     // ========================= Method 2 bit operations (MSB-first 8-bit) =========================
 
-    bool m2_ensure_bits(const byte*& ptr, const byte* end, unsigned n) {
+    bool m2_ensure_bits(detail::decode_cursor& io, unsigned n) {
         while (bits_left_ < n) {
-            if (ptr >= end) return false;
+            if (io.in >= io.in_end) return false;
             // MSB-first: new byte goes into low bits, existing bits shift up
-            bit_buffer_ = (bit_buffer_ << 8) | static_cast<u8>(*ptr++);
+            bit_buffer_ = (bit_buffer_ << 8) | static_cast<u8>(*io.in++);
             bits_left_ += 8;
         }
         return true;
@@ -230,6 +232,91 @@ struct rnc_decompressor::impl {
         bits_left_ -= n;
         u32 val = (bit_buffer_ >> bits_left_) & ((1u << n) - 1);
         return val;
+    }
+
+    // Reads the bits and raw bytes of one method 2 token. Past the end of the input
+    // a read returns zero and marks the token short, so a token is decoded straight
+    // through and checked once at its end.
+    struct m2_token_reader {
+        impl& self;
+        detail::decode_cursor& io;
+        bool short_input = false;
+
+        // At most 8 bits, so that a single byte load either fills them or fails.
+        u32 bits(unsigned n) {
+            if (!self.m2_ensure_bits(io, n)) {
+                short_input = true;
+                return 0;
+            }
+            return self.m2_read_bits(n);
+        }
+
+        u32 raw() {
+            if (io.in >= io.in_end) {
+                short_input = true;
+                return 0;
+            }
+            return static_cast<u8>(*io.in++);
+        }
+    };
+
+    // Decodes a token into match_count_ and match_offset_ or literal_count_ and
+    // returns the state that carries it out.
+    state m2_decode_token(m2_token_reader& in) {
+        if (in.bits(1) == 0) return state::M2_COPY_LITERAL;
+        if (in.bits(1) == 0) {
+            // 10: count 4 or 5, extended by a 1 bit to 6 to 9; 9 is a run of literals.
+            match_count_ = in.bits(1) + 4;
+            if (in.bits(1)) match_count_ = ((match_count_ - 1) << 1) + in.bits(1);
+            if (match_count_ == 9) {
+                literal_count_ = (in.bits(4) << 2) + 12;
+                return state::M2_COPY_LONG_LITERALS;
+            }
+        } else if (in.bits(1) == 0) {
+            // 110: count 2 with an offset of one raw byte.
+            match_count_ = 2;
+            match_offset_ = in.raw() + 1;
+            return state::M2_COPY_MATCH;
+        } else if (in.bits(1)) {
+            // 1111: count from a raw byte; 0 ends a chunk, then a 0 bit ends the data.
+            match_count_ = in.raw() + 8;
+            if (match_count_ == 8) return in.bits(1) ? state::M2_READ_TOKEN : state::DONE;
+        } else {
+            match_count_ = 3; // 1110
+        }
+
+        // Offset bits above the low byte: 0, or 1 and a code for 1 to 15.
+        u32 high = 0;
+        if (in.bits(1)) {
+            high = in.bits(1);
+            if (in.bits(1)) {
+                high = ((high << 1) | in.bits(1)) | 4;
+                if (!in.bits(1)) high = (high << 1) | in.bits(1);
+            } else if (high == 0) {
+                high = in.bits(1) + 2;
+            }
+        }
+        match_offset_ = ((high << 8) | in.raw()) + 1; // Offsets are 1-based
+        return state::M2_COPY_MATCH;
+    }
+
+    // Moves to the state that carries out the next token. A token the input ends
+    // inside leaves the input and the bit buffer at its start and the state
+    // unchanged, so the next call decodes it again with more input.
+    bool m2_read_token(detail::decode_cursor& io) {
+        const byte* const start = io.in;
+        const u32 buffer = bit_buffer_;
+        const unsigned left = bits_left_;
+        m2_token_reader in{*this, io};
+        const state next = m2_decode_token(in);
+        if (in.short_input) {
+            io.in = start;
+            bit_buffer_ = buffer;
+            bits_left_ = left;
+            return false;
+        }
+        state_ = next;
+        return true;
     }
 
     // ========================= Huffman table operations =========================
@@ -255,6 +342,17 @@ struct rnc_decompressor::impl {
             }
             div >>= 1;
         }
+    }
+
+    // Reads a table's code count, at most 16, and a 4-bit length per code, and
+    // assigns the codes (method 1).
+    void m1_read_table(std::array<huf_entry, 16>& table) {
+        const unsigned count = std::min(m1_read_bits(5), 16u);
+        table = {};
+        for (unsigned i = 0; i < count; ++i) {
+            table[i].bit_depth = static_cast<u16>(m1_read_bits(4));
+        }
+        build_huffman_table(table, count);
     }
 
     // Decode a symbol using a Huffman table (method 1)
@@ -296,26 +394,16 @@ struct rnc_decompressor::impl {
         mutable_byte_span output,
         bool input_finished
     ) {
-        const byte* in_ptr = input.data();
-        const byte* in_end = input.data() + input.size();
-        byte* out_ptr = output.data();
-        byte* out_end = output.data() + output.size();
+        detail::decode_cursor io(input, output);
 
         while (state_ != state::DONE) {
             switch (state_) {
             case state::READ_HEADER:
-                while (header_pos_ < rnc::HEADER_SIZE) {
-                    if (in_ptr >= in_end) goto need_input;
-                    header_buf_[header_pos_++] = static_cast<u8>(*in_ptr++);
-                }
+                if (!io.fill(header_buf_, header_pos_)) goto need_input;
                 {
-                    // Parse header
-                    u32 sig = (static_cast<u32>(header_buf_[0]) << 24) |
-                              (static_cast<u32>(header_buf_[1]) << 16) |
-                              (static_cast<u32>(header_buf_[2]) << 8) |
-                              header_buf_[3];
+                    const u32 sig = read_u32_be(header_buf_.data());
 
-                    if ((sig >> 8) != rnc::SIGNATURE) {
+                    if ((sig >> 8) != SIGNATURE) {
                         return crate::make_unexpected(error{
                             error_code::InvalidSignature,
                             "Not a valid RNC file"
@@ -330,18 +418,9 @@ struct rnc_decompressor::impl {
                         ));
                     }
 
-                    unpacked_size_ = (static_cast<u32>(header_buf_[4]) << 24) |
-                                     (static_cast<u32>(header_buf_[5]) << 16) |
-                                     (static_cast<u32>(header_buf_[6]) << 8) |
-                                     header_buf_[7];
-
-                    packed_size_ = (static_cast<u32>(header_buf_[8]) << 24) |
-                                   (static_cast<u32>(header_buf_[9]) << 16) |
-                                   (static_cast<u32>(header_buf_[10]) << 8) |
-                                   header_buf_[11];
-
-                    unpacked_crc_ = static_cast<u16>(
-                        (static_cast<u16>(header_buf_[12]) << 8) | header_buf_[13]);
+                    unpacked_size_ = read_u32_be(header_buf_.data() + 4);
+                    packed_size_ = read_u32_be(header_buf_.data() + 8);
+                    unpacked_crc_ = read_u16_be(header_buf_.data() + 12);
                     // Header bytes 14–17 contain the packed CRC, leeway and chunk
                     // count. This decoder verifies the unpacked CRC at completion.
 
@@ -357,25 +436,26 @@ struct rnc_decompressor::impl {
 
             case state::READ_INIT_BITS:
                 if (method_ == 1) {
-                    // Method 1 requires all input to be available (complex bit buffer)
-                    if (static_cast<size_t>(in_end - in_ptr) < packed_size_) {
-                        goto need_input;
+                    // Method 1 needs all packed data (complex bit buffer); collect it.
+                    while (m1_data_.size() < packed_size_) {
+                        if (io.in >= io.in_end) goto need_input;
+                        const auto take = std::min(static_cast<size_t>(io.in_end - io.in),
+                                                   packed_size_ - m1_data_.size());
+                        m1_data_.insert(m1_data_.end(), io.in, io.in + take);
+                        io.in += take;
                     }
-                    // Initialize method 1 byte tracking
-                    m1_data_ = in_ptr;
                     m1_byte_pos_ = 0;
-                    m1_data_size_ = packed_size_;
 
                     // Read initial bits (lock flag, key flag)
                     (void)m1_read_bits(1); // Consume the lock flag.
                     key_required_ = m1_read_bits(1) != 0;
-                    state_ = state::M1_READ_RAW_TABLE;
+                    state_ = state::M1_READ_TABLES;
                 } else {
                     // Method 2
-                    if (!m2_ensure_bits(in_ptr, in_end, 2)) goto need_input;
+                    if (!m2_ensure_bits(io, 2)) goto need_input;
                     (void)m2_read_bits(1); // Consume the lock flag.
                     key_required_ = m2_read_bits(1) != 0;
-                    state_ = state::M2_DECODE_SYMBOL;
+                    state_ = state::M2_READ_TOKEN;
                 }
 
                 if (key_required_) {
@@ -388,53 +468,11 @@ struct rnc_decompressor::impl {
 
             // ========================= Method 1 states =========================
 
-            case state::M1_READ_RAW_TABLE:
-                current_table_ = &raw_table_;
-                table_index_ = 0;
-                table_count_ = m1_read_bits(5);
-                if (table_count_ > 16) table_count_ = 16;
-                for (auto& e : *current_table_) {
-                    e.code = 0;
-                    e.bit_depth = 0;
-                }
-                [[fallthrough]];
-
-            case state::M1_READ_LEN_TABLE:
-            case state::M1_READ_POS_TABLE:
-                // Read bit depths for current table
-                while (table_index_ < table_count_) {
-                    (*current_table_)[table_index_].bit_depth = static_cast<u16>(m1_read_bits(4));
-                    table_index_++;
-                }
-                build_huffman_table(*current_table_, table_count_);
-
-                if (state_ == state::M1_READ_RAW_TABLE || current_table_ == &raw_table_) {
-                    current_table_ = &len_table_;
-                    table_index_ = 0;
-                    table_count_ = m1_read_bits(5);
-                    if (table_count_ > 16) table_count_ = 16;
-                    for (auto& e : *current_table_) {
-                        e.code = 0;
-                        e.bit_depth = 0;
-                    }
-                    state_ = state::M1_READ_LEN_TABLE;
-                    break;
-                } else if (current_table_ == &len_table_) {
-                    current_table_ = &pos_table_;
-                    table_index_ = 0;
-                    table_count_ = m1_read_bits(5);
-                    if (table_count_ > 16) table_count_ = 16;
-                    for (auto& e : *current_table_) {
-                        e.code = 0;
-                        e.bit_depth = 0;
-                    }
-                    state_ = state::M1_READ_POS_TABLE;
-                    break;
-                }
-                state_ = state::M1_READ_SUBCHUNK_COUNT;
-                break;
-
-            case state::M1_READ_SUBCHUNK_COUNT:
+            case state::M1_READ_TABLES:
+                // Method 1 decodes from its collected data, so nothing here waits for input.
+                m1_read_table(raw_table_);
+                m1_read_table(offset_table_);
+                m1_read_table(length_table_);
                 subchunk_count_ = m1_read_bits(16);
                 state_ = state::M1_DECODE_RAW_LENGTH;
                 break;
@@ -454,13 +492,14 @@ struct rnc_decompressor::impl {
                 break;
 
             case state::M1_COPY_LITERALS:
+                if (!fits(raw_length_)) return overrun();
                 if (method_ == 0) {
                     // Method 0: copy directly from input stream (stored data)
                     while (raw_length_ > 0) {
-                        if (out_ptr >= out_end) goto need_output;
-                        if (in_ptr >= in_end) goto need_input;
-                        u8 literal = static_cast<u8>(*in_ptr++);
-                        write_byte(literal, out_ptr, out_end);
+                        if (io.out >= io.out_end) goto need_output;
+                        if (io.in >= io.in_end) goto need_input;
+                        u8 literal = static_cast<u8>(*io.in++);
+                        write_byte(literal, io);
                         raw_length_--;
                     }
                     state_ = state::DONE;
@@ -469,9 +508,9 @@ struct rnc_decompressor::impl {
 
                 // Method 1: read literals from m1_byte_pos_
                 while (raw_length_ > 0) {
-                    if (out_ptr >= out_end) goto need_output;
+                    if (io.out >= io.out_end) goto need_output;
                     u8 literal = m1_read_byte();
-                    write_byte(literal, out_ptr, out_end);
+                    write_byte(literal, io);
                     raw_length_--;
                 }
 
@@ -484,11 +523,15 @@ struct rnc_decompressor::impl {
                 subchunk_count_--;
                 if (subchunk_count_ == 0) {
                     // Check if we're done
-                    if (total_output_ >= unpacked_size_) {
+                    if (window_.written() >= unpacked_size_) {
                         state_ = state::DONE;
+                    } else if (m1_bits_left() < 3 * 5 + 16) {
+                        // No room for another chunk's three table counts and its
+                        // subchunk count: the data ends before the unpacked size.
+                        return ends_short();
                     } else {
                         // Read next chunk's tables
-                        state_ = state::M1_READ_RAW_TABLE;
+                        state_ = state::M1_READ_TABLES;
                     }
                 } else {
                     state_ = state::M1_DECODE_OFFSET;
@@ -497,11 +540,11 @@ struct rnc_decompressor::impl {
 
             case state::M1_DECODE_OFFSET:
                 {
-                    int val = m1_decode_symbol(len_table_);
+                    int val = m1_decode_symbol(offset_table_);
                     if (val < 0) {
                         return crate::make_unexpected(error(
                             error_code::CorruptData,
-                            "RNC: Invalid Huffman code in length table"
+                            "RNC: Invalid Huffman code in offset table"
                         ));
                     }
                     match_offset_ = static_cast<u32>(val) + 1;
@@ -511,11 +554,11 @@ struct rnc_decompressor::impl {
 
             case state::M1_DECODE_LENGTH:
                 {
-                    int val = m1_decode_symbol(pos_table_);
+                    int val = m1_decode_symbol(length_table_);
                     if (val < 0) {
                         return crate::make_unexpected(error(
                             error_code::CorruptData,
-                            "RNC: Invalid Huffman code in position table"
+                            "RNC: Invalid Huffman code in length table"
                         ));
                     }
                     match_count_ = static_cast<u32>(val) + 2;
@@ -524,191 +567,43 @@ struct rnc_decompressor::impl {
                 break;
 
             case state::M1_COPY_MATCH:
-                while (match_count_ > 0) {
-                    if (out_ptr >= out_end) goto need_output;
-                    u8 value = get_history(match_offset_);
-                    write_byte(value, out_ptr, out_end);
-                    match_count_--;
-                }
+                if (!fits(match_count_)) return overrun();
+                if (!copy_match(io)) goto need_output;
                 state_ = state::M1_DECODE_RAW_LENGTH;
                 break;
 
             // ========================= Method 2 states =========================
 
-            case state::M2_DECODE_SYMBOL:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1) == 0) {
-                    // Literal byte
-                    state_ = state::M2_COPY_LITERAL;
-                } else {
-                    // Match or special
-                    state_ = state::M2_DECODE_MATCH_COUNT_1;
-                }
+            case state::M2_READ_TOKEN:
+                if (!m2_read_token(io)) goto need_input;
                 break;
 
             case state::M2_COPY_LITERAL:
-                if (out_ptr >= out_end) goto need_output;
-                if (in_ptr >= in_end) goto need_input;
+                if (io.out >= io.out_end) goto need_output;
+                if (io.in >= io.in_end) goto need_input;
                 {
-                    u8 literal = static_cast<u8>(*in_ptr++);
-                    write_byte(literal, out_ptr, out_end);
+                    u8 literal = static_cast<u8>(*io.in++);
+                    write_byte(literal, io);
                 }
-                state_ = state::M2_DECODE_SYMBOL;
-                break;
-
-            case state::M2_DECODE_MATCH_COUNT_1:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1) == 0) {
-                    // 10 prefix: match with count decoding
-                    state_ = state::M2_DECODE_MATCH_COUNT_2;
-                } else {
-                    // 11 prefix
-                    state_ = state::M2_DECODE_MATCH_COUNT_4;
-                }
-                break;
-
-            case state::M2_DECODE_MATCH_COUNT_2:
-                // Decode match count using variable-length prefix
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                match_count_ = m2_read_bits(1) + 4; // Base count 4 or 5
-                state_ = state::M2_DECODE_MATCH_COUNT_3;
-                break;
-
-            case state::M2_DECODE_MATCH_COUNT_3:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1)) {
-                    // Further extend
-                    if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                    match_count_ = ((match_count_ - 1) << 1) + m2_read_bits(1);
-                }
-
-                if (match_count_ == 9) {
-                    // Special case: long literal run
-                    state_ = state::M2_DECODE_LONG_LITERAL_COUNT;
-                } else {
-                    state_ = state::M2_DECODE_MATCH_OFFSET_1;
-                }
-                break;
-
-            case state::M2_DECODE_MATCH_COUNT_4:
-                // 11 prefix: check next bit
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1) == 0) {
-                    // 110: match with count 2, short offset (just read low byte)
-                    match_count_ = 2;
-                    match_offset_ = 0;  // No high bits for this path
-                    state_ = state::M2_DECODE_MATCH_OFFSET_5;
-                } else {
-                    // 111x
-                    state_ = state::M2_DECODE_MATCH_COUNT_5;
-                }
-                break;
-
-            case state::M2_DECODE_MATCH_COUNT_5:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1)) {
-                    // 1111: extended count from byte
-                    if (in_ptr >= in_end) goto need_input;
-                    match_count_ = static_cast<u8>(*in_ptr++) + 8;
-                    if (match_count_ == 8) {
-                        // End marker - read 1 more bit then done with chunk
-                        state_ = state::M2_CHECK_END;
-                        break;
-                    }
-                } else {
-                    // 1110: count 3
-                    match_count_ = 3;
-                }
-                state_ = state::M2_DECODE_MATCH_OFFSET_1;
-                break;
-
-            case state::M2_DECODE_MATCH_OFFSET_1:
-                // Decode variable-length match offset high bits
-                match_offset_ = 0;
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1)) {
-                    state_ = state::M2_DECODE_MATCH_OFFSET_2;
-                } else {
-                    // Short offset (low byte only)
-                    state_ = state::M2_DECODE_MATCH_OFFSET_5;
-                }
-                break;
-
-            case state::M2_DECODE_MATCH_OFFSET_2:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                match_offset_ = m2_read_bits(1);
-                state_ = state::M2_DECODE_MATCH_OFFSET_3;
-                break;
-
-            case state::M2_DECODE_MATCH_OFFSET_3:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1)) {
-                    // Extended offset
-                    if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                    match_offset_ = ((match_offset_ << 1) | m2_read_bits(1)) | 4;
-                    state_ = state::M2_DECODE_MATCH_OFFSET_4;
-                } else if (match_offset_ == 0) {
-                    if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                    match_offset_ = m2_read_bits(1) + 2;
-                    state_ = state::M2_DECODE_MATCH_OFFSET_5;
-                } else {
-                    state_ = state::M2_DECODE_MATCH_OFFSET_5;
-                }
-                break;
-
-            case state::M2_DECODE_MATCH_OFFSET_4:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1) == 0) {
-                    if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                    match_offset_ = (match_offset_ << 1) | m2_read_bits(1);
-                }
-                state_ = state::M2_DECODE_MATCH_OFFSET_5;
-                break;
-
-            case state::M2_DECODE_MATCH_OFFSET_5:
-                // Read low byte of offset
-                if (in_ptr >= in_end) goto need_input;
-                match_offset_ = (match_offset_ << 8) | static_cast<u8>(*in_ptr++);
-                match_offset_++; // Offsets are 1-based
-                state_ = state::M2_COPY_MATCH;
-                break;
-
-            case state::M2_DECODE_LONG_LITERAL_COUNT:
-                if (!m2_ensure_bits(in_ptr, in_end, 4)) goto need_input;
-                literal_count_ = (m2_read_bits(4) << 2) + 12;
-                state_ = state::M2_COPY_LONG_LITERALS;
+                state_ = state::M2_READ_TOKEN;
                 break;
 
             case state::M2_COPY_LONG_LITERALS:
+                if (!fits(literal_count_)) return overrun();
                 while (literal_count_ > 0) {
-                    if (out_ptr >= out_end) goto need_output;
-                    if (in_ptr >= in_end) goto need_input;
-                    u8 literal = static_cast<u8>(*in_ptr++);
-                    write_byte(literal, out_ptr, out_end);
+                    if (io.out >= io.out_end) goto need_output;
+                    if (io.in >= io.in_end) goto need_input;
+                    u8 literal = static_cast<u8>(*io.in++);
+                    write_byte(literal, io);
                     literal_count_--;
                 }
-                state_ = state::M2_DECODE_SYMBOL;
+                state_ = state::M2_READ_TOKEN;
                 break;
 
             case state::M2_COPY_MATCH:
-                while (match_count_ > 0) {
-                    if (out_ptr >= out_end) goto need_output;
-                    u8 value = get_history(match_offset_);
-                    write_byte(value, out_ptr, out_end);
-                    match_count_--;
-                }
-                state_ = state::M2_DECODE_SYMBOL;
-                break;
-
-            case state::M2_CHECK_END:
-                if (!m2_ensure_bits(in_ptr, in_end, 1)) goto need_input;
-                if (m2_read_bits(1) == 0) {
-                    // End of data
-                    state_ = state::DONE;
-                } else {
-                    // Continue to next chunk
-                    state_ = state::M2_DECODE_SYMBOL;
-                }
+                if (!fits(match_count_)) return overrun();
+                if (!copy_match(io)) goto need_output;
+                state_ = state::M2_READ_TOKEN;
                 break;
 
             case state::DONE:
@@ -716,11 +611,14 @@ struct rnc_decompressor::impl {
             }
 
             // Check if we've output enough
-            if (total_output_ >= unpacked_size_ && state_ != state::DONE) {
+            if (window_.written() >= unpacked_size_ && state_ != state::DONE) {
                 state_ = state::DONE;
             }
         }
 
+        release_packed();
+        // Method 2's end marker may come first.
+        if (window_.written() < unpacked_size_) return ends_short();
         // Verify unpacked CRC
         if (computed_crc_.finalize() != unpacked_crc_) {
             return crate::make_unexpected(error(
@@ -729,33 +627,17 @@ struct rnc_decompressor::impl {
             ));
         }
 
-        // For method 1, update in_ptr to reflect bytes consumed
-        if (method_ == 1) {
-            in_ptr = m1_data_ + m1_byte_pos_;
-        }
-
-        return stream_result::done(
-            static_cast<size_t>(in_ptr - input.data()),
-            static_cast<size_t>(out_ptr - output.data())
-        );
+        return io.done();
 
     need_output:
-        return stream_result::need_output(
-            static_cast<size_t>(in_ptr - input.data()),
-            static_cast<size_t>(out_ptr - output.data())
-        );
+        return io.need_output();
 
     need_input:
         if (input_finished) {
-            return crate::make_unexpected(error{
-                error_code::TruncatedArchive,
-                "Unexpected end of RNC data"
-            });
+            release_packed();
+            return crate::make_unexpected(detail::unexpected_end("RNC"));
         }
-        return stream_result::need_input(
-            static_cast<size_t>(in_ptr - input.data()),
-            static_cast<size_t>(out_ptr - output.data())
-        );
+        return io.need_input();
     }
 };
 
@@ -770,7 +652,8 @@ result_t<stream_result> rnc_decompressor::decompress_some(
     mutable_byte_span output,
     bool input_finished
 ) {
-    return pimpl_->decompress(input, output, input_finished);
+    auto result = pimpl_->decompress(input, output, input_finished);
+    return noted(std::move(result), pimpl_->unpacked_size_);
 }
 
 void rnc_decompressor::reset() {

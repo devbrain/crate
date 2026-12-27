@@ -1,4 +1,8 @@
 #include <crate/compression/diet.hh>
+#include <crate/core/crc.hh>
+#include <crate/core/decode_cursor.hh>
+#include <crate/core/lz_window.hh>
+#include <string>
 #include <vector>
 
 namespace crate {
@@ -8,37 +12,12 @@ namespace crate {
     }
 
     struct diet_decompressor::impl {
-        // State machine
         enum class state {
             READ_HEADER,
             PRIME_BIT_BUFFER,
-            COPY_LITERALS_CHECK,
+            READ_TOKEN,
             COPY_LITERAL_BYTE,
-            READ_MATCH_TYPE,
-            READ_OFFSET_LO,
-
-            // Extended offset path
-            EXT_RCL_BIT1,
-            EXT_CHECK_BIT,
-            EXT_LOOP_CHECK,
-            EXT_LOOP_RCL,
-
-            // Length decoding
-            LEN_LOOP_BIT,
-            LEN_EXT_CHECK,
-            LEN_TYPE_BIT,
-            LEN_READ_BYTE,
-            LEN_3BIT_LOOP,
-            LEN_FINAL_BIT,
-
-            // Short offset path
-            SHORT_CHECK_BIT,
-            SHORT_3BIT_LOOP,
-            SHORT_TERM_BIT,
-
-            // Copy match
             COPY_MATCH,
-
             DONE
         };
 
@@ -47,50 +26,41 @@ namespace crate {
         // Header parsing
         std::array <u8, DLZ_HEADER_SIZE> header_buf_{};
         size_t header_pos_ = 0;
-        size_t compressed_size_ = 0;
         size_t decompressed_size_ = 0;
+
+        // The header's CRC-16 (CRC-16/ARC) of the compressed data after it, and that data's
+        // size; the CRC and size of the data read so far.
+        u16 stored_crc_ = 0;
+        size_t compressed_size_ = 0;
+        crc_16_ibm crc_;
+        size_t compressed_read_ = 0;
 
         // Bit buffer (matches original: start with 1 bit from code_word=0)
         u16 code_word_ = 0;
         u8 bits_remaining_ = 1; // Start at 1 to match original behavior
 
-        // Match decoding state
+        // The match being copied
         u8 offset_lo_ = 0;
         u8 offset_hi_ = 0;
-        u16 match_length_ = 0;
         u16 match_remaining_ = 0;
-        u8 adjustment_ = 0;
-        u16 counter_ = 0;
-        u8 bit_idx_ = 0; // For 3-bit loops
-        bool extended_path_ = false; // Track which path we're on
 
-        // History buffer for streaming
-        std::vector <u8> history_;
-        size_t history_pos_ = 0;
-        size_t total_output_ = 0;
-
-        impl()
-            : history_(HISTORY_SIZE, 0) {
-        }
+        // History for back-references; its position counts the bytes written.
+        detail::lz_window <HISTORY_SIZE> history_;
 
         void reset() {
             state_ = state::READ_HEADER;
             header_pos_ = 0;
-            compressed_size_ = 0;
             decompressed_size_ = 0;
+            stored_crc_ = 0;
+            compressed_size_ = 0;
+            crc_.reset();
+            compressed_read_ = 0;
             code_word_ = 0;
             bits_remaining_ = 1;
             offset_lo_ = 0;
             offset_hi_ = 0;
-            match_length_ = 0;
             match_remaining_ = 0;
-            adjustment_ = 0;
-            counter_ = 0;
-            bit_idx_ = 0;
-            extended_path_ = false;
-            std::fill(history_.begin(), history_.end(), u8(0));
-            history_pos_ = 0;
-            total_output_ = 0;
+            history_.reset();
         }
 
         // Rotate left through carry
@@ -144,18 +114,92 @@ namespace crate {
             return static_cast <u8>(*ptr++);
         }
 
-        // Write byte to output and history
-        void write_byte(u8 value, byte*& out_ptr, byte* out_end) {
-            if (out_ptr < out_end) {
-                *out_ptr++ = value;
+        // Reads the bits and raw bytes of one token. Past the end of the input a read
+        // returns zero and marks the token short, so a token is decoded straight
+        // through and checked once at its end.
+        struct token_reader {
+            impl& self;
+            detail::decode_cursor& io;
+            bool short_input = false;
+
+            bool bit() {
+                const int value = self.try_next_bit(io.in, io.in_end);
+                if (value < 0) short_input = true;
+                return value > 0;
             }
-            history_[history_pos_++ & (HISTORY_SIZE - 1)] = value;
-            total_output_++;
+
+            u8 raw() {
+                const int value = self.try_read_byte(io.in, io.in_end);
+                if (value < 0) {
+                    short_input = true;
+                    return 0;
+                }
+                return static_cast <u8>(value);
+            }
+        };
+
+        // Length of a match with a long offset: 3 to 6 by the position of the first 1
+        // in four bits, then 7 or 8 from one bit, 9 to 16 from three bits or 17 to 272
+        // from a raw byte.
+        static u16 decode_long_length(token_reader& in) {
+            for (u16 length = 3; length <= 6; ++length) {
+                if (in.bit()) return length;
+            }
+            if (in.bit()) return in.bit() ? 8 : 7;
+            if (in.bit()) return static_cast <u16>(in.raw() + 17);
+            u8 value = 0;
+            for (int i = 0; i < 3; ++i) rcl(value, in.bit());
+            return static_cast <u16>(value + 9);
         }
 
-        // Get byte from history
-        u8 get_history(size_t distance) const {
-            return history_[(history_pos_ - distance) & (HISTORY_SIZE - 1)];
+        // Decodes a token into offset_lo_, offset_hi_ and match_remaining_ and returns
+        // the state that carries it out.
+        state decode_token(token_reader& in) {
+            if (in.bit()) return state::COPY_LITERAL_BYTE;
+            const bool long_offset = in.bit();
+            offset_hi_ = 0xFF;
+            offset_lo_ = in.raw();
+            match_remaining_ = 2;
+            if (long_offset) {
+                rcl(offset_hi_, in.bit());
+                if (!in.bit()) {
+                    // Up to three more high bits, each after a 0 bit.
+                    u8 adjustment = 2;
+                    for (int counter = 3; !in.bit();) {
+                        rcl(offset_hi_, in.bit());
+                        adjustment = static_cast <u8>(adjustment << 1);
+                        if (--counter == 0) break;
+                    }
+                    offset_hi_ -= adjustment;
+                }
+                match_remaining_ = decode_long_length(in);
+            } else if (in.bit()) {
+                for (int i = 0; i < 3; ++i) rcl(offset_hi_, in.bit());
+                offset_hi_--;
+            } else if (offset_lo_ == offset_hi_) {
+                // Offset 0xFFFF ends a block; a 1 bit continues with the next token.
+                return in.bit() ? state::READ_TOKEN : state::DONE;
+            }
+            return state::COPY_MATCH;
+        }
+
+        // Moves to the state that carries out the next token. A token the input ends
+        // inside leaves the input and the bit buffer at its start and the state
+        // unchanged, so the next call decodes it again with more input.
+        bool read_token(detail::decode_cursor& io) {
+            const byte* const start = io.in;
+            const u16 word = code_word_;
+            const u8 bits = bits_remaining_;
+            token_reader in{*this, io};
+            const state next = decode_token(in);
+            if (in.short_input) {
+                io.in = start;
+                code_word_ = word;
+                bits_remaining_ = bits;
+                return false;
+            }
+            state_ = next;
+            return true;
         }
 
         result_t <void> parse_header() {
@@ -166,29 +210,66 @@ namespace crate {
                 });
             }
 
-            u8 flags = header_buf_[9];
-            u16 size_lo = static_cast <u16>((static_cast <unsigned>(header_buf_[11]) << 8) |
-                                            header_buf_[10]);
-            compressed_size_ = (static_cast <size_t>(flags & 0x0F) << 16) | size_lo;
+            const u8 size_hi = header_buf_[14];
+            decompressed_size_ = (static_cast <size_t>((size_hi >> 2) & 0x3F) << 16) |
+                                 read_u16_le(header_buf_.data() + 15);
+            // The low four bits of byte 9 and bytes 10-11 hold the compressed size; the high
+            // four are flags.
+            compressed_size_ = (static_cast <size_t>(header_buf_[9] & 0x0F) << 16) |
+                               read_u16_le(header_buf_.data() + 10);
+            stored_crc_ = read_u16_le(header_buf_.data() + 12);
 
-            u8 size_hi = header_buf_[14];
-            u16 decomp_lo = static_cast <u16>((static_cast <unsigned>(header_buf_[16]) << 8) |
-                                              header_buf_[15]);
-            decompressed_size_ = (static_cast <size_t>((size_hi >> 2) & 0x3F) << 16) | decomp_lo;
+            return {};
+        }
 
+        // Adds the compressed data a call read, from `from` on, to its CRC.
+        void account(const byte* from, const byte* to) {
+            if (state_ == state::READ_HEADER) return;
+            crc_.update(byte_span(from, static_cast <size_t>(to - from)));
+            compressed_read_ += static_cast <size_t>(to - from);
+        }
+
+        // Output past the size the header declares, which a literal or a match of `count`
+        // bytes would write.
+        [[nodiscard]] bool past_declared_size(size_t count) const {
+            return count > decompressed_size_ - std::min(history_.written(), decompressed_size_);
+        }
+
+        [[nodiscard]] error longer_than_declared() const {
+            return error{
+                error_code::CorruptData,
+                "DIET: the data unpacks to more than the " + std::to_string(decompressed_size_) +
+                    " bytes its header declares"
+            };
+        }
+
+        // Once the stream has ended: the data it read must be the header's compressed size,
+        // with the header's CRC-16.
+        [[nodiscard]] result_t <void> check_end() const {
+            if (compressed_read_ != compressed_size_) {
+                return crate::make_unexpected(error{
+                    error_code::CorruptData,
+                    "DIET: the stream ends after " + std::to_string(compressed_read_) +
+                        " bytes of compressed data, but the header declares " + std::to_string(compressed_size_)
+                });
+            }
+            if (crc_.finalize() != stored_crc_) {
+                return crate::make_unexpected(error{
+                    error_code::InvalidChecksum,
+                    "DIET: CRC-16 of the compressed data mismatch"
+                });
+            }
             return {};
         }
 
         result_t <stream_result> decompress(
             byte_span input,
             mutable_byte_span output,
-            bool input_finished,
-            const std::function <void(size_t, size_t)>& progress_cb
+            bool input_finished
         ) {
-            const byte* in_ptr = input.data();
-            const byte* in_end = input.data() + input.size();
-            byte* out_ptr = output.data();
-            byte* out_end = output.data() + output.size();
+            detail::decode_cursor io(input, output);
+            // Where the compressed data this call reads starts.
+            const byte* data_start = io.in;
 
             int bit;
             int byte_val;
@@ -196,289 +277,89 @@ namespace crate {
             while (state_ != state::DONE) {
                 switch (state_) {
                     case state::READ_HEADER:
-                        while (header_pos_ < DLZ_HEADER_SIZE) {
-                            if (in_ptr >= in_end) goto need_input;
-                            header_buf_[header_pos_++] = static_cast <u8>(*in_ptr++);
-                        } {
+                        if (!io.fill(header_buf_, header_pos_)) goto need_input;
+                        {
                             auto result = parse_header();
                             if (!result) return crate::make_unexpected(result.error());
                         }
+                        data_start = io.in;
                         state_ = state::PRIME_BIT_BUFFER;
                         break;
 
                     case state::PRIME_BIT_BUFFER:
-                        bit = try_next_bit(in_ptr, in_end);
+                        bit = try_next_bit(io.in, io.in_end);
                         if (bit < 0) goto need_input;
                         // Discard the priming bit
-                        state_ = state::COPY_LITERALS_CHECK;
+                        state_ = state::READ_TOKEN;
                         break;
 
-                    case state::COPY_LITERALS_CHECK:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            state_ = state::COPY_LITERAL_BYTE;
-                        } else {
-                            state_ = state::READ_MATCH_TYPE;
-                        }
+                    case state::READ_TOKEN:
+                        if (!read_token(io)) goto need_input;
                         break;
 
                     case state::COPY_LITERAL_BYTE:
-                        if (out_ptr >= out_end) goto need_output;
-                        byte_val = try_read_byte(in_ptr, in_end);
+                        // Before the room check, so that output sized to the header fails
+                        // as corrupt data rather than as too small.
+                        if (past_declared_size(1)) return crate::make_unexpected(longer_than_declared());
+                        if (io.out >= io.out_end) goto need_output;
+                        byte_val = try_read_byte(io.in, io.in_end);
                         if (byte_val < 0) goto need_input;
-                        write_byte(static_cast <u8>(byte_val), out_ptr, out_end);
-                        state_ = state::COPY_LITERALS_CHECK;
-                        break;
-
-                    case state::READ_MATCH_TYPE:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        extended_path_ = (bit != 0);
-                        offset_hi_ = 0xFF;
-                        state_ = state::READ_OFFSET_LO;
-                        break;
-
-                    case state::READ_OFFSET_LO:
-                        byte_val = try_read_byte(in_ptr, in_end);
-                        if (byte_val < 0) goto need_input;
-                        offset_lo_ = static_cast <u8>(byte_val);
-                        if (extended_path_) {
-                            state_ = state::EXT_RCL_BIT1;
-                        } else {
-                            state_ = state::SHORT_CHECK_BIT;
-                        }
-                        break;
-
-                    // ===== Extended offset path =====
-                    case state::EXT_RCL_BIT1:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        rcl(offset_hi_, bit);
-                        state_ = state::EXT_CHECK_BIT;
-                        break;
-
-                    case state::EXT_CHECK_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            // No further extension, go to length decoding
-                            adjustment_ = 2;
-                            counter_ = 4;
-                            state_ = state::LEN_LOOP_BIT;
-                        } else {
-                            // Further extend offset
-                            adjustment_ = 2;
-                            counter_ = 3;
-                            state_ = state::EXT_LOOP_CHECK;
-                        }
-                        break;
-
-                    case state::EXT_LOOP_CHECK:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            offset_hi_ -= adjustment_;
-                            adjustment_ = 2;
-                            counter_ = 4;
-                            state_ = state::LEN_LOOP_BIT;
-                        } else {
-                            state_ = state::EXT_LOOP_RCL;
-                        }
-                        break;
-
-                    case state::EXT_LOOP_RCL:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        rcl(offset_hi_, bit);
-                        adjustment_ <<= 1;
-                        counter_--;
-                        if (counter_ == 0) {
-                            offset_hi_ -= adjustment_;
-                            adjustment_ = 2;
-                            counter_ = 4;
-                            state_ = state::LEN_LOOP_BIT;
-                        } else {
-                            state_ = state::EXT_LOOP_CHECK;
-                        }
-                        break;
-
-                    // ===== Length decoding =====
-                    case state::LEN_LOOP_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        adjustment_++; // Increment AFTER successful read
-                        if (bit) {
-                            match_length_ = adjustment_;
-                            match_remaining_ = match_length_;
-                            state_ = state::COPY_MATCH;
-                        } else {
-                            counter_--;
-                            if (counter_ == 0) {
-                                state_ = state::LEN_EXT_CHECK;
-                            }
-                            // else stay in LEN_LOOP_BIT
-                        }
-                        break;
-
-                    case state::LEN_EXT_CHECK:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            adjustment_++;
-                            state_ = state::LEN_FINAL_BIT;
-                        } else {
-                            state_ = state::LEN_TYPE_BIT;
-                        }
-                        break;
-
-                    case state::LEN_TYPE_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            state_ = state::LEN_READ_BYTE;
-                        } else {
-                            adjustment_ = 0;
-                            bit_idx_ = 0;
-                            state_ = state::LEN_3BIT_LOOP;
-                        }
-                        break;
-
-                    case state::LEN_READ_BYTE:
-                        byte_val = try_read_byte(in_ptr, in_end);
-                        if (byte_val < 0) goto need_input;
-                        match_length_ = static_cast <u16>(byte_val) + 17;
-                        match_remaining_ = match_length_;
-                        state_ = state::COPY_MATCH;
-                        break;
-
-                    case state::LEN_3BIT_LOOP:
-                        while (bit_idx_ < 3) {
-                            bit = try_next_bit(in_ptr, in_end);
-                            if (bit < 0) goto need_input;
-                            rcl(adjustment_, bit);
-                            bit_idx_++;
-                        }
-                        match_length_ = adjustment_ + 9;
-                        match_remaining_ = match_length_;
-                        state_ = state::COPY_MATCH;
-                        break;
-
-                    case state::LEN_FINAL_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            adjustment_++;
-                        }
-                        match_length_ = adjustment_;
-                        match_remaining_ = match_length_;
-                        state_ = state::COPY_MATCH;
-                        break;
-
-                    // ===== Short offset path =====
-                    case state::SHORT_CHECK_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            bit_idx_ = 0;
-                            state_ = state::SHORT_3BIT_LOOP;
-                        } else {
-                            if (offset_lo_ == offset_hi_) {
-                                state_ = state::SHORT_TERM_BIT;
-                            } else {
-                                match_length_ = 2;
-                                match_remaining_ = 2;
-                                state_ = state::COPY_MATCH;
-                            }
-                        }
-                        break;
-
-                    case state::SHORT_3BIT_LOOP:
-                        while (bit_idx_ < 3) {
-                            bit = try_next_bit(in_ptr, in_end);
-                            if (bit < 0) goto need_input;
-                            rcl(offset_hi_, bit);
-                            bit_idx_++;
-                        }
-                        offset_hi_--;
-                        match_length_ = 2;
-                        match_remaining_ = 2;
-                        state_ = state::COPY_MATCH;
-                        break;
-
-                    case state::SHORT_TERM_BIT:
-                        bit = try_next_bit(in_ptr, in_end);
-                        if (bit < 0) goto need_input;
-                        if (bit) {
-                            // Not termination, continue copying literals
-                            state_ = state::COPY_LITERALS_CHECK;
-                        } else {
-                            // End of decompression
-                            state_ = state::DONE;
-                        }
+                        *io.out++ = static_cast <u8>(byte_val);
+                        history_.put(static_cast <u8>(byte_val));
+                        state_ = state::READ_TOKEN;
                         break;
 
                     // ===== Copy match =====
-                    case state::COPY_MATCH:
-                        while (match_remaining_ > 0) {
-                            if (out_ptr >= out_end) goto need_output;
-
-                            i16 offset = static_cast <i16>(
-                                (static_cast <u16>(offset_hi_) << 8) | offset_lo_);
-
-                            if (offset >= 0) {
-                                return crate::make_unexpected(error{
-                                    error_code::CorruptData,
-                                    "DLZ: invalid positive offset"
-                                });
-                            }
-
-                            size_t distance = static_cast <size_t>(-static_cast <i32>(offset));
-                            if (distance > history_pos_) {
-                                return crate::make_unexpected(error{
-                                    error_code::CorruptData,
-                                    "DLZ: offset exceeds history"
-                                });
-                            }
-
-                            u8 value = get_history(distance);
-                            write_byte(value, out_ptr, out_end);
-                            match_remaining_--;
+                    case state::COPY_MATCH: {
+                        if (past_declared_size(match_remaining_)) {
+                            return crate::make_unexpected(longer_than_declared());
                         }
-                        state_ = state::COPY_LITERALS_CHECK;
+                        // A match is never empty. Its offset is checked whenever there is
+                        // room for a byte; it holds for the rest once the first byte is out.
+                        if (io.out >= io.out_end) goto need_output;
+                        const i16 offset = static_cast <i16>(
+                            (static_cast <u16>(offset_hi_) << 8) | offset_lo_);
+                        if (offset >= 0) {
+                            return crate::make_unexpected(error{
+                                error_code::CorruptData,
+                                "DLZ: invalid positive offset"
+                            });
+                        }
+                        const size_t distance = static_cast <size_t>(-static_cast <i32>(offset));
+                        if (distance > history_.written()) {
+                            return crate::make_unexpected(error{
+                                error_code::CorruptData,
+                                "DLZ: offset exceeds history"
+                            });
+                        }
+                        if (!history_.copy(io, distance, match_remaining_)) goto need_output;
+                        state_ = state::READ_TOKEN;
                         break;
+                    }
 
                     case state::DONE:
                         break;
                 }
             }
 
-            // Successfully completed
-            if (progress_cb) {
-                progress_cb(total_output_, decompressed_size_);
+            account(data_start, io.in);
+            if (auto end = check_end(); !end) return crate::make_unexpected(end.error());
+            // A stream that ends before the size its header declares has lost its tail.
+            if (history_.written() < decompressed_size_) {
+                return crate::make_unexpected(detail::unexpected_end("DIET"));
             }
-            return stream_result::done(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            return io.done();
 
         need_output:
-            return stream_result::need_output(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            account(data_start, io.in);
+            return io.need_output();
 
         need_input:
             if (input_finished) {
-                return crate::make_unexpected(error{
-                    error_code::TruncatedArchive,
-                    "Unexpected end of DIET data"
-                });
+                return crate::make_unexpected(detail::unexpected_end("DIET"));
             }
-            return stream_result::need_input(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            account(data_start, io.in);
+            return io.need_input();
         }
     };
 
@@ -493,10 +374,8 @@ namespace crate {
         mutable_byte_span output,
         bool input_finished
     ) {
-        return pimpl_->decompress(input, output, input_finished,
-                                  [this](size_t written, size_t total) {
-                                      report_progress(written, total);
-                                  });
+        auto result = pimpl_->decompress(input, output, input_finished);
+        return noted(std::move(result), pimpl_->decompressed_size_);
     }
 
     void diet_decompressor::reset() {

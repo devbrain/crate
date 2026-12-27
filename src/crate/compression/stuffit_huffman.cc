@@ -39,23 +39,26 @@ result_t<bool> stuffit_huffman_decompressor::try_parse_node(const byte*& ptr, co
                 tree_[frame.node_idx].value = static_cast<int>(value & 0xff);
                 build_stack_.pop_back();
             } else {
+                // Internal node. Both children are added now, so tree_ counts every
+                // node of the finished tree, including one children still pending.
+                if (tree_.size() + 2 > MAX_TREE_NODES) {
+                    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt Huffman tree has more than 256 leaves"});
+                }
                 reader_.remove_bits(1);
-                // Internal node - need to parse children
+                const size_t zero_child = tree_.size();
+                tree_.resize(zero_child + 2);
+                tree_[frame.node_idx].zero_child = zero_child;
+                tree_[frame.node_idx].one_child = zero_child + 1;
                 frame.phase = 1;  // Next: zero child
             }
         } else if (frame.phase == 1) {
-            // Create and parse zero (left) child
-            size_t child_idx = tree_.size();
-            tree_.push_back({});
-            tree_[frame.node_idx].zero_child = child_idx;
+            // Parse zero (left) child
             frame.phase = 2;  // After this returns: one child
-            build_stack_.push_back({child_idx, 0});
+            build_stack_.push_back({tree_[frame.node_idx].zero_child, 0});
         } else {
-            // Create and parse one (right) child
-            size_t child_idx = tree_.size();
-            tree_.push_back({});
-            tree_[frame.node_idx].one_child = child_idx;
-            build_stack_.pop_back();  // Done with this node after child completes
+            // Parse one (right) child; this node is done once it completes
+            const size_t child_idx = tree_[frame.node_idx].one_child;
+            build_stack_.pop_back();
             build_stack_.push_back({child_idx, 0});
         }
     }
@@ -64,6 +67,12 @@ result_t<bool> stuffit_huffman_decompressor::try_parse_node(const byte*& ptr, co
 }
 
 result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> stuffit_huffman_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -78,7 +87,8 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
         }
         if (!*result) {
             if (input_finished) {
-                return crate::make_unexpected(error{error_code::CorruptData, "Incomplete Huffman tree"});
+                return crate::make_unexpected(error{error_code::InputBufferUnderflow,
+                                                    "StuffIt Huffman stream ends inside its tree"});
             }
             return io.need_input();
         }
@@ -88,8 +98,9 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
 
     // Decode data
     while (state_ == state::DECODE_DATA) {
-        // Traverse tree until we hit a leaf
-        while (decode_node_ < tree_.size() && !tree_[decode_node_].is_leaf) {
+        // Traverse tree until we hit a leaf. The tree is complete here, so every
+        // internal node has both children.
+        while (!tree_[decode_node_].is_leaf) {
             u32 bit = 0;
             if (!reader_.try_read_bits(io.in, io.in_end, 1, bit)) {
                 if (input_finished) {
@@ -104,14 +115,6 @@ result_t<stream_result> stuffit_huffman_decompressor::decompress_some(
             } else {
                 decode_node_ = tree_[decode_node_].one_child;
             }
-
-            if (decode_node_ >= tree_.size()) {
-                return crate::make_unexpected(error{error_code::CorruptData, "Invalid Huffman tree reference"});
-            }
-        }
-
-        if (decode_node_ >= tree_.size()) {
-            return crate::make_unexpected(error{error_code::CorruptData, "Invalid tree node"});
         }
 
         // Output the leaf value

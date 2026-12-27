@@ -69,36 +69,38 @@ namespace crate {
     // Little-endian byte reading utilities
     // These are safe alternatives to reinterpret_cast that work on any alignment
 
-    inline constexpr u16 read_u16_le(const u8* p) noexcept {
+    constexpr u16 read_u16_le(const u8* p) noexcept {
         return static_cast <u16>(static_cast <u16>(p[0]) | (static_cast <u16>(p[1]) << 8));
     }
 
-    inline constexpr u32 read_u32_le(const u8* p) noexcept {
+    constexpr u32 read_u32_le(const u8* p) noexcept {
         return static_cast <u32>(p[0]) |
                (static_cast <u32>(p[1]) << 8) |
                (static_cast <u32>(p[2]) << 16) |
                (static_cast <u32>(p[3]) << 24);
     }
 
-    inline constexpr u64 read_u64_le(const u8* p) noexcept {
+    [[deprecated("unused by Crate; will be removed")]]
+    constexpr u64 read_u64_le(const u8* p) noexcept {
         return static_cast <u64>(read_u32_le(p)) |
                (static_cast <u64>(read_u32_le(p + 4)) << 32);
     }
 
     // Big-endian byte reading utilities
 
-    inline constexpr u16 read_u16_be(const u8* p) noexcept {
+    constexpr u16 read_u16_be(const u8* p) noexcept {
         return static_cast <u16>((static_cast <u16>(p[0]) << 8) | static_cast <u16>(p[1]));
     }
 
-    inline constexpr u32 read_u32_be(const u8* p) noexcept {
+    constexpr u32 read_u32_be(const u8* p) noexcept {
         return (static_cast <u32>(p[0]) << 24) |
                (static_cast <u32>(p[1]) << 16) |
                (static_cast <u32>(p[2]) << 8) |
                static_cast <u32>(p[3]);
     }
 
-    inline constexpr u64 read_u64_be(const u8* p) noexcept {
+    [[deprecated("unused by Crate; will be removed")]]
+    constexpr u64 read_u64_be(const u8* p) noexcept {
         return (static_cast <u64>(read_u32_be(p)) << 32) |
                static_cast <u64>(read_u32_be(p + 4));
     }
@@ -107,7 +109,8 @@ namespace crate {
 
     /// Safe addition that returns nullopt on overflow
     template<typename T>
-    [[nodiscard]] constexpr std::optional <T> safe_add(T a, T b) noexcept {
+    [[nodiscard, deprecated("unused by Crate; will be removed")]]
+    constexpr std::optional <T> safe_add(T a, T b) noexcept {
         static_assert(std::is_unsigned_v <T>, "safe_add requires unsigned type");
         if (a > std::numeric_limits <T>::max() - b) {
             return std::nullopt;
@@ -117,7 +120,8 @@ namespace crate {
 
     /// Safe multiplication that returns nullopt on overflow
     template<typename T>
-    [[nodiscard]] constexpr std::optional <T> safe_mul(T a, T b) noexcept {
+    [[nodiscard, deprecated("unused by Crate; will be removed")]]
+    constexpr std::optional <T> safe_mul(T a, T b) noexcept {
         static_assert(std::is_unsigned_v <T>, "safe_mul requires unsigned type");
         if (a == 0 || b == 0) return T{0};
         if (a > std::numeric_limits <T>::max() / b) {
@@ -142,17 +146,18 @@ namespace crate {
     }
 
     /// Check if buffer has enough bytes remaining
-    [[nodiscard]] inline constexpr bool has_bytes(byte_span data, size_t pos, size_t count) noexcept {
+    [[nodiscard]] constexpr bool has_bytes(byte_span data, size_t pos, size_t count) noexcept {
         return pos <= data.size() && count <= data.size() - pos;
     }
 
     /// Check if buffer has enough bytes remaining (size-only version)
-    [[nodiscard]] inline constexpr bool has_bytes(size_t data_size, size_t pos, size_t count) noexcept {
+    [[nodiscard]] constexpr bool has_bytes(size_t data_size, size_t pos, size_t count) noexcept {
         return pos <= data_size && count <= data_size - pos;
     }
 
     /// Safe substring extraction - returns empty string_view if out of bounds
-    [[nodiscard]] inline std::string_view safe_string(byte_span data, size_t pos, size_t max_len) noexcept {
+    [[nodiscard, deprecated("unused by Crate; will be removed")]]
+    inline std::string_view safe_string(byte_span data, size_t pos, size_t max_len) noexcept {
         if (pos >= data.size()) return {};
         size_t available = data.size() - pos;
         size_t len = 0;

@@ -1,39 +1,66 @@
 #include <crate/compression/lzh.hh>
 #include <doctest/doctest.h>
 #include <crate/core/huffman.hh>
+#include "check_error.hh"
+#include "test_streaming.hh"
 #include <array>
 
 using namespace crate;
 
 TEST_SUITE("HuffmanDecoder") {
-    TEST_CASE("Build empty table") {
+    TEST_CASE("An empty code builds, and decoding from it fails") {
         huffman_decoder<8> decoder;
         std::array<u8, 8> lengths = {0, 0, 0, 0, 0, 0, 0, 0};
+        REQUIRE(decoder.build(lengths).has_value());
 
-        auto result = decoder.build(lengths);
-        CHECK(result.has_value());
+        std::array<u8, 2> data = {0xFF, 0xFF};
+        const byte* ptr = data.data();
+        lsb_reader source;
+        bit_lookahead reader{source, ptr, ptr + data.size()};
+        u16 symbol = 99;
+        ::test::check_error(decoder.try_decode_lsb(reader, symbol), error_code::InvalidHuffmanTable,
+                            "Huffman table holds no codes");
     }
 
-    TEST_CASE("Build fixed Huffman table") {
-        huffman_decoder<288> decoder;
-
-        // Build fixed literal/length table (RFC 1951)
+    TEST_CASE("The fixed DEFLATE code decodes every symbol from its RFC 1951 code") {
+        // RFC 1951 3.2.6: symbols 0-143 have 8-bit codes from 00110000, 144-255 9-bit codes
+        // from 110010000, 256-279 7-bit codes from 0000000, 280-287 8-bit codes from
+        // 11000000. A code goes into the stream most significant bit first.
         std::array<u8, 288> lengths{};
         std::fill(lengths.begin(), lengths.begin() + 144, u8(8));
         std::fill(lengths.begin() + 144, lengths.begin() + 256, u8(9));
         std::fill(lengths.begin() + 256, lengths.begin() + 280, u8(7));
         std::fill(lengths.begin() + 280, lengths.end(), u8(8));
+        auto code_of = [](unsigned symbol) -> std::pair<u32, unsigned> {
+            if (symbol < 144) return {0x30 + symbol, 8};
+            if (symbol < 256) return {0x190 + symbol - 144, 9};
+            if (symbol < 280) return {symbol - 256, 7};
+            return {0xC0 + symbol - 280, 8};
+        };
+        crate::test::lsb_bit_writer writer;
+        for (unsigned symbol = 0; symbol < 288; ++symbol) {
+            const auto [code, length] = code_of(symbol);
+            for (unsigned bit = length; bit-- > 0;) writer.push_bit((code >> bit) & 1);
+        }
+        writer.push_bits(0, 16);  // so that the last code is not the end of the input
+        const auto stream = writer.finish();
 
-        auto result = decoder.build(lengths);
-        CHECK(result.has_value());
-    }
-
-    TEST_CASE("Build simple 2-symbol table") {
-        huffman_decoder<2> decoder;
-        std::array<u8, 2> lengths = {1, 1};  // A=0, B=1
-
-        auto result = decoder.build(lengths);
-        CHECK(result.has_value());
+        auto decode_all = [&](auto& decoder) {
+            REQUIRE(decoder.build(lengths).has_value());
+            const byte* ptr = stream.data();
+            lsb_reader source;
+            bit_lookahead reader{source, ptr, ptr + stream.size()};
+            for (unsigned symbol = 0; symbol < 288; ++symbol) {
+                CAPTURE(symbol);
+                u16 decoded = 999;
+                REQUIRE(decoder.try_decode_lsb(reader, decoded).value());
+                CHECK(decoded == symbol);
+            }
+        };
+        huffman_decoder<288> whole_table;  // every code fits the 10-bit lookup table
+        decode_all(whole_table);
+        huffman_decoder<288, 7> short_table;  // the 8- and 9-bit codes are looked up past it
+        decode_all(short_table);
     }
 
     TEST_CASE("Decode simple Huffman codes LSB") {
@@ -64,14 +91,16 @@ TEST_SUITE("HuffmanDecoder") {
         auto build_result = decoder.build(lengths);
         REQUIRE(build_result.has_value());
 
-        // Test decoding symbol A (code 0)
-        std::array<u8, 1> data_a = {0b00000000};
-        const byte* ptr = data_a.data();
+        // A B C C B A: the bits 0, 10, 11, 11, 10, 0 in stream order, packed from bit 0.
+        std::array<u8, 3> data = {0xFA, 0x00, 0x00};
+        const byte* ptr = data.data();
         lsb_reader source;
-        bit_lookahead reader{source, ptr, ptr + data_a.size()};
-        u16 symbol = 99;
-        REQUIRE(decoder.try_decode_lsb(reader, symbol).value());
-        CHECK(symbol == 0);
+        bit_lookahead reader{source, ptr, ptr + data.size()};
+        for (const u16 expected : std::initializer_list<u16>{0, 1, 2, 2, 1, 0}) {
+            u16 symbol = 99;
+            REQUIRE(decoder.try_decode_lsb(reader, symbol).value());
+            CHECK(symbol == expected);
+        }
     }
 
     TEST_CASE("Invalid code length") {
@@ -79,8 +108,7 @@ TEST_SUITE("HuffmanDecoder") {
         std::array<u8, 4> lengths = {20, 1, 1, 1};  // 20 > MAX_CODE_LENGTH
 
         auto result = decoder.build(lengths);
-        CHECK_FALSE(result.has_value());
-        CHECK(result.error().code() == error_code::InvalidHuffmanTable);
+        ::test::check_error(result, error_code::InvalidHuffmanTable, "Huffman code is longer than 16 bits");
     }
 
     TEST_CASE("Too many symbols") {
@@ -88,8 +116,7 @@ TEST_SUITE("HuffmanDecoder") {
         std::array<u8, 8> lengths = {1, 1, 2, 2, 3, 3, 3, 3};
 
         auto result = decoder.build(lengths);  // 8 > MaxSymbols(4)
-        CHECK_FALSE(result.has_value());
-        CHECK(result.error().code() == error_code::InvalidHuffmanTable);
+        ::test::check_error(result, error_code::InvalidHuffmanTable, "Huffman table has too many symbols");
     }
 }
 
@@ -118,8 +145,8 @@ TEST_CASE("LZH retries incomplete codes without losing a prefix") {
     source.reset();
     bit_lookahead invalid_reader{source, invalid_ptr, invalid + 1};
     auto result = tree.try_decode(invalid_reader, symbol);
-    REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().code() == error_code::InvalidHuffmanTable);
+    ::test::check_error(result, error_code::InvalidHuffmanTable);
+    CHECK(std::string(result.error().message()) == "LZH Huffman code matches no symbol");
     CHECK(source.bits_in_buffer() == 8);
 }
 

@@ -25,6 +25,22 @@ namespace crate {
         }
 
         inline constexpr std::array <u32, 256> CRC32_TABLE = generate_crc32_table();
+
+        // Table k maps a byte to the CRC of that byte followed by k zero bytes, so that
+        // eight bytes fold into the CRC with eight independent lookups (slicing-by-8).
+        constexpr std::array <std::array <u32, 256>, 8> generate_crc32_slices() {
+            std::array <std::array <u32, 256>, 8> slices{};
+            slices[0] = CRC32_TABLE;
+            for (size_t k = 1; k < slices.size(); k++) {
+                for (size_t i = 0; i < 256; i++) {
+                    const u32 previous = slices[k - 1][i];
+                    slices[k][i] = (previous >> 8) ^ CRC32_TABLE[previous & 0xFF];
+                }
+            }
+            return slices;
+        }
+
+        inline constexpr std::array <std::array <u32, 256>, 8> CRC32_SLICES = generate_crc32_slices();
     }
 
     // CRC-32 implementation (IEEE 802.3 polynomial)
@@ -45,9 +61,25 @@ namespace crate {
             }
 
             void update(byte_span data) {
-                for (u8 value : data) {
-                    update(value);
+                const auto& t = detail::CRC32_SLICES;
+                const byte* p = data.data();
+                size_t n = data.size();
+                u32 crc = value_;
+                for (; n >= 8; p += 8, n -= 8) {
+                    // Little-endian words whatever the host's byte order.
+                    const u32 low = crc ^ (u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24);
+                    const u32 high = u32{p[4]} | u32{p[5]} << 8 | u32{p[6]} << 16 | u32{p[7]} << 24;
+                    // The second word's lookups do not wait for the CRC; pairing the first
+                    // word's shortens the chain from one step to the next.
+                    const u32 later = t[3][high & 0xFF] ^ t[2][(high >> 8) & 0xFF] ^ t[1][(high >> 16) & 0xFF] ^
+                                      t[0][high >> 24];
+                    crc = later ^ ((t[7][low & 0xFF] ^ t[6][(low >> 8) & 0xFF]) ^
+                                   (t[5][(low >> 16) & 0xFF] ^ t[4][low >> 24]));
                 }
+                for (; n; ++p, --n) {
+                    crc = t[0][(crc ^ *p) & 0xFF] ^ (crc >> 8);
+                }
+                value_ = crc;
             }
 
             [[nodiscard]] u32 finalize() const {

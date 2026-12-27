@@ -1,9 +1,12 @@
 #include <crate/formats/arc.hh>
+#include <bstream/span_reader.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/formats/member_table.hh>
+#include <crate/core/path.hh>
 #include <crate/formats/arc_internal.hh>
 #include <crate/compression/lzw.hh>
 #include <crate/core/crc.hh>
-#include <cstring>
+#include <crate/core/growing_output.hh>
 #include <array>
 
 namespace crate {
@@ -11,6 +14,10 @@ namespace crate {
     namespace arc {
         constexpr u8 HEADER_ID = 0x1A; // Header identifier byte
         constexpr size_t MAX_FILENAME_LEN = 13;
+        // A header's fields after its method byte: the name, sizes, stamp and CRC-16, with
+        // the original size last, which method 1 leaves out.
+        constexpr size_t HEADER_FIELDS = MAX_FILENAME_LEN + 14;
+        constexpr size_t OLD_HEADER_FIELDS = HEADER_FIELDS - 4;
 
         enum method : u8 {
             END_OF_ARCHIVE = 0,
@@ -27,116 +34,108 @@ namespace crate {
             DISTILLED = 11 // Not supported
         };
 
-        struct  member_header {
+        // What extraction needs; the name and timestamp live only in the listing.
+        struct member_header {
             u8 method = 0;
-            std::string filename;
             u32 compressed_size = 0;
             u32 original_size = 0;
-            dos_date_time datetime{};
             u16 crc16 = 0;
+            u64 data_offset = 0; // Where the stored bytes start; the caller's entry does not decide.
         };
 
-        // Squeezed (Huffman) decompression
-        inline result_t <byte_vector> unsqueeze(byte_span input) {
+        // Squeezed: Huffman codes for RLE90 bytes. Output stops at `limit` bytes.
+        inline result_t <byte_vector> unsqueeze(byte_span input, size_t limit) {
+            // The node count and table are part of the stream, so data that ends in them is
+            // cut short like codes that end before the end symbol.
             if (input.size() < 2) {
-                return crate::make_unexpected(error{error_code::CorruptData, "Squeezed data too short"});
+                return crate::make_unexpected(error{error_code::InputBufferUnderflow,
+                                                    "ARC: squeezed data ends before its node count"});
             }
 
-            // Read number of nodes
-            u16 num_nodes = read_u16_le(input.data());
+            // The node count, then each node's two children.
+            bstream::span_reader reader(input, bstream::endian::little);
+            const auto num_nodes = reader.read<u16>();
             if (num_nodes > 257) {
                 return crate::make_unexpected(error{error_code::CorruptData, "Invalid Huffman tree"});
             }
-
-            size_t pos = 2;
-            if (pos + num_nodes * 4 > input.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
+            if (reader.remaining() < num_nodes * size_t{4}) {
+                return crate::make_unexpected(error{error_code::InputBufferUnderflow,
+                                                    "ARC: squeezed data ends inside its node table"});
             }
-
-            // Read Huffman tree (array of node pairs)
             std::vector <std::array <i16, 2>> tree(num_nodes);
-            for (u16 i = 0; i < num_nodes; i++) {
-                tree[i][0] = static_cast<i16>(read_u16_le(input.data() + pos));
-                tree[i][1] = static_cast<i16>(read_u16_le(input.data() + pos + 2));
-                pos += 4;
-            }
+            for (auto& node : tree) node = {reader.read<i16>(), reader.read<i16>()};
 
             // Decode using bit-by-bit traversal
             byte_vector output;
+            // As in SQ, a tree without nodes holds only the end symbol.
+            if (num_nodes == 0) return output;
+            const auto codes = reader.read_span(reader.remaining());
+            const u8* data = codes.data();
+            const size_t bits = codes.size() * 8;
             size_t bit_pos = 0;
-            const u8* data = input.data() + pos;
-            size_t data_len = input.size() - pos;
+            rle90 rle;
 
             constexpr i16 SPEOF = 256;
 
-            while (true) {
+            while (output.size() < limit) {
                 i16 node = 0;
                 while (node >= 0) {
-                    if (bit_pos / 8 >= data_len) break;
-                    u8 value = data[bit_pos / 8];
-                    int bit = (value >> (bit_pos % 8)) & 1;
-                    bit_pos++;
-                    if (node < 0 || static_cast <size_t>(node) >= tree.size()) {
-                        return output;
+                    if (bit_pos == bits) {
+                        return crate::make_unexpected(error{error_code::InputBufferUnderflow,
+                                                            "ARC: squeezed data ends before its end symbol"});
                     }
+                    const int bit = (data[bit_pos / 8] >> (bit_pos % 8)) & 1;
+                    bit_pos++;
                     node = tree[static_cast <size_t>(node)][static_cast <size_t>(bit)];
+                    if (node >= num_nodes || node < -(SPEOF + 1)) {
+                        return crate::make_unexpected(error{error_code::CorruptData, "Invalid Huffman tree node"});
+                    }
                 }
 
-                if (node >= 0) break; // Input exhausted mid-symbol
                 if (node == -(SPEOF + 1)) break; // End of file
-                if (node < -256) break; // Invalid
-
-                output.push_back(static_cast <u8>(-(node + 1)));
+                append_rle(rle, static_cast <u8>(-(node + 1)), output, limit);
             }
-
-            // Apply RLE decompression
-            return unpack_rle(output);
+            return output;
         }
 
     }
 
     struct arc_archive::impl {
         byte_vector data_;
-        std::vector <arc::member_header> members_;
-        std::vector <file_entry> files_;
+        detail::member_table<arc::member_header> members_;
     };
 
-    result_t<std::unique_ptr<arc_archive>> arc_archive::open(byte_span data) {
-        return archive_loader::open<arc_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<arc_archive>> arc_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<arc_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<arc_archive>> arc_archive::open(std::istream& stream) {
-        return archive_loader::open<arc_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& arc_archive::files() const { return pimpl_->files_; }
+    CRATE_DEFINE_BUFFERED_ARCHIVE(arc_archive)
 
     result_t <byte_vector> arc_archive::extract(const file_entry& entry) {
-        if (entry.folder_index >= pimpl_->members_.size()) {
-            return crate::make_unexpected(error{error_code::FileNotInArchive});
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        const auto& member = **found;
+        // The listing keeps a last member whose data the archive cuts short.
+        auto compressed = detail::member_payload(pimpl_->data_, member.data_offset, member.compressed_size);
+        if (!compressed) return crate::make_unexpected(compressed.error());
+        if (auto size = detail::check_member_size(member.original_size); !size) {
+            return crate::make_unexpected(size.error());
         }
-
-        const auto& member = pimpl_->members_[entry.folder_index];
-        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
 
         byte_vector output;
 
         switch (member.method) {
             case arc::UNPACKED_OLD:
-            case arc::UNPACKED:
-                output.assign(compressed.begin(), compressed.end());
+            case arc::UNPACKED: {
+                auto stored = detail::copy_stored(*compressed, member.original_size, "ARC");
+                if (!stored) return crate::make_unexpected(stored.error());
+                output = std::move(*stored);
                 break;
+            }
 
+            // Output stops at the declared size; the CRC judges what was decoded.
             case arc::PACKED:
-                output = arc::unpack_rle(compressed);
+                output = arc::unpack_rle(*compressed, member.original_size);
                 break;
 
             case arc::SQUEEZED: {
-                auto result = arc::unsqueeze(compressed);
+                auto result = arc::unsqueeze(*compressed, member.original_size);
                 if (!result) return crate::make_unexpected(result.error());
                 output = std::move(*result);
                 break;
@@ -147,14 +146,12 @@ namespace crate {
             case arc::CRUNCHED_7:
             case arc::CRUNCHED:
             case arc::SQUASHED: {
-                if (!member.original_size) break;
                 using format = lzw_decompressor::format;
                 lzw_decompressor decomp(member.method == arc::SQUASHED ? format::squashed : format::crunched);
-                memory_input_stream input(compressed);
-                vector_output_stream output_stream(member.original_size);
-                auto result = decomp.decompress_stream(input, output_stream, member.original_size);
+                // Output may end before the declared size; the CRC covers what was decoded.
+                auto result = detail::decode_member(decomp, *compressed, member.original_size,
+                                                    detail::member_end::must_finish, output);
                 if (!result) return crate::make_unexpected(result.error());
-                output = output_stream.take();
                 break;
             }
 
@@ -165,98 +162,54 @@ namespace crate {
                 });
         }
 
-        // Verify CRC (using CRC-16-IBM)
-        u16 crc = eval_crc16_ibm(output);
-        if (crc != member.crc16) {
-            return crate::make_unexpected(error{error_code::InvalidChecksum, "CRC-16 mismatch"});
+        if (auto sum = detail::check_checksum(eval_crc16_ibm(output), member.crc16, "ARC CRC-16"); !sum) {
+            return crate::make_unexpected(sum.error());
         }
-
-        // Report byte-level progress
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, output.size(), output.size());
-        }
-
+        detail::report_member(byte_progress_cb_, entry, output.size());
         return output;
     }
 
-    // const std::vector <arc::member_header>& arc_archive::members() const { return pimpl_->members_; }
-
-    arc_archive::arc_archive()
-        : pimpl_(std::make_unique<impl>()) {}
-
-    arc_archive::~arc_archive() = default;
-
-    void_result_t arc_archive::parse() {
-        // ARC header format (28 bytes after ID byte):
-        // - compression_method (1 byte)
-        // - name (13 bytes, null-terminated)
-        // - compressed_size (4 bytes)
-        // - date_time (4 bytes)
-        // - crc16 (2 bytes)
-        // - original_size (4 bytes)
-        constexpr size_t HEADER_SIZE = 28;
-
-        size_t pos = 0;
-
-        while (pos + 1 < pimpl_->data_.size()) {
-            // Look for header ID
-            if (pimpl_->data_[pos] != arc::HEADER_ID) {
-                pos++;
-                continue;
-            }
-            pos++; // Skip ID byte
-
-            // Check method byte first (it's always present after ID)
-            if (pos >= pimpl_->data_.size()) break;
-            u8 method = pimpl_->data_[pos];
+    void_result_t arc_archive::parse() try {
+        bstream::span_reader input(pimpl_->data_, bstream::endian::little);
+        // Bytes before a header's ID byte are skipped, as long as an ID and a method fit;
+        // input without any is not an ARC archive.
+        bool headed = false;
+        while (input.remaining() > 1) {
+            if (input.read<u8>() != arc::HEADER_ID) continue;
+            headed = true;
+            const auto method = input.read<u8>();
             if (method == arc::END_OF_ARCHIVE) break;
-            pos++;
+            auto header = input.subreader(method == arc::UNPACKED_OLD ? arc::OLD_HEADER_FIELDS : arc::HEADER_FIELDS);
 
-            // Now need at least the rest of the header
-            if (pos + HEADER_SIZE - 1 > pimpl_->data_.size()) {
-                return crate::make_unexpected(error{error_code::TruncatedArchive});
-            }
-
-            // Read filename (null-terminated, max 13 bytes)
-            std::string filename;
-            size_t name_start = pos;
-            while (pos < pimpl_->data_.size() && pos < name_start + arc::MAX_FILENAME_LEN && pimpl_->data_[pos] != 0) {
-                filename += static_cast <char>(pimpl_->data_[pos]);
-                pos++;
-            }
-            pos = name_start + arc::MAX_FILENAME_LEN; // Skip to fixed position
-
+            // The name field holds up to 13 bytes, NUL-terminated when shorter.
+            file_entry entry;
+            entry.name = sanitize_path(header.read_fixed_string(arc::MAX_FILENAME_LEN));
             arc::member_header member;
             member.method = method;
-            member.filename = filename;
-            member.compressed_size = read_u32_le(pimpl_->data_.data() + pos);
-            pos += 4;
+            header >> member.compressed_size >> entry.datetime.date >> entry.datetime.time >> member.crc16;
+            // Method 1 stores the member as is and has no original_size field.
+            member.original_size = method == arc::UNPACKED_OLD ? member.compressed_size : header.read<u32>();
 
-            member.datetime.date = read_u16_le(pimpl_->data_.data() + pos);
-            member.datetime.time = read_u16_le(pimpl_->data_.data() + pos + 2);
-            pos += 4;
-
-            member.crc16 = read_u16_le(pimpl_->data_.data() + pos);
-            pos += 2;
-
-            // original_size is always present in the header
-            member.original_size = read_u32_le(pimpl_->data_.data() + pos);
-            pos += 4;
-
-            file_entry entry;
-            entry.name = member.filename;
             entry.uncompressed_size = member.original_size;
             entry.compressed_size = member.compressed_size;
-            entry.datetime = member.datetime;
-            entry.folder_index = static_cast <u32>(pimpl_->members_.size());
-            entry.folder_offset = pos;
+            member.data_offset = input.tell();
+            entry.folder_offset = member.data_offset;
+            pimpl_->members_.add(member, std::move(entry));
 
-            pimpl_->files_.push_back(entry);
-            pimpl_->members_.push_back(member);
-
-            pos += member.compressed_size;
+            // A member whose data runs past the end stays listed for extract() to report.
+            if (member.compressed_size > input.remaining()) break;
+            input.skip(member.compressed_size);
         }
 
+        if (!headed) {
+            // The ID byte alone starts an archive that ends there.
+            if (pimpl_->data_.size() == 1 && pimpl_->data_[0] == arc::HEADER_ID) {
+                return crate::make_unexpected(error{error_code::TruncatedArchive, "ARC archive ends after its first ID byte"});
+            }
+            return crate::make_unexpected(error{error_code::InvalidSignature, "Not an ARC archive: no header found"});
+        }
         return {};
+    } catch (const bstream::eof_error&) {
+        return crate::make_unexpected(error{error_code::TruncatedArchive, "ARC member header is cut short"});
     }
-} // namespace crate::arc
+} // namespace crate

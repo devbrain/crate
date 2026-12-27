@@ -1,0 +1,163 @@
+RAR 2.0 fixtures (unpack versions 20 and 26, LZ and audio mode), written by make_v20.py
+with its own encoder from the format's description; its docstring says how. Run
+`python3 -I make_v20.py` to write them again: the output is the same each time.
+
+Each member below gives the size and MD5 of the bytes `unrar x -kb` (unrar 7.00) writes,
+the verdict of `unrar t`, and Crate's result where it differs from extracting those
+bytes. Where the data is damaged, the stored CRC32 is that of unrar's bytes unless the
+entry says otherwise.
+
+lz20.rar
+  TEXT.TXT       20000  85d098261d2c8449b5c4ebc0d2c9fd17  OK  (a table change halfway,
+                        its lengths coded against the first header's)
+  RECORDS.BIN    12000  1c437d5b77f8026d7beaa7a70a2b863d  OK
+  KINDS.BIN    1122555  eeb607ba42e0a04f6a8aad587fd2a685  OK  (every main symbol kind,
+                        all 256 length values of symbols 257-260 and of 270-297, both
+                        ends of all 48 distance slots up to 1 MiB, all 8 short-match
+                        slots, all four history entries, the length thresholds at 257,
+                        8192 and 262144, a header without run codes and one whose last
+                        run reaches past the end of the list; dictionary 1 MiB)
+  ONE.BIN           50  1e2d1a8f03accd4907d668b183c2f9f0  OK  (one coded main symbol,
+                        empty distance and length codes)
+  INCOMPLETE.BIN    20  43a73a1047f5eed7c3d95d361f36e41c  OK  (a main code that fills
+                        three quarters of the code space)
+  EMPTY.BIN          0  d41d8cd98f00b204e9800998ecf8427e  OK  (compressed: a table header
+                        only)
+  V26.BIN         5000  058a61adb73e67720683d8ff1008bdc0  OK  (unpack version 26)
+
+audio20.rar: each member changes tables halfway, keeping the current channel
+  MONO.RAW        6000  c04e835f16f04c5d177bcc06baafe177  OK  (1 channel)
+  STEREO.RAW      8000  5f18c4d08a0e23d288cd759680d58bf7  OK  (2 channels)
+  THREE.RAW       9000  be578f96f58339b27b4282e82ec27a97  OK  (3 channels)
+  QUAD.RAW       16000  45ba7964d8f8269fa484f4fc2771e078  OK  (4 channels)
+  MIXED.BIN       5803  99974cd556a8ec4a04623b1917ed9c9d  OK  (LZ, audio with 2 channels,
+                        4 (current channel kept), 2 (current channel reset), LZ copying
+                        audio output with zeroed lengths, audio with 3 and 1 channels)
+
+solid20.rar (solid)
+  DIR            directory
+  DIR\S0.TXT       200  1a011057717021968b496b30d577a65d  OK  (stored, first)
+  DIR\A1.TXT      3000  bcafd421a2200fd0f4f1be2bd92421fc  OK
+  DIR\S1.TXT       300  54a00ff0d59285153467b70c9d6c6366  OK  (stored)
+  A2.TXT          2000  8a8539a471ad82d2bcf7655fa27ed15b  OK  (A1's codes; copies A1
+                        across S1)
+  A3.RAW          1500  f5e840a4a5e220196c4937ab8d90f6c4  OK  (starts with a table change
+                        to audio; ends with A4's LZ header after its last symbol)
+  A4.TXT          1900  a90df98b4227e500dd5e39ec1be94897  OK
+  E5.BIN             0  d41d8cd98f00b204e9800998ecf8427e  OK  (empty: a table-change symbol
+                        and A6's audio header, 3 channels, keep flag 0)
+  A6.RAW          2000  34d3cf0ac9ea27236fcf65eed8361c65  OK
+  A7.TXT          1000  02bb0b1466044ab36c870812f7264169  OK  (solid flag clear: a new
+                        group)
+  S2.TXT           100  a6afdf8a72411eb377bbb2d4daf8288d  OK  (stored)
+  A8.TXT          1300  1591aa293c4b190ccc95c0f46ffa342a  OK  (copies A7)
+
+damaged20.rar
+  FAR.BIN          410  f7bd33b31b8fe1ff384fb2fc9c783f67  OK   Crate: InvalidMatchDistance
+                        (distance 5000 after 300 bytes: zero bytes)
+  WINDOW.BIN    270121  9d291629bc0ad064d17c5377746b1c70  OK   Crate: InvalidMatchDistance
+                        (64 KiB dictionary, so a 256 KiB window: distance 262144 copied,
+                        262145 zero bytes)
+  UNSET.BIN         13  dcf36f03066657e4aef53d379de64472  OK   Crate: InvalidMatchDistance
+                        (symbol 258 before any match: 5 zero bytes)
+  REPEAT.BIN        16  1ab5844472df632de182e4578a3c85e8  OK   Crate: InvalidMatchDistance
+                        (symbol 256 before any match: no bytes; then 257 on the unset
+                        distance it pushed: 8 zero bytes)
+  REP16.BIN          0  d41d8cd98f00b204e9800998ecf8427e  OK   Crate: CorruptData (copy
+                        code at position 0 of the first header; declares 100 bytes)
+  REP16MID.BIN      50  fc3d6deafb75d36eb3d80deba50271e0  OK   Crate: CorruptData (the same
+                        in a later header; declares 80 bytes)
+  UNDEF.BIN          4  c53b3a4e8cc8252ba688fbd452025d57  checksum error
+                        Crate: CorruptData (bit string 11 begins no code of the main code
+                        00, 01; the CRC32 is of "ABA")
+  OVERSUB.BIN        4  bfef5bcdab19147dbfbb68112da17044  OK   Crate: CorruptData (three
+                        main codes of one bit; unrar decodes "ABAB" with them)
+  PRECODE.BIN        0  d41d8cd98f00b204e9800998ecf8427e  OK   Crate: CorruptData (19
+                        pre-code lengths of 1; declares 10 bytes)
+  OVER.BIN         330  b55e9afb2285a012a63c731e11005952  checksum error
+                        Crate: the 320 bytes of the member's size,
+                        f194283813032d97d5562d25fb84a666, which the CRC32 is of
+  CUT.BIN         1256  36adee92b61926e96645ae0eb87d398f  checksum error
+                        Crate: InputBufferUnderflow (data cut in half; the CRC32 is of the
+                        whole text). unrar reads on into its input buffer, which here
+                        holds an earlier member's longer data; `unrar p` of this member
+                        alone gives the 1251 bytes 94c79d48b42163dfbd8d45118544d194 that
+                        zero bits give
+
+failed20.rar (solid): each member after a failed one starts from the state it left
+  M1.TXT           353  05fa6810561a877280d1a751832b77f4  checksum error
+                        Crate: InputBufferUnderflow (1400 bytes declared, data cut to two
+                        fifths; items decode on from zero bits in the byte after it)
+  M2.TXT           245  7399bc6f2980a8e3ee825aed40e911e0  OK  (repeats M1's last match and
+                        copies M1's last bytes: right only if no gap is filled)
+  M3.BIN           330  f2cac310fa89da3d07b703194d6fcee2  OK   Crate: InvalidMatchDistance
+                        (distance 5000, and a match that starts before the group's first
+                        byte: zero bytes)
+  M4.BIN           225  99253a031db869b56d80e2e4a5f1ead1  OK  (copies those zero bytes)
+  M5.TXT           140  f707ecc2e3fa2e719a869ae545053b33  OK   Crate: CorruptData (200
+                        declared; a header with a copy code at position 0 and keep flag 0,
+                        then a table-change symbol and a header coded against the zeroed
+                        lengths, read by the look that follows)
+  M6.TXT           460  579d8236609c34d8bf96b1b9c40fd411  OK  (M5's last header's codes)
+  M7.RAW          1120  824d47a07f7d56da539160dda00a68bc  checksum error
+                        Crate: InputBufferUnderflow (audio, 2 channels, 1200 declared, the
+                        last 40 bytes of data cut)
+  M8.RAW           300  c26fb49259e229de0b1a40e2a4fa211c  OK  (continues the predictor
+                        state M7 reached)
+  unrar reads past the end of cut data into its input buffer; it holds zero bytes there
+  only when no earlier member's data was longer, so M1 comes first and M7 is the longest.
+
+trailing20.rar (solid): table headers after a member's last symbol that do not complete
+  T1.BIN           500  e1a7f1ab7d5860b6c8f3c4e98fd67268  OK  (audio with 3 channels, LZ;
+                        ends with an audio header, 2 channels, keep flag 0, cut after its
+                        pre-code lengths)
+  T2.BIN           300  88f15676ebd3b15ff6fc09b6fa6cf631  OK  (audio with 2 channels and
+                        T1's first codes; then a header coded against zeroed lengths)
+  T3.BIN           150  84510c583377391fb6d061a6d8b0918f  OK  (ends with an LZ header,
+                        keep flag 0, whose first pre-code symbol is the copy code)
+  T4.BIN           200  153b340e926b86177e23194df7496a8f  OK  (T2's LZ codes, then a header
+                        coded against zeroed lengths)
+  T5.BIN           150  d6397d9ffd34d35dd4923f4cb9a4064e  OK  (ends with a table-change
+                        symbol and an audio header with exactly 4 bytes left: not read)
+  T6.BIN            80  edc99f0ae3542f33fe7ae7953c50820c  OK  (LZ, so only if T5's header
+                        was not read; ends the same way with exactly 5 bytes left: read,
+                        its audio flag and 2 channels take effect)
+  T7.RAW            48  e78d22e9cf530fb0639e41758451a019  OK  (audio, 2 channels, T1's
+                        first codes, so only if T6's header was read)
+
+weights20.rar: each member's bytes are chosen one at a time (make_v20.py, steer) so that
+the predictor moves weights to their bounds and holds each there for 3 more adaptations
+that would move it further
+  W1.RAW        2016  3178e5148f971a0dfa8d1d1de82b712d  OK  (1 channel: weight 1 to -17,
+                        then to 16)
+  W2.RAW        3839  64a9858ea9fc3e720c191a65c0aef920  OK  (2 channels: weights 2 and 3,
+                        each to 16, then to -17)
+  W3.RAW        7582  c8ab08150a8aabef14966e1262a8a876  OK  (3 channels: weights 3, 4 (the
+                        cross delta's) and 0)
+  W4.RAW        8575  841337eb515a81f9d33b915014aa9e1c  OK  (4 channels: weights 4, 0, 1
+                        and 2)
+
+rules20.rar (solid, in groups of two members: the first of each has its solid flag clear)
+  D1.BIN      300000  0d392014bcacf2fd80ca63e7caa980fe  OK  (dictionary 1 MiB)
+  D2.BIN          16  a923b065d652f05e2c32194022991434  OK  (dictionary 64 KiB; copies 12
+                        bytes from 290,000 back: the window is that of D1's dictionary)
+  U1.BIN          13  dcf36f03066657e4aef53d379de64472  OK   Crate: InvalidMatchDistance
+                        ("ABC", symbol 258 before any match with length slot 0: 5 zero
+                        bytes, "hello")
+  U2.BIN          14  9565606e4f25625863b376ae73eac22e  OK  (copies U1's 13 bytes: "ABC",
+                        5 zero bytes, "hello"; then "!")
+  O1.BIN          48  91d1b0712c3e6f9d6510a5d391688e61  checksum error
+                        Crate: the 40 bytes of the member's size,
+                        5d2306d2a638d674ecc556eb088e25b4, which the CRC32 is of (its last
+                        match ends at 48)
+  O2.BIN           9  2d5fd5fe968307253b22633d6858fb84  OK  (copies bytes 38-45, 6 of them
+                        past O1's size)
+  F1.BIN           0  d41d8cd98f00b204e9800998ecf8427e  OK   Crate: CorruptData (copy code
+                        at position 0 of its first header; declares 50 bytes)
+  F2.BIN         300  580b4957193e328bebfcbf0bda53b6e6  OK  (starts with a table header:
+                        F1's failed one does not count as read)
+
+unrar stops a solid archive at a member whose unpack version it does not know and tests
+nothing after it, so the tests build the case of a refused member inside a solid group
+(another unpack version, or a size above 1 GiB) from these bytes instead of keeping a
+fixture of it.

@@ -1,9 +1,16 @@
+#include "check_error.hh"
+#include "address_space_limit.hh"
+#include "fixture_io.hh"
 #include "temp_directory.hh"
 #include "binary_fixture.hh"
+#include "listing_fields.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/zip.hh>
+#include <crate/core/crc.hh>
 #include <crate/test_config.hh>
 #include <array>
+#include <iterator>
+#include <string_view>
 
 using namespace crate;
 
@@ -31,113 +38,31 @@ TEST_SUITE("ZipArchive - Basic") {
     }
 }
 
-TEST_SUITE("ZipArchive - Stored") {
-    TEST_CASE("Open stored ZIP") {
-        auto archive_path = ZIP_DIR / "stored.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        REQUIRE(files.size() == 1);
-        CHECK(files[0].name == "hello.txt");
-        CHECK(files[0].uncompressed_size == 14);
-        CHECK(!files[0].is_directory);
-        CHECK(!files[0].is_encrypted);
-    }
-
-    TEST_CASE("Extract stored file") {
-        auto archive_path = ZIP_DIR / "stored.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        REQUIRE(files.size() >= 1);
-
-        auto content = (*archive)->extract(files[0]);
-        REQUIRE(content.has_value());
-        CHECK(content->size() == 14);
-
-        std::string text(content->begin(), content->end());
-        CHECK(text == "Hello, World!\n");
-    }
-}
-
-TEST_SUITE("ZipArchive - Deflated") {
-    TEST_CASE("Open deflated ZIP") {
-        auto archive_path = ZIP_DIR / "deflated.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        REQUIRE(files.size() == 1);
-        CHECK(files[0].name == "test.txt");
-    }
-
-    TEST_CASE("Extract deflated file") {
-        auto archive_path = ZIP_DIR / "deflated.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        REQUIRE(files.size() >= 1);
-
-        auto content = (*archive)->extract(files[0]);
-        REQUIRE(content.has_value());
-
-        std::string text(content->begin(), content->end());
-        CHECK(text == "This is a test file for ZIP archive testing.\n");
-    }
-}
-
-TEST_SUITE("ZipArchive - Multiple Files") {
-    TEST_CASE("Open ZIP with multiple files") {
-        auto archive_path = ZIP_DIR / "multiple.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        CHECK(files.size() == 2);
-    }
-
-    TEST_CASE("Extract all files") {
-        auto archive_path = ZIP_DIR / "multiple.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        for (const auto& entry : (*archive)->files()) {
-            auto content = (*archive)->extract(entry);
-            REQUIRE(content.has_value());
-            CHECK(content->size() == entry.uncompressed_size);
+TEST_CASE("Stored, deflated, multiple and empty ZIP entries have their exact names and contents") {
+    struct member { std::string_view name, text; };
+    constexpr member hello{"hello.txt", "Hello, World!\n"};
+    constexpr member message{"test.txt", "This is a test file for ZIP archive testing.\n"};
+    struct fixture { const char* name; std::vector<member> entries; };
+    const fixture archives[] = {
+        {"stored.zip", {hello}}, {"deflated.zip", {message}},
+        {"multiple.zip", {hello, message}}, {"with_empty.zip", {{"empty.txt", ""}}},
+    };
+    for (const auto& [name, expected] : archives) {
+        CAPTURE(name);
+        auto archive = zip_archive::open(ZIP_DIR / name);
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == expected.size());
+        for (size_t i = 0; i < files.size(); ++i) {
+            CAPTURE(i);
+            CHECK(files[i].name == expected[i].name);
+            CHECK(files[i].uncompressed_size == expected[i].text.size());
+            CHECK_FALSE(files[i].is_directory);
+            CHECK_FALSE(files[i].is_encrypted);
+            auto content = (*archive)->extract(files[i]);
+            REQUIRE(content);
+            CHECK(std::string(content->begin(), content->end()) == expected[i].text);
         }
-    }
-}
-
-TEST_SUITE("ZipArchive - Empty File") {
-    TEST_CASE("Extract empty file") {
-        auto archive_path = ZIP_DIR / "with_empty.zip";
-        REQUIRE(std::filesystem::exists(archive_path));
-
-        auto archive = zip_archive::open(archive_path);
-        REQUIRE(archive.has_value());
-
-        auto& files = (*archive)->files();
-        REQUIRE(files.size() >= 1);
-
-        auto content = (*archive)->extract(files[0]);
-        REQUIRE(content.has_value());
-        CHECK(content->size() == 0);
     }
 }
 
@@ -163,11 +88,11 @@ TEST_SUITE("ZipArchive - record boundaries") {
 
     TEST_CASE("End record and maximum comment") {
         byte_vector data(22);
-        CHECK(zip_archive::open(data).error().code() == error_code::InvalidSignature);
+        ::test::check_error(zip_archive::open(data), error_code::InvalidSignature);
         put_le(data, 0, 0x06054b50);
         CHECK(zip_archive::open(data).has_value());
         put_le(data, 20, 65535, 2);
-        CHECK(zip_archive::open(data).error().code() == error_code::TruncatedArchive);
+        ::test::check_error(zip_archive::open(data), error_code::TruncatedArchive);
         data.resize(65535 + 22, 'c');
         CHECK(zip_archive::open(data).has_value());
     }
@@ -216,14 +141,12 @@ TEST_SUITE("ZipArchive - record boundaries") {
                 REQUIRE(bytes.has_value());
                 CHECK(*bytes == byte_vector{'a'});
             } else {
-                REQUIRE_FALSE(bytes.has_value());
-                CHECK(bytes.error().code() == expected);
+                ::test::check_error(bytes, expected);
             }
             return;
         }
         auto arc = zip_archive::open(data);
-        REQUIRE_FALSE(arc.has_value());
-        CHECK(arc.error().code() == error_code::TruncatedArchive);
+        ::test::check_error(arc, error_code::TruncatedArchive);
     }
 
     TEST_CASE("ZIP64 extra data cannot read into a second record") {
@@ -329,4 +252,132 @@ TEST_CASE("ZIP extracts explicit directories and empty files in either order") {
         }
         CHECK_FALSE(arc.extract(dir, tmp.path / "zero").has_value());
     }
+}
+
+// empty-stored.zip and empty-deflated.zip come from Python zipfile (ZIP_STORED and
+// ZIP_DEFLATED) with empty.txt followed by small.txt containing "ABC".
+TEST_CASE("ZIP empty members validate compression, size and CRC") {
+    const byte_vector abc{'A', 'B', 'C'};
+    for (std::string name : {"empty-stored.zip", "empty-deflated.zip"}) {
+        CAPTURE(name);
+        const auto bytes = ::test::read_file(ZIP_DIR / name);
+        auto archive = zip_archive::open(bytes);
+        REQUIRE(archive);
+        auto& arc = **archive;
+        const auto& files = arc.files();
+        REQUIRE(files.size() == 2);
+        CHECK(files[0].name == "empty.txt");
+        CHECK(files[1].name == "small.txt");
+        CHECK(files[0].compressed_size == (name == "empty-stored.zip" ? 0u : 2u));
+        for (auto i : {0u, 1u, 1u, 0u}) {
+            CAPTURE(i);
+            auto out = arc.extract(files[i]);
+            REQUIRE(out);
+            CHECK(*out == (i ? abc : byte_vector{}));
+
+            vector_output_stream sink;
+            CHECK(arc.extract_to(files[i], sink).value() == (i ? 3u : 0u));
+            CHECK(sink.data() == (i ? abc : byte_vector{}));
+
+            auto stream = arc.extract_stream(files[i]);
+            REQUIRE(stream);
+            const std::string text(std::istreambuf_iterator<char>(**stream), {});
+            CHECK(text == (i ? "ABC" : ""));
+        }
+        ::test::temp_directory tmp;
+        REQUIRE(arc.extract_all(tmp.path));
+        CHECK(std::filesystem::file_size(tmp.path / "empty.txt") == 0);
+        CHECK(std::filesystem::file_size(tmp.path / "small.txt") == 3);
+    }
+}
+
+TEST_CASE("ZIP rejects invalid empty DEFLATE declarations") {
+    const auto bytes = ::test::read_file(ZIP_DIR / "empty-deflated.zip");
+    const auto view = std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const size_t central = view.find("PK\001\002");
+    const size_t sibling = view.find("PK\001\002", central + 1);
+    REQUIRE(view.find("PK\003\004") == 0);
+    REQUIRE(central < sibling);
+    REQUIRE(sibling < bytes.size());
+    // Central directory fields: CRC at 16, compressed size at 20, uncompressed size at 24.
+    auto extract = [&](size_t field, size_t value, size_t index) {
+        auto bad = bytes;
+        ::test::put_le(bad, field, value);
+        auto archive = zip_archive::open(bad);
+        REQUIRE(archive);
+        return (*archive)->extract((*archive)->files().at(index));
+    };
+    SUBCASE("wrong CRC") {
+        const auto computed = eval_crc_32(zip_archive::open(bytes).value()->extract(
+            zip_archive::open(bytes).value()->files().at(0)).value());
+        ::test::check_error(extract(central + 16, 1, 0), error_code::InvalidChecksum,
+                            ::test::checksum_mismatch("ZIP CRC-32", 1, computed, 8));
+    }
+    SUBCASE("incomplete stream") {
+        ::test::check_error(extract(central + 20, 1, 0), error_code::InputBufferUnderflow);
+    }
+    SUBCASE("empty stream declared nonempty") {
+        ::test::check_error(extract(central + 24, 1, 0), error_code::CorruptData);
+    }
+    SUBCASE("nonempty stream declared empty") {
+        ::test::check_error(extract(sibling + 24, 0, 1), error_code::OutputBufferOverflow);
+    }
+}
+
+namespace {
+    // empty-deflated.zip with the second central record, small.txt, declaring `size` bytes.
+    byte_vector zip_declaring(u64 size) {
+        auto bytes = ::test::read_file(ZIP_DIR / "empty-deflated.zip");
+        const auto view = std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const size_t sibling = view.find("PK\001\002", view.find("PK\001\002") + 1);
+        REQUIRE(sibling < bytes.size());
+        ::test::put_le(bytes, sibling + 24, size);
+        return bytes;
+    }
+}
+
+TEST_CASE("ZIP refuses a member that declares more than 1 GiB") {
+    ::test::address_space_limit limit(::test::member_headroom);
+    auto archive = zip_archive::open(zip_declaring((u64{1} << 30) + 1));
+    REQUIRE(archive);
+    ::test::check_error((*archive)->extract((*archive)->files().at(1)), error_code::AllocationLimitExceeded);
+}
+
+TEST_CASE("ZIP decodes a member that declares 1 GiB into memory that follows the output") {
+    ::test::address_space_limit limit(::test::member_headroom);
+    auto archive = zip_archive::open(zip_declaring(u64{1} << 30));
+    REQUIRE(archive);
+    // The stream holds "ABC".
+    ::test::check_error((*archive)->extract((*archive)->files().at(1)), error_code::CorruptData);
+}
+
+TEST_CASE("ZIP lists the DOS attributes of FAT, HPFS, NTFS and VFAT hosts") {
+    // attributes.zip comes from make_attributes.py. Unix hosts keep their mode in the high
+    // word; the stray low bit of unix.txt must not read as read-only.
+    auto archive = zip_archive::open(test::zip_dir() / "attributes.zip");
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    REQUIRE(files.size() == 7);
+    std::string listed;
+    for (size_t i = 0; i < 6; ++i) {
+        listed += files[i].name + ": " + ::test::attribute_string(files[i].attribs) + "\n";
+    }
+    CHECK(listed == "READONLY.TXT: readonly archive\nHIDDEN.SYS: hidden system\nDIR: \nntfs.txt: archive\n"
+                    "pkware.txt: readonly\nunix.txt: \n");
+    CHECK(files[2].is_directory);
+}
+
+TEST_CASE("ZIP flags names stored as UTF-8") {
+    // Python's zipfile sets general purpose flag 0x0800 for the non-ASCII name only.
+    auto archive = zip_archive::open(test::zip_dir() / "attributes.zip");
+    REQUIRE(archive);
+    const auto& files = (*archive)->files();
+    REQUIRE(files.size() == 7);
+    for (size_t i = 0; i < 6; ++i) {
+        CAPTURE(files[i].name);
+        CHECK_FALSE(files[i].attribs.name_is_utf8);
+    }
+    CHECK(files[6].name == "\xc3\xbc" "n\xc3\xaf" "code.txt");
+    CHECK(files[6].attribs.name_is_utf8);
+    CHECK(::test::attribute_string(files[6].attribs) == "utf8");
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <crate/core/bit_reader.hh>
+#include <crate/core/lz_window.hh>
 
 #include <array>
 #include <crate/core/decompressor.hh>
@@ -9,11 +10,11 @@
 namespace crate {
 
 // ARJ Method 4 LZ77 decompressor - streaming implementation
-// This is a custom LZ77 algorithm with variable-length encoding for lengths and offsets
-class CRATE_EXPORT arj_method4_decompressor : public decompressor {
+// This is a custom LZ77 algorithm with variable-length encoding for lengths and offsets.
+// It needs the member's size, as the stream has no end marker.
+class CRATE_EXPORT arj_method4_decompressor : public bounded_decompressor {
 public:
     static constexpr size_t WINDOW_SIZE = 16384;  // 16KB window
-    static constexpr size_t WINDOW_MASK = WINDOW_SIZE - 1;
 
     explicit arj_method4_decompressor(bool old_format = false);
 
@@ -23,11 +24,12 @@ public:
         bool input_finished = false
     ) override;
 
-    [[nodiscard]] bool supports_streaming() const override { return true; }
-
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     void init_state();
 
     // State machine states
@@ -41,9 +43,7 @@ private:
         DONE                   // Finished
     };
 
-    // Window buffer
-    std::array<u8, WINDOW_SIZE> window_{};
-    u32 window_pos_ = 0;
+    detail::lz_window<WINDOW_SIZE> window_;
 
     // Bit buffer for streaming
     msb_reader reader_;
@@ -53,7 +53,6 @@ private:
 
     // Length reading state
     unsigned length_ones_count_ = 0;
-    unsigned length_value_ = 0;
 
     // Match state
     unsigned match_length_ = 0;

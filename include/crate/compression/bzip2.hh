@@ -5,7 +5,13 @@
 namespace crate {
 
 /// Bzip2 streaming decompressor
-/// Decompresses bzip2-compressed data (.bz2 files)
+/// Decompresses bzip2-compressed data (.bz2 files). Every stream is decoded, so
+/// concatenated files and pbzip2 output decode completely. Zero bytes after the last
+/// stream are padding; any other byte after it, like input that does not begin with the
+/// bzip2 signature, fails with InvalidSignature. The decoder reports done only when the
+/// input is final, and input that ends inside a stream fails with InputBufferUnderflow.
+/// An error found after streams that ended in the same call is reported by the next call,
+/// so their output arrives first.
 class CRATE_EXPORT bzip2_decompressor : public decompressor {
 public:
     bzip2_decompressor();

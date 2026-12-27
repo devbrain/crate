@@ -1,0 +1,26 @@
+solid_empty_member.rar - A solid RAR5 archive whose second member is empty.
+
+Made with RAR 7.00 (Linux, trial version, 26 Feb 2024) from these inputs:
+
+    mkdir -p d/sub
+    for i in $(seq 100); do echo inner; done > d/sub/inner.txt    # 600 bytes
+    : > f0
+    rar a -m3 -s solid_empty_member.rar d/sub/inner.txt f0
+
+`rar t` and `unrar t` report All OK. libarchive's RAR5 reader fails a read of the
+empty member f0 ("Unsupported block header size"), so a reader must not take a
+failed read of an empty member for an error.
+
+rar4_names.rar - Four stored members of a RAR 2.9 archive whose names are stored in RAR's
+Unicode name encoding: every selector in several flags bytes, a run with a correction, a
+UTF-16 surrogate pair (U+1F600) and a lone surrogate. Written by make_rar4_names.py, whose
+docstring lists the names and what 7-Zip and unrar make of them. `unrar t`: All OK.
+
+rr5.rar - A RAR5 archive with a recovery record (service header RR) after its member, made
+with RAR 7.00 (Linux) from notes.txt, 2849 bytes of words chosen by Python's
+random.Random(29) from "recovery record volume archive member block header data", dated
+2024-03-04 05:06:07 UTC:
+
+    rar a -m3 -ma5 -rr10% rr5.rar notes.txt
+
+`unrar t`: All OK. notes.txt has CRC-32 0c4aa1a5.

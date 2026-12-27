@@ -1,0 +1,19 @@
+RAR5 modification times, made with RAR 7.00 (Linux) from three stored files:
+
+    printf 'March 2024\n' > a.txt
+    printf 'The last second of 1999\n' > b.txt
+    printf 'Before DOS times\n' > c.txt
+    TZ=UTC0 touch -d '2024-03-04 05:06:07.5' a.txt
+    TZ=UTC0 touch -d '1999-12-31 23:59:59' b.txt
+    TZ=UTC0 touch -d '1975-06-01 12:00:00' c.txt
+    rar a -m0 -ma5 times.rar a.txt b.txt c.txt
+    rar a -m0 -ma5 -tsm- -tsc+ times_none.rar a.txt b.txt
+
+times.rar stores a.txt's time, which has a fraction, in a file time record (extra record
+3, flags 0x13: Unix seconds and nanoseconds) and the whole-second times of b.txt and c.txt
+in the file header's mtime field. times_none.rar stores no modification time: a.txt has a
+file time record with only the change time (flags 0x15), b.txt neither.
+
+`unrar t`: All OK. `TZ=UTC0 unrar lt times.rar`: 2024-03-04 05:06:07,5, 1999-12-31
+23:59:59 and 1975-06-01 12:00:00; with TZ=JST-9: 2024-03-04 14:06:07,5, 2000-01-01
+08:59:59 and 1975-06-01 21:00:00. `unrar lt times_none.rar` shows no mtime.

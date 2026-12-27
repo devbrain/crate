@@ -1,4 +1,5 @@
 #include <crate/fs/fat_table.hh>
+#include <string>
 
 namespace crate::fs {
 
@@ -58,36 +59,6 @@ u32 fat_table::get(u32 cluster) const {
     }
 }
 
-cluster_status fat_table::status(u32 cluster) const {
-    u32 value = get(cluster);
-
-    if (value == 0) {
-        return cluster_status::Free;
-    }
-
-    if (value == bad_cluster_) {
-        return cluster_status::Bad;
-    }
-
-    if (value >= eoc_min_) {
-        return cluster_status::EndOfChain;
-    }
-
-    if (value == 1 || value >= cluster_count_ + 2) {
-        return cluster_status::Reserved;
-    }
-
-    return cluster_status::Used;
-}
-
-bool fat_table::is_end_of_chain(u32 value) const {
-    return value >= eoc_min_;
-}
-
-bool fat_table::is_bad(u32 value) const {
-    return value == bad_cluster_;
-}
-
 std::optional<u32> fat_table::next(u32 cluster) const {
     u32 value = get(cluster);
 
@@ -102,60 +73,10 @@ std::optional<u32> fat_table::next(u32 cluster) const {
     return value;
 }
 
-std::vector<u32> fat_table::chain(u32 first_cluster) const {
-    std::vector<u32> result;
-
-    if (first_cluster < 2) {
-        return result;  // Cluster 0/1 are reserved
-    }
-
-    u32 current = first_cluster;
-    constexpr u32 MAX_CHAIN = 1000000;  // Sanity limit
-
-    while (result.size() < MAX_CHAIN) {
-        result.push_back(current);
-
-        auto n = next(current);
-        if (!n) {
-            break;
-        }
-
-        current = *n;
-
-        // Detect cycles
-        if (current == first_cluster) {
-            break;
-        }
-    }
-
-    return result;
-}
-
-u32 fat_table::chain_length(u32 first_cluster) const {
-    if (first_cluster < 2) {
-        return 0;
-    }
-
-    u32 count = 0;
-    u32 current = first_cluster;
-    constexpr u32 MAX_CHAIN = 1000000;
-
-    while (count < MAX_CHAIN) {
-        count++;
-
-        auto n = next(current);
-        if (!n) {
-            break;
-        }
-
-        current = *n;
-
-        if (current == first_cluster) {
-            break;
-        }
-    }
-
-    return count;
+error chain_loop_error(u32 first_cluster, u32 cluster, size_t walked) {
+    return error{error_code::CorruptData, "FAT cluster chain from cluster " +
+        std::to_string(first_cluster) + " loops back to cluster " + std::to_string(cluster) +
+        " after " + std::to_string(walked) + " clusters"};
 }
 
 } // namespace crate::fs

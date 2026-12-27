@@ -19,52 +19,32 @@
 
 namespace crate {
 
-std::unique_ptr<std::istream> make_inflate_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<inflate_decompressor>());
+namespace {
+    template<class Decoder>
+    std::unique_ptr<std::istream> wrap(std::istream& source) {
+        return std::make_unique<idecompressing_stream>(source, std::make_unique<Decoder>());
+    }
 }
 
-std::unique_ptr<std::istream> make_zlib_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<zlib_decompressor>());
-}
-
-std::unique_ptr<std::istream> make_gzip_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<gzip_decompressor>());
-}
+std::unique_ptr<std::istream> make_inflate_istream(std::istream& source) { return wrap<inflate_decompressor>(source); }
+std::unique_ptr<std::istream> make_zlib_istream(std::istream& source) { return wrap<zlib_decompressor>(source); }
+std::unique_ptr<std::istream> make_gzip_istream(std::istream& source) { return wrap<gzip_decompressor>(source); }
 
 #ifdef CRATE_WITH_BZIP2
-std::unique_ptr<std::istream> make_bzip2_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<bzip2_decompressor>());
-}
+std::unique_ptr<std::istream> make_bzip2_istream(std::istream& source) { return wrap<bzip2_decompressor>(source); }
 #endif
 
 #ifdef CRATE_WITH_XZ
-std::unique_ptr<std::istream> make_xz_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<xz_decompressor>());
-}
-
-std::unique_ptr<std::istream> make_lzma_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<lzma_decompressor>());
-}
+std::unique_ptr<std::istream> make_xz_istream(std::istream& source) { return wrap<xz_decompressor>(source); }
+std::unique_ptr<std::istream> make_lzma_istream(std::istream& source) { return wrap<lzma_decompressor>(source); }
 #endif
 
 #ifdef CRATE_WITH_ZSTD
-std::unique_ptr<std::istream> make_zstd_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<zstd_decompressor>());
-}
+std::unique_ptr<std::istream> make_zstd_istream(std::istream& source) { return wrap<zstd_decompressor>(source); }
 #endif
 
 #ifdef CRATE_WITH_BROTLI
-std::unique_ptr<std::istream> make_brotli_istream(std::istream& source) {
-    return std::make_unique<idecompressing_stream>(
-        source, std::make_unique<brotli_decompressor>());
-}
+std::unique_ptr<std::istream> make_brotli_istream(std::istream& source) { return wrap<brotli_decompressor>(source); }
 #endif
 
 } // namespace crate

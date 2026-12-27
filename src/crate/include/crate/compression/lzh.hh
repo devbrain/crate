@@ -1,6 +1,7 @@
 #pragma once
 
 #include <crate/core/huffman.hh>
+#include <crate/core/lz_window.hh>
 #include <optional>
 
 #include <algorithm>
@@ -31,7 +32,13 @@ public:
 
     template<typename Reader>
     result_t<bool> try_decode(Reader& reader, u16& out) {
-        if (!single_) return table_.try_decode_msb(reader, out);
+        if (!single_) {
+            auto decoded = table_.try_decode_msb(reader, out);
+            if (!decoded) {
+                return make_unexpected(error{decoded.error().code(), "LZH " + std::string(decoded.error().message())});
+            }
+            return decoded;
+        }
         out = *single_;
         return true;
     }
@@ -52,6 +59,7 @@ public:
     //   LHA LH5: 16KB window (14 bits), 4 offset bits
     //   LHA LH6: 64KB window (16 bits), 5 offset bits
     //   LHA LH7: 128KB window (17 bits), 5 offset bits
+    // The window size must be a power of two.
     lzh_decompressor(size_t window_size, unsigned offset_bits, unsigned max_offset_codes);
 
     result_t<stream_result> decompress_some(
@@ -65,6 +73,9 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     void init_state();
 
     // State machine states
@@ -91,15 +102,14 @@ private:
         DONE                     // Finished
     };
 
+    void begin_tree(unsigned count, state single, state lengths);
+
     // Format parameters
-    size_t window_size_ = 0;
     bool lha_ = false;
     unsigned offsets_bits_ = 0;
     unsigned max_offset_codes_ = 0;
 
-    // Window buffer
-    std::vector<u8> window_;
-    size_t window_pos_ = 0;
+    detail::lz_window<> window_;
 
     // Huffman trees
     lzh_huffman_tree codelengths_tree_;
@@ -131,7 +141,6 @@ private:
     unsigned match_length_ = 0;
     unsigned match_offset_ = 0;
     unsigned match_remaining_ = 0;
-    unsigned offset_code_ = 0;
     unsigned extra_bits_needed_ = 0;
 };
 

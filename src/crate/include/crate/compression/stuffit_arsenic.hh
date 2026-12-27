@@ -1,5 +1,6 @@
 #pragma once
 
+#include <crate/core/crc.hh>
 #include <crate/core/decompressor.hh>
 #include <array>
 #include <vector>
@@ -23,6 +24,9 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     static constexpr size_t MAX_BLOCK_SIZE = 1 << 24;  // 16MB max
 
     // Arithmetic decoder model
@@ -53,8 +57,15 @@ private:
         std::array<u8, 256> table_;
     };
 
+    // A symbol takes at most 11 bits. The range is above 2^24 before a symbol and a
+    // model's total frequency is at most 1024 (rescaled once it passes its limit; frequencies
+    // stay at least 1), so a symbol leaves a range of at least floor(2^24 / 1024) = 2^14,
+    // and 11 doublings bring that above 2^24. All 11 are needed only for a symbol of
+    // frequency 1 under a total of exactly 1024 with the range at most 2^24 + 1023.
+    static constexpr unsigned MAX_SYMBOL_BITS = 11;
+
     // Bit buffer for arithmetic decoder
-    void refill_bit_buffer();
+    bool fill_bits(unsigned count);
     int read_bit_be();
 
     // Input tracking for streaming
@@ -63,7 +74,7 @@ private:
 
     // Arithmetic decoder operations
     int decode_symbol(arsenic_model& model);
-    int decode_bit_string(arsenic_model& model, int bits);
+    bool decode_bit_string(arsenic_model& model, int bits, bool final, u32& value);
     void read_next_code(i32 sym_low, i32 sym_size, i32 sym_tot);
 
     // BWT inverse
@@ -88,9 +99,11 @@ private:
     };
 
     state state_ = state::INIT_DECODER;
+    // A bit was wanted past the end of the final input.
+    bool past_end_ = false;
 
     // Bit buffer (MSB first for arithmetic coding)
-    u32 bit_buffer_ = 0;
+    u64 bit_buffer_ = 0;
     unsigned bits_in_buffer_ = 0;
 
     // Arithmetic decoder state
@@ -133,9 +146,11 @@ private:
     int count_state_ = 0;
     int last_byte_ = 0;
     int repeat_remaining_ = 0;
+    crc_32 crc_;
 
-    // Header reading state
-    int header_char_ = 0;
+    // A bit string decoded so far
+    u32 string_value_ = 0;
+    int string_bits_ = 0;
 };
 
 }  // namespace crate

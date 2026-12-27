@@ -28,6 +28,13 @@ public:
 
     void reset() override;
 
+    // A caller that knows the output's size may set it: reaching it ends the stream, with
+    // or without the end code, and an end code or the end of the input before it is a
+    // short stream. reset() keeps it. Without a size, only the end code ends the stream;
+    // none is ever required.
+    void set_expected_output_size(size_t size) override;
+    void clear_expected_output_size() override;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl_;

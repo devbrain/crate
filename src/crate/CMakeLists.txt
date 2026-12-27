@@ -21,17 +21,21 @@ set(CRATE_SOURCES
         compression/mszip.cc
         compression/quantum.cc
         compression/rar_15.cc
+        compression/rar_20.cc
         compression/rar_29.cc
+        compression/rar_29_filters.cc
         compression/rar5.cc
+        compression/rar_prefix_code.cc
         compression/rnc.cc
         compression/stuffit_rle.cc
         compression/stuffit_huffman.cc
-        compression/stuffit_lzw.cc
         compression/stuffit_method13.cc
+        compression/stuffit_method14.cc
         compression/stuffit_arsenic.cc
-        compression/rar_filters.cc
-        compression/rar_ppm.cc
+        compression/ppmd7.cc
+        compression/rar_29_ppm.cc
         compression/szdd.cc
+        core/lz_window.cc
         core/system.cc
         formats/ace.cc
         formats/arc.cc
@@ -58,6 +62,7 @@ set(CRATE_PUBLIC_HEADERS
         ${PROJECT_SOURCE_DIR}/include/crate/compression/explode.hh
         ${PROJECT_SOURCE_DIR}/include/crate/compression/inflate.hh
         ${PROJECT_SOURCE_DIR}/include/crate/compression/kwaj.hh
+        ${PROJECT_SOURCE_DIR}/include/crate/compression/rnc.hh
         ${PROJECT_SOURCE_DIR}/include/crate/compression/szdd.hh
         ${PROJECT_SOURCE_DIR}/include/crate/core/decompressor.hh
         ${PROJECT_SOURCE_DIR}/include/crate/compression/streams.hh
@@ -84,117 +89,61 @@ set(CRATE_PUBLIC_HEADERS
 set(CRATE_PRIVATE_HEADERS
         include/crate/compression/ace_lz.hh
         include/crate/compression/arj_lz.hh
+        include/crate/compression/codec_stream.hh
+        include/crate/compression/deflate_stream.hh
         include/crate/compression/ha.hh
         include/crate/compression/hyp.hh
+        include/crate/compression/lha_lh1.hh
         include/crate/compression/lha_new.hh
         include/crate/compression/lzh.hh
         include/crate/compression/lzss.hh
         include/crate/compression/lzx.hh
         include/crate/compression/lzw.hh
+        include/crate/compression/member_sequence.hh
         include/crate/compression/mszip.hh
         include/crate/compression/quantum.hh
         include/crate/compression/rar_15.hh
+        include/crate/compression/rar_20.hh
         include/crate/compression/rar_29.hh
+        include/crate/compression/rar_29_filters.hh
         include/crate/compression/rar5.hh
         include/crate/compression/rar_common.hh
-        include/crate/compression/rar_filters.hh
-        include/crate/compression/rar_ppm.hh
+        include/crate/compression/rar_prefix_code.hh
+        include/crate/compression/ppmd7.hh
+        include/crate/compression/rar_29_ppm.hh
         include/crate/compression/rar_unpack.hh
-        include/crate/compression/rnc.hh
+        include/crate/compression/rle90.hh
         include/crate/compression/stuffit_rle.hh
         include/crate/compression/stuffit_huffman.hh
         include/crate/compression/stuffit_lzw.hh
         include/crate/compression/stuffit_method13.hh
+        include/crate/compression/stuffit_method14.hh
         include/crate/compression/stuffit_arsenic.hh
         include/crate/core/archive_input.hh
         include/crate/core/bit_reader.hh
         include/crate/core/decode_cursor.hh
+        include/crate/core/dos_time.hh
+        include/crate/core/dos_attributes.hh
+        include/crate/core/file_io.hh
         include/crate/core/crc.hh
+        include/crate/core/growing_output.hh
         include/crate/core/crc_output_stream.hh
         include/crate/core/huffman.hh
         include/crate/core/lru_cache.hh
         include/crate/core/path.hh
+        include/crate/core/utf16.hh
         include/crate/crypto/aes_decoder.hh
-        include/crate/crypto/rar_crypt.hh
-        include/crate/crypto/sha.hh
-        include/crate/formats/decode_member.hh
+        include/crate/crypto/blake2.hh
+        include/crate/crypto/rar_keys.hh
+        include/crate/crypto/secure_hash.hh
         include/crate/formats/arc_internal.hh
+        include/crate/formats/member_table.hh
         include/crate/formats/rar_internal.hh
         include/crate/formats/hyp_internal.hh
         include/crate/fs/fat_bpb.hh
         include/crate/fs/fat_table.hh
         include/crate/fs/fat_directory.hh
 )
-
-# Optional libarchive wrapper sources
-if(NEUTRINO_CRATE_WITH_LIBARCHIVE)
-    list(APPEND CRATE_SOURCES
-        formats/libarchive_archive.cc
-    )
-    list(APPEND CRATE_PUBLIC_HEADERS
-        ${PROJECT_SOURCE_DIR}/include/crate/formats/libarchive_archive.hh
-    )
-endif()
-
-# Optional zstd decompressor sources
-if(NEUTRINO_CRATE_WITH_ZSTD)
-    list(APPEND CRATE_SOURCES
-        compression/zstd.cc
-    )
-    list(APPEND CRATE_PUBLIC_HEADERS
-        ${PROJECT_SOURCE_DIR}/include/crate/compression/zstd.hh
-    )
-endif()
-
-# Optional brotli decompressor sources
-if(NEUTRINO_CRATE_WITH_BROTLI)
-    list(APPEND CRATE_SOURCES
-        compression/brotli.cc
-    )
-    list(APPEND CRATE_PUBLIC_HEADERS
-        ${PROJECT_SOURCE_DIR}/include/crate/compression/brotli.hh
-    )
-endif()
-
-# Optional bzip2 decompressor sources
-if(NEUTRINO_CRATE_WITH_BZIP2)
-    list(APPEND CRATE_SOURCES
-        compression/bzip2.cc
-    )
-    list(APPEND CRATE_PUBLIC_HEADERS
-        ${PROJECT_SOURCE_DIR}/include/crate/compression/bzip2.hh
-    )
-endif()
-
-# Optional xz/lzma decompressor sources
-if(NEUTRINO_CRATE_WITH_XZ)
-    list(APPEND CRATE_SOURCES
-        compression/xz.cc
-    )
-    list(APPEND CRATE_PUBLIC_HEADERS
-        ${PROJECT_SOURCE_DIR}/include/crate/compression/xz.hh
-    )
-endif()
-
-# Embedded third-party sources (miniz 3.x has split source files)
-set(CRATE_THIRDPARTY_SOURCES
-        ${miniz_SOURCE_DIR}/miniz.c
-        ${miniz_SOURCE_DIR}/miniz_tinfl.c
-        ${miniz_SOURCE_DIR}/miniz_tdef.c
-)
-
-# Embed bzip2 sources (no CMake build system available)
-if(NEUTRINO_CRATE_WITH_BZIP2)
-    list(APPEND CRATE_THIRDPARTY_SOURCES
-        ${bzip2_SOURCE_DIR}/blocksort.c
-        ${bzip2_SOURCE_DIR}/huffman.c
-        ${bzip2_SOURCE_DIR}/crctable.c
-        ${bzip2_SOURCE_DIR}/randtable.c
-        ${bzip2_SOURCE_DIR}/compress.c
-        ${bzip2_SOURCE_DIR}/decompress.c
-        ${bzip2_SOURCE_DIR}/bzlib.c
-    )
-endif()
 
 # ============================================================================
 # Library target
@@ -206,11 +155,52 @@ add_library(crate ${_lib_type}
         ${CRATE_SOURCES}
         ${CRATE_PUBLIC_HEADERS}
         ${CRATE_PRIVATE_HEADERS}
-        ${CRATE_THIRDPARTY_SOURCES}
 )
 add_library(neutrino::crate ALIAS crate)
+# CRATE_SOVERSION: see the top-level CMakeLists.txt. Static libraries ignore both.
+set_target_properties(crate PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${CRATE_SOVERSION}
+)
 
 target_compile_features(crate PUBLIC cxx_std_20)
+
+# The bundled codecs are static libraries (see the top-level CMakeLists.txt), compiled with
+# hidden visibility, their own export macros left empty, so no Crate defines a codec symbol
+# that another library or program could bind to, nor binds to theirs. A shared Crate also
+# has the linker keep every symbol of the static libraries it links out of its dynamic
+# symbol table: --exclude-libs with ELF and MinGW linkers, -load_hidden with Apple's
+# (CMake 3.24 or newer; with an older CMake, hidden visibility alone hides them). A DLL
+# exports only what is marked dllexport, which the static codecs are not.
+set(_crate_hide_with_link_feature OFF)
+if(_lib_type STREQUAL "SHARED")
+    if(NOT MSVC)
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "LINKER:--exclude-libs,ALL" CRATE_LINKER_EXCLUDE_LIBS)
+    endif()
+    if(CRATE_LINKER_EXCLUDE_LIBS)
+        target_link_options(crate PRIVATE "LINKER:--exclude-libs,ALL")
+    elseif(APPLE AND NOT CMAKE_VERSION VERSION_LESS 3.24)
+        # Read when the build is generated, from this directory.
+        set(CMAKE_LINK_LIBRARY_USING_crate_hidden "LINKER:-load_hidden,<LIBRARY>")
+        set(CMAKE_LINK_LIBRARY_USING_crate_hidden_SUPPORTED TRUE)
+        set(_crate_hide_with_link_feature ON)
+    endif()
+endif()
+
+function(crate_link_codecs)
+    foreach(_library IN LISTS ARGN)
+        set_target_properties(${_library} PROPERTIES C_VISIBILITY_PRESET hidden)
+        if(_lib_type STREQUAL "SHARED")
+            set_target_properties(${_library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+            if(_crate_hide_with_link_feature)
+                # Also where another target brings the library in without the feature.
+                set_property(TARGET crate PROPERTY LINK_LIBRARY_OVERRIDE_${_library} crate_hidden)
+            endif()
+        endif()
+        target_link_libraries(crate PRIVATE ${_library})
+    endforeach()
+endfunction()
 
 # Generate export header
 generate_export_header(crate
@@ -231,27 +221,15 @@ target_include_directories(crate
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 
-# miniz is third-party code: its headers are a system include, outside crate's warnings
-target_include_directories(crate SYSTEM PRIVATE
-        $<BUILD_INTERFACE:${miniz_SOURCE_DIR}>
-)
-
-# Miniz configuration - must match the defines in inflate.cc
-# Also disable warnings for third-party code
-set_source_files_properties(
-    ${miniz_SOURCE_DIR}/miniz.c
-    ${miniz_SOURCE_DIR}/miniz_tinfl.c
-    ${miniz_SOURCE_DIR}/miniz_tdef.c
-    PROPERTIES
-        COMPILE_DEFINITIONS "MINIZ_NO_STDIO;MINIZ_NO_TIME;MINIZ_NO_ARCHIVE_APIS;MINIZ_NO_ARCHIVE_WRITING_APIS;MINIZ_NO_ZLIB_COMPATIBLE_NAMES"
-        COMPILE_OPTIONS "-w"
-)
-
 # ============================================================================
 # Optional libarchive support
 # ============================================================================
 
 if(NEUTRINO_CRATE_WITH_LIBARCHIVE)
+    target_sources(crate PRIVATE
+        formats/libarchive_archive.cc
+        ${PROJECT_SOURCE_DIR}/include/crate/formats/libarchive_archive.hh
+    )
     target_compile_definitions(crate PUBLIC CRATE_WITH_LIBARCHIVE)
 
     target_include_directories(crate PRIVATE
@@ -259,7 +237,17 @@ if(NEUTRINO_CRATE_WITH_LIBARCHIVE)
         $<BUILD_INTERFACE:${libarchive_BINARY_DIR}>
     )
 
-    target_link_libraries(crate PRIVATE archive)
+    # archive_static, which libarchive always defines (its shared library, archive, only
+    # when a parent turned BUILD_SHARED_LIBS on), with LIBARCHIVE_STATIC in archive.h.
+    # libarchive compiles with -fvisibility=hidden and marks its API visible through
+    # __LIBARCHIVE_ENABLE_VISIBILITY, a definition of its whole directory; a header forced
+    # into each of the static library's sources undefines it (GCC and Clang).
+    set_property(SOURCE formats/libarchive_archive.cc APPEND PROPERTY COMPILE_DEFINITIONS LIBARCHIVE_STATIC)
+    if(NOT MSVC)
+        target_compile_options(archive_static PRIVATE
+            "SHELL:-include \"${PROJECT_SOURCE_DIR}/cmake/libarchive_hidden_api.h\"")
+    endif()
+    crate_link_codecs(archive_static)
 endif()
 
 # ============================================================================
@@ -267,18 +255,21 @@ endif()
 # ============================================================================
 
 if(NEUTRINO_CRATE_WITH_ZSTD)
+    target_sources(crate PRIVATE
+        compression/zstd.cc
+        ${PROJECT_SOURCE_DIR}/include/crate/compression/zstd.hh
+    )
     target_compile_definitions(crate PUBLIC CRATE_WITH_ZSTD)
 
     target_include_directories(crate PRIVATE
         $<BUILD_INTERFACE:${zstd_SOURCE_DIR}/lib>
     )
 
-    # Link to appropriate zstd target based on build mode
-    if(NEUTRINO_CRATE_BUILD_SHARED)
-        target_link_libraries(crate PRIVATE libzstd_shared)
-    else()
-        target_link_libraries(crate PRIVATE libzstd_static)
-    endif()
+    # zstd marks its API visible unless these say otherwise, and on ELF calls tracing hooks
+    # that any library or program in the process may define, unless ZSTD_TRACE is 0.
+    target_compile_definitions(libzstd_static PRIVATE
+        ZSTDLIB_VISIBLE= ZSTDERRORLIB_VISIBLE= ZDICTLIB_VISIBLE= ZSTD_TRACE=0)
+    crate_link_codecs(libzstd_static)
 endif()
 
 # ============================================================================
@@ -286,6 +277,10 @@ endif()
 # ============================================================================
 
 if(NEUTRINO_CRATE_WITH_BROTLI)
+    target_sources(crate PRIVATE
+        compression/brotli.cc
+        ${PROJECT_SOURCE_DIR}/include/crate/compression/brotli.hh
+    )
     target_compile_definitions(crate PUBLIC CRATE_WITH_BROTLI)
 
     target_include_directories(crate PRIVATE
@@ -294,7 +289,7 @@ if(NEUTRINO_CRATE_WITH_BROTLI)
 
     # Brotli provides static libraries: brotlidec, brotlienc, brotlicommon
     # We only need the decoder
-    target_link_libraries(crate PRIVATE brotlidec brotlicommon)
+    crate_link_codecs(brotlidec brotlicommon)
 endif()
 
 # ============================================================================
@@ -302,14 +297,9 @@ endif()
 # ============================================================================
 
 if(NEUTRINO_CRATE_WITH_BZIP2)
-    target_compile_definitions(crate PUBLIC CRATE_WITH_BZIP2)
-
-    target_include_directories(crate PRIVATE
-        $<BUILD_INTERFACE:${bzip2_SOURCE_DIR}>
-    )
-
-    # Disable warnings for bzip2 third-party sources
-    set_source_files_properties(
+    # bzip2 has no CMake build, so its library sources are compiled into Crate
+    # without warnings, and with hidden visibility (they are Crate's only C sources).
+    set(CRATE_BZIP2_SOURCES
         ${bzip2_SOURCE_DIR}/blocksort.c
         ${bzip2_SOURCE_DIR}/huffman.c
         ${bzip2_SOURCE_DIR}/crctable.c
@@ -317,8 +307,19 @@ if(NEUTRINO_CRATE_WITH_BZIP2)
         ${bzip2_SOURCE_DIR}/compress.c
         ${bzip2_SOURCE_DIR}/decompress.c
         ${bzip2_SOURCE_DIR}/bzlib.c
-        PROPERTIES
-            COMPILE_OPTIONS "-w"
+    )
+    target_sources(crate PRIVATE
+        compression/bzip2.cc
+        ${PROJECT_SOURCE_DIR}/include/crate/compression/bzip2.hh
+        ${CRATE_BZIP2_SOURCES}
+    )
+    set_source_files_properties(${CRATE_BZIP2_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+    set_target_properties(crate PROPERTIES C_VISIBILITY_PRESET hidden)
+
+    target_compile_definitions(crate PUBLIC CRATE_WITH_BZIP2)
+
+    target_include_directories(crate PRIVATE
+        $<BUILD_INTERFACE:${bzip2_SOURCE_DIR}>
     )
 endif()
 
@@ -327,13 +328,17 @@ endif()
 # ============================================================================
 
 if(NEUTRINO_CRATE_WITH_XZ)
+    target_sources(crate PRIVATE
+        compression/xz.cc
+        ${PROJECT_SOURCE_DIR}/include/crate/compression/xz.hh
+    )
     target_compile_definitions(crate PUBLIC CRATE_WITH_XZ)
 
     target_include_directories(crate PRIVATE
         $<BUILD_INTERFACE:${xz_SOURCE_DIR}/src/liblzma/api>
     )
 
-    target_link_libraries(crate PRIVATE liblzma)
+    crate_link_codecs(liblzma)
 endif()
 
 # ============================================================================

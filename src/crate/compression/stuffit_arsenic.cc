@@ -104,20 +104,25 @@ u8 stuffit_arsenic_decompressor::mtf_decoder::decode(size_t symbol) {
 // Bit buffer operations
 // ============================================================================
 
-void stuffit_arsenic_decompressor::refill_bit_buffer() {
-    while (bits_in_buffer_ < 24 && in_ptr_ < in_end_) {
-        bit_buffer_ = (bit_buffer_ << 8) | static_cast<u32>(*in_ptr_++);
+// Takes input bytes only until `count` bits are buffered, so the bytes
+// consumed do not depend on how the input is split.
+bool stuffit_arsenic_decompressor::fill_bits(unsigned count) {
+    while (bits_in_buffer_ < count && in_ptr_ < in_end_) {
+        bit_buffer_ = (bit_buffer_ << 8) | static_cast<u64>(*in_ptr_++);
         bits_in_buffer_ += 8;
     }
+    return bits_in_buffer_ >= count;
 }
 
 int stuffit_arsenic_decompressor::read_bit_be() {
-    if (bits_in_buffer_ == 0) {
-        refill_bit_buffer();
-        if (bits_in_buffer_ == 0) return 0;  // Use 0 if truly no more bits
+    // A bit past the end of the final input means the stream was cut; the state that
+    // asked for it reports that.
+    if (!fill_bits(1)) {
+        past_end_ = true;
+        return 0;
     }
     bits_in_buffer_--;
-    return (bit_buffer_ >> bits_in_buffer_) & 1;
+    return static_cast<int>((bit_buffer_ >> bits_in_buffer_) & 1);
 }
 
 // ============================================================================
@@ -137,9 +142,7 @@ void stuffit_arsenic_decompressor::read_next_code(i32 sym_low, i32 sym_size, i32
 
     while (range_ <= HALF) {
         range_ <<= 1;
-        int bit = read_bit_be();
-        if (bit < 0) bit = 0;  // Use 0 if no more bits
-        code_ = (code_ << 1) | bit;
+        code_ = (code_ << 1) | read_bit_be();
     }
 }
 
@@ -158,12 +161,18 @@ int stuffit_arsenic_decompressor::decode_symbol(arsenic_model& model) {
     return model.symbols[n].symbol;
 }
 
-int stuffit_arsenic_decompressor::decode_bit_string(arsenic_model& model, int bits) {
-    int result = 0;
-    for (int i = 0; i < bits; i++) {
-        if (decode_symbol(model)) result |= (1 << i);
+// Decodes `bits` binary symbols, the first into bit 0, keeping the bits decoded
+// so far when the input runs out before the final call.
+bool stuffit_arsenic_decompressor::decode_bit_string(arsenic_model& model, int bits, bool final, u32& value) {
+    while (string_bits_ < bits) {
+        if (!fill_bits(MAX_SYMBOL_BITS) && !final) return false;
+        if (decode_symbol(model)) string_value_ |= u32{1} << string_bits_;
+        ++string_bits_;
     }
-    return result;
+    value = string_value_;
+    string_value_ = 0;
+    string_bits_ = 0;
+    return true;
 }
 
 // ============================================================================
@@ -202,6 +211,7 @@ void stuffit_arsenic_decompressor::reset() {
     state_ = state::INIT_DECODER;
     bit_buffer_ = 0;
     bits_in_buffer_ = 0;
+    past_end_ = false;
 
     range_ = ONE;
     code_ = 0;
@@ -242,11 +252,19 @@ void stuffit_arsenic_decompressor::reset() {
     count_state_ = 0;
     last_byte_ = 0;
     repeat_remaining_ = 0;
+    crc_.reset();
 
-    header_char_ = 0;
+    string_value_ = 0;
+    string_bits_ = 0;
 }
 
 result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> stuffit_arsenic_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -263,54 +281,63 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
     auto bytes_written = [&]() -> size_t {
         return static_cast<size_t>(out_ptr - output.data());
     };
-
-    // Initial bit buffer fill
-    refill_bit_buffer();
+    auto need_input = [&]() -> result_t<stream_result> {
+        return stream_result::need_input(bytes_read(), bytes_written());
+    };
+    // Like The Unarchiver, the stream ends only after its CRC; needing a bit past the end
+    // of the final input anywhere before means it was cut.
+    auto truncated = [&]() -> result_t<stream_result> {
+        return crate::make_unexpected(error{error_code::InputBufferUnderflow, "StuffIt Arsenic stream ends early"});
+    };
+    // A symbol is decoded only once all the bits it may take are buffered, or at
+    // final input. The work of a state that waits for input stays in members, so the
+    // output does not depend on how the input is split.
+    auto symbol_ready = [&]() {
+        return fill_bits(MAX_SYMBOL_BITS) || input_finished;
+    };
 
     while (state_ != state::DONE) {
-        // Check if we need more input (except for states that don't need them)
-        if (state_ != state::OUTPUT_BLOCK && state_ != state::PROCESS_BLOCK) {
-            if (bits_in_buffer_ == 0 && in_ptr_ >= in_end_) {
-                if (input_finished) {
-                    state_ = state::DONE;
-                    return stream_result::done(bytes_read(), bytes_written());
-                }
-                return stream_result::need_input(bytes_read(), bytes_written());
-            }
-        }
-
         switch (state_) {
             case state::INIT_DECODER: {
                 // Initialize arithmetic decoder - read NUM_BITS bits
+                if (!fill_bits(NUM_BITS) && !input_finished) return need_input();
                 while (init_bits_read_ < NUM_BITS) {
                     int bit = read_bit_be();
                     code_ = (code_ << 1) | bit;
                     init_bits_read_++;
                 }
+                if (past_end_) return truncated();
                 state_ = state::READ_HEADER_A;
                 break;
             }
 
             case state::READ_HEADER_A: {
-                header_char_ = decode_bit_string(initial_model_, 8);
-                if (header_char_ != 'A') {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid Arsenic header (expected 'A')"});
+                u32 value = 0;
+                if (!decode_bit_string(initial_model_, 8, input_finished, value)) return need_input();
+                if (past_end_) return truncated();
+                if (value != 'A') {
+                    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt Arsenic header does not start with 'A'"});
                 }
                 state_ = state::READ_HEADER_S;
                 break;
             }
 
             case state::READ_HEADER_S: {
-                header_char_ = decode_bit_string(initial_model_, 8);
-                if (header_char_ != 's') {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid Arsenic header (expected 's')"});
+                u32 value = 0;
+                if (!decode_bit_string(initial_model_, 8, input_finished, value)) return need_input();
+                if (past_end_) return truncated();
+                if (value != 's') {
+                    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt Arsenic header does not continue with 's'"});
                 }
                 state_ = state::READ_BLOCK_BITS;
                 break;
             }
 
             case state::READ_BLOCK_BITS: {
-                block_bits_ = decode_bit_string(initial_model_, 4) + 9;
+                u32 value = 0;
+                if (!decode_bit_string(initial_model_, 4, input_finished, value)) return need_input();
+                if (past_end_) return truncated();
+                block_bits_ = static_cast<int>(value) + 9;
                 block_size_ = static_cast<size_t>(1) << block_bits_;
                 block_.resize(block_size_);
                 transform_.resize(block_size_);
@@ -319,7 +346,9 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
             }
 
             case state::READ_END_FLAG: {
+                if (!symbol_ready()) return need_input();
                 end_of_blocks_ = decode_symbol(initial_model_) != 0;
+                if (past_end_) return truncated();
                 if (end_of_blocks_) {
                     state_ = state::READ_CRC;
                 } else {
@@ -329,9 +358,13 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
             }
 
             case state::READ_BLOCK_HEADER: {
+                // The randomization flag, then the transform index, from one model.
+                u32 value = 0;
+                if (!decode_bit_string(initial_model_, block_bits_ + 1, input_finished, value)) return need_input();
+                if (past_end_) return truncated();
                 mtf_.reset();
-                randomized_ = decode_symbol(initial_model_) != 0;
-                transform_index_ = static_cast<size_t>(decode_bit_string(initial_model_, block_bits_));
+                randomized_ = (value & 1) != 0;
+                transform_index_ = static_cast<size_t>(value >> 1);
                 num_bytes_ = 0;
                 selector_value_ = -1;
                 in_zero_run_ = false;
@@ -340,65 +373,66 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
             }
 
             case state::READ_BLOCK_DATA: {
-                while (num_bytes_ < block_size_) {
-                    // Handle pending zero run
-                    if (in_zero_run_ && zero_count_ > 0) {
-                        u8 val = mtf_.decode(0);
-                        while (zero_count_ > 0 && num_bytes_ < block_size_) {
-                            block_[num_bytes_++] = val;
-                            zero_count_--;
-                        }
-                        if (zero_count_ > 0) continue;
-                        in_zero_run_ = false;
-                    }
-
-                    // Get selector if we don't have one
+                // A pending selector is one decoded before the input ran out or
+                // one that ended a run of zeros. A block ends only with selector 10,
+                // also when its bytes fill it.
+                for (;;) {
                     if (selector_value_ < 0) {
+                        if (!symbol_ready()) return need_input();
                         selector_value_ = decode_symbol(selector_model_);
+                        if (past_end_) return truncated();
                     }
 
-                    int sel = selector_value_;
-
-                    if (sel == 0 || sel == 1) {
-                        // Zero counting mode
+                    const int sel = selector_value_;
+                    if (sel < 2) {
+                        // Selectors 0 and 1 are the digits of a run of the first MTF entry.
                         if (!in_zero_run_) {
                             zero_state_ = 1;
                             zero_count_ = 0;
                             in_zero_run_ = true;
                         }
-
-                        while (sel < 2) {
-                            if (sel == 0) zero_count_ += zero_state_;
-                            else if (sel == 1) zero_count_ += 2 * zero_state_;
-                            zero_state_ *= 2;
-                            sel = decode_symbol(selector_model_);
+                        zero_count_ += static_cast<size_t>(sel + 1) * zero_state_;
+                        // The Unarchiver rejects a run longer than the room left in the block.
+                        if (zero_count_ > block_size_ - num_bytes_) {
+                            return crate::make_unexpected(error{error_code::CorruptData,
+                                                                "StuffIt Arsenic run overflows its block"});
                         }
-                        selector_value_ = sel;
-                        // Continue to process zero_count_
+                        zero_state_ *= 2;
+                        selector_value_ = -1;
                         continue;
                     }
 
-                    // Handle non-zero symbols
+                    if (in_zero_run_) {
+                        const u8 val = mtf_.decode(0);
+                        std::fill_n(block_.begin() + static_cast<std::ptrdiff_t>(num_bytes_), zero_count_, val);
+                        num_bytes_ += zero_count_;
+                        zero_count_ = 0;
+                        in_zero_run_ = false;
+                    }
+
                     if (sel == 10) {
                         // End of block
                         selector_value_ = -1;
                         break;
                     }
 
-                    size_t symbol;
-                    if (sel == 2) {
-                        symbol = 1;
-                    } else {
+                    size_t symbol = 1;
+                    if (sel > 2) {
+                        if (!symbol_ready()) return need_input();
                         symbol = static_cast<size_t>(decode_symbol(mtf_models_[static_cast<size_t>(sel - 3)]));
+                        if (past_end_) return truncated();
                     }
 
-                    if (num_bytes_ >= block_size_) break;
+                    if (num_bytes_ >= block_size_) {
+                        return crate::make_unexpected(error{error_code::CorruptData,
+                                                            "StuffIt Arsenic block overflows"});
+                    }
                     block_[num_bytes_++] = mtf_.decode(symbol);
                     selector_value_ = -1;  // Need new selector
                 }
 
-                if (transform_index_ >= num_bytes_ && num_bytes_ > 0) {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid transform index"});
+                if (transform_index_ >= num_bytes_) {
+                    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt Arsenic transform index is out of range"});
                 }
 
                 // Reset models for next block
@@ -426,8 +460,15 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
             }
 
             case state::OUTPUT_BLOCK: {
+                const byte* const block_output = out_ptr;
+                auto add_to_crc = [&] {
+                    crc_.update(byte_span(block_output, static_cast<size_t>(out_ptr - block_output)));
+                };
                 while (static_cast<size_t>(byte_count_) < num_bytes_ || repeat_remaining_ > 0) {
-                    if (out_ptr >= out_end) {
+                    // A repeat count takes no space, so output that fills the space given
+                    // still reaches the end of the stream and its CRC.
+                    if (out_ptr >= out_end && (repeat_remaining_ > 0 || count_state_ != 4)) {
+                        add_to_crc();
                         return stream_result::need_output(bytes_read(), bytes_written());
                     }
 
@@ -467,14 +508,19 @@ result_t<stream_result> stuffit_arsenic_decompressor::decompress_some(
                     }
                 }
 
-                // Check for end of blocks
+                add_to_crc();
                 state_ = state::READ_END_FLAG;
                 break;
             }
 
             case state::READ_CRC: {
-                // Read and discard 32-bit CRC
-                decode_bit_string(initial_model_, 32);
+                // The CRC-32 of all the output, which The Unarchiver checks too.
+                u32 crc = 0;
+                if (!decode_bit_string(initial_model_, 32, input_finished, crc)) return need_input();
+                if (past_end_) return truncated();
+                if (crc != crc_.finalize()) {
+                    return crate::make_unexpected(error{error_code::InvalidChecksum, "StuffIt Arsenic CRC mismatch"});
+                }
                 state_ = state::DONE;
                 break;
             }

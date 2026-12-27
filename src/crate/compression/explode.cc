@@ -3,6 +3,7 @@
 // Original: https://codeberg.org/implode-compression-impls/pklib
 
 #include <crate/compression/explode.hh>
+#include <crate/core/decode_cursor.hh>
 #include <array>
 #include <cstring>
 
@@ -12,8 +13,18 @@ namespace crate {
         constexpr int CMP_BINARY = 0;
         constexpr int CMP_ASCII = 1;
 
-        // Buffer sizes
-        constexpr size_t OUT_BUFF_SIZE = 0x2204;
+        // A match reaches at most 4 KiB back.
+        constexpr size_t HISTORY_SIZE = 0x1000;
+        // The history and the output after it. Output shifts down by the history size
+        // as soon as the buffer fills, one byte at a time, so it needs no room for a
+        // whole match (pklib's buffer has 0x204 more bytes for that).
+        constexpr size_t OUT_BUFF_SIZE = 2 * HISTORY_SIZE;
+
+        // pklib numbers decoded values 0x000-0x0FF for literals and 0x100-0x304 for
+        // matches of value - LENGTH_BIAS bytes (2 to 518); 0x305 ends the stream.
+        constexpr unsigned FIRST_LENGTH_VALUE = 0x100;
+        constexpr unsigned END_OF_STREAM = 0x305;
+        constexpr unsigned LENGTH_BIAS = 0xFE;
 
         // Lookup table sizes
         constexpr size_t DIST_SIZES = 0x40;
@@ -144,7 +155,6 @@ namespace crate {
         // Compression parameters
         int ctype_ = 0; // CMP_BINARY or CMP_ASCII
         unsigned int dsize_bits_ = 0; // Dictionary size bits (4, 5, or 6)
-        u32 dsize_mask_ = 0; // Dictionary size mask
 
         // Decode tables (built at runtime)
         std::array <u8, 0x100> DistPosCodes{};
@@ -168,20 +178,23 @@ namespace crate {
         size_t match_remaining_ = 0;
         size_t match_src_pos_ = 0;
 
-        size_t total_output_ = 0;
-        size_t last_progress_report_ = 0;
-        static constexpr size_t PROGRESS_INTERVAL = 4096; // Report every 4KB
+        // The output size a caller set, if any, and the output since the stream started.
+        bool size_set_ = false;
+        size_t expected_size_ = 0;
+        size_t produced_ = 0;
+
+        [[nodiscard]] bool size_reached() const { return size_set_ && produced_ >= expected_size_; }
 
         void reset_state() {
             state_ = state::READ_HEADER;
+            produced_ = 0;
             header_.fill(0);
             header_pos_ = 0;
             bit_buff_ = 0;
             extra_bits_ = 0;
             ctype_ = 0;
             dsize_bits_ = 0;
-            dsize_mask_ = 0;
-            out_pos = 0x1000; // Start in middle of buffer
+            out_pos = HISTORY_SIZE; // Output starts after an empty history
             out_buff.fill(0);
             length_code_ = 0;
             ascii_value_ = 0;
@@ -189,8 +202,6 @@ namespace crate {
             pending_literal_ = 0;
             match_remaining_ = 0;
             match_src_pos_ = 0;
-            total_output_ = 0;
-            last_progress_report_ = 0;
         }
 
         // Generate decode tables from code/bits arrays
@@ -293,22 +304,23 @@ namespace crate {
             return true;
         }
 
-        void write_output(byte value, byte*& out_ptr,
-                          const std::function <void(size_t, size_t)>& progress_cb) {
+        // Starts the match a decoded length value encodes, or ends the stream.
+        state start_match(unsigned int value) {
+            if (value >= END_OF_STREAM) return state::DONE;
+            match_remaining_ = value - LENGTH_BIAS;
+            return state::READ_DISTANCE;
+        }
+
+        void write_output(byte value, byte*& out_ptr) {
             out_buff[out_pos++] = value;
             *out_ptr++ = value;
-            total_output_++;
+            ++produced_;
 
-            if (progress_cb && (total_output_ - last_progress_report_) >= PROGRESS_INTERVAL) {
-                progress_cb(total_output_, 0);
-                last_progress_report_ = total_output_;
-            }
-
-            if (out_pos >= 0x2000) {
-                std::memmove(out_buff.data(), out_buff.data() + 0x1000, out_pos - 0x1000);
-                out_pos -= 0x1000;
-                if (match_remaining_ > 0 && match_src_pos_ >= 0x1000) {
-                    match_src_pos_ -= 0x1000;
+            if (out_pos >= OUT_BUFF_SIZE) {
+                std::memmove(out_buff.data(), out_buff.data() + HISTORY_SIZE, out_pos - HISTORY_SIZE);
+                out_pos -= HISTORY_SIZE;
+                if (match_remaining_ > 0 && match_src_pos_ >= HISTORY_SIZE) {
+                    match_src_pos_ -= HISTORY_SIZE;
                 }
             }
         }
@@ -316,28 +328,23 @@ namespace crate {
         result_t <stream_result> decompress(
             byte_span input,
             mutable_byte_span output,
-            bool input_finished,
-            const std::function <void(size_t, size_t)>& progress_cb
+            bool input_finished
         ) {
-            const byte* in_ptr = input.data();
-            const byte* in_end = input.data() + input.size();
-            byte* out_ptr = output.data();
-            byte* out_end = output.data() + output.size();
+            detail::decode_cursor io(input, output);
+            // A size of 0, or one reached by an earlier call, ends the stream here.
+            if (size_reached()) state_ = state::DONE;
 
             while (state_ != state::DONE) {
                 switch (state_) {
                     case state::READ_HEADER:
-                        while (header_pos_ < header_.size()) {
-                            if (in_ptr >= in_end) {
-                                if (input_finished) {
-                                    return crate::make_unexpected(error{
-                                        error_code::InputBufferUnderflow,
-                                        "PKWARE: input too short"
-                                    });
-                                }
-                                goto need_input;
+                        if (!io.fill(header_, header_pos_)) {
+                            if (input_finished) {
+                                return crate::make_unexpected(error{
+                                    error_code::InputBufferUnderflow,
+                                    "PKWARE: input too short"
+                                });
                             }
-                            header_[header_pos_++] = static_cast <u8>(*in_ptr++);
+                            goto need_input;
                         }
 
                         ctype_ = header_[0];
@@ -359,15 +366,14 @@ namespace crate {
                             });
                         }
 
-                        dsize_mask_ = 0xFFFFu >> (16 - dsize_bits_);
                         init_tables();
-                        out_pos = 0x1000;
+                        out_pos = HISTORY_SIZE;
                         state_ = state::READ_TOKEN_FLAG;
                         break;
 
                     case state::READ_TOKEN_FLAG: {
                         bool is_length = (bit_buff_ & 1u) != 0;
-                        if (!try_waste_bits(1, in_ptr, in_end)) {
+                        if (!try_waste_bits(1, io.in, io.in_end)) {
                             goto need_input;
                         }
                         if (is_length) {
@@ -382,17 +388,11 @@ namespace crate {
 
                     case state::READ_LENGTH_CODE:
                         length_code_ = LengthCodes[bit_buff_ & 0xFF];
-                        if (!try_waste_bits(LenBits[length_code_], in_ptr, in_end)) {
+                        if (!try_waste_bits(LenBits[length_code_], io.in, io.in_end)) {
                             goto need_input;
                         }
                         if (ExLenBits[length_code_] == 0) {
-                            unsigned int literal = LenBase[length_code_] + 0x100;
-                            if (literal >= 0x305) {
-                                state_ = state::DONE;
-                                break;
-                            }
-                            match_remaining_ = literal - 0xFE;
-                            state_ = state::READ_DISTANCE;
+                            state_ = start_match(FIRST_LENGTH_VALUE + LenBase[length_code_]);
                         } else {
                             state_ = state::READ_LENGTH_EXTRA;
                         }
@@ -401,22 +401,23 @@ namespace crate {
                     case state::READ_LENGTH_EXTRA: {
                         unsigned int extra_len_bits = ExLenBits[length_code_];
                         unsigned int extra_length = bit_buff_ & ((1u << extra_len_bits) - 1);
-                        if (!try_waste_bits(extra_len_bits, in_ptr, in_end)) {
+                        const unsigned int value = FIRST_LENGTH_VALUE + LenBase[length_code_] + extra_length;
+                        if (!try_waste_bits(extra_len_bits, io.in, io.in_end)) {
+                            // The bit reader keeps a byte ahead of the code it decodes; after
+                            // the end code there is none to load. pklib ends the stream there.
+                            if (input_finished && value == END_OF_STREAM) {
+                                state_ = state::DONE;
+                                break;
+                            }
                             goto need_input;
                         }
-                        unsigned int literal = LenBase[length_code_] + extra_length + 0x100;
-                        if (literal >= 0x305) {
-                            state_ = state::DONE;
-                            break;
-                        }
-                        match_remaining_ = literal - 0xFE;
-                        state_ = state::READ_DISTANCE;
+                        state_ = start_match(value);
                         break;
                     }
 
                     case state::READ_LITERAL_BINARY:
                         pending_literal_ = static_cast <u8>(bit_buff_ & 0xFF);
-                        if (!try_waste_bits(8, in_ptr, in_end)) {
+                        if (!try_waste_bits(8, io.in, io.in_end)) {
                             goto need_input;
                         }
                         state_ = state::WRITE_LITERAL;
@@ -435,7 +436,7 @@ namespace crate {
                                 state_ = state::READ_LITERAL_ASCII_FINAL;
                             }
                         } else {
-                            if (!try_waste_bits(8, in_ptr, in_end)) {
+                            if (!try_waste_bits(8, io.in, io.in_end)) {
                                 goto need_input;
                             }
                             ascii_value_ = offs2EB4[bit_buff_ & 0xFF];
@@ -444,7 +445,7 @@ namespace crate {
                         break;
 
                     case state::READ_LITERAL_ASCII_4:
-                        if (!try_waste_bits(4, in_ptr, in_end)) {
+                        if (!try_waste_bits(4, io.in, io.in_end)) {
                             goto need_input;
                         }
                         ascii_value_ = offs2D34[bit_buff_ & 0xFF];
@@ -452,7 +453,7 @@ namespace crate {
                         break;
 
                     case state::READ_LITERAL_ASCII_6:
-                        if (!try_waste_bits(6, in_ptr, in_end)) {
+                        if (!try_waste_bits(6, io.in, io.in_end)) {
                             goto need_input;
                         }
                         ascii_value_ = offs2E34[bit_buff_ & 0x7F];
@@ -460,7 +461,7 @@ namespace crate {
                         break;
 
                     case state::READ_LITERAL_ASCII_FINAL:
-                        if (!try_waste_bits(ChBitsAscWork[ascii_value_], in_ptr, in_end)) {
+                        if (!try_waste_bits(ChBitsAscWork[ascii_value_], io.in, io.in_end)) {
                             goto need_input;
                         }
                         pending_literal_ = static_cast <u8>(ascii_value_);
@@ -469,7 +470,7 @@ namespace crate {
 
                     case state::READ_DISTANCE: {
                         dist_pos_code_ = DistPosCodes[bit_buff_ & 0xFF];
-                        if (!try_waste_bits(DistBits[dist_pos_code_], in_ptr, in_end)) {
+                        if (!try_waste_bits(DistBits[dist_pos_code_], io.in, io.in_end)) {
                             goto need_input;
                         }
                         state_ = state::READ_DISTANCE_EXTRA;
@@ -480,7 +481,7 @@ namespace crate {
                         unsigned int extra_bits = (match_remaining_ == 2) ? 2u : dsize_bits_;
                         unsigned int distance = (dist_pos_code_ << extra_bits)
                             | (bit_buff_ & ((1u << extra_bits) - 1));
-                        if (!try_waste_bits(extra_bits, in_ptr, in_end)) {
+                        if (!try_waste_bits(extra_bits, io.in, io.in_end)) {
                             goto need_input;
                         }
 
@@ -490,23 +491,24 @@ namespace crate {
                     }
 
                     case state::WRITE_LITERAL:
-                        if (out_ptr >= out_end) {
+                        if (io.out >= io.out_end) {
                             goto need_output;
                         }
-                        write_output(static_cast <byte>(pending_literal_), out_ptr, progress_cb);
-                        state_ = state::READ_TOKEN_FLAG;
+                        write_output(static_cast <byte>(pending_literal_), io.out);
+                        state_ = size_reached() ? state::DONE : state::READ_TOKEN_FLAG;
                         break;
 
                     case state::COPY_MATCH:
-                        while (match_remaining_ > 0) {
-                            if (out_ptr >= out_end) {
+                        // The expected size ends the stream, inside a match too.
+                        while (match_remaining_ > 0 && !size_reached()) {
+                            if (io.out >= io.out_end) {
                                 goto need_output;
                             }
                             byte value = out_buff[match_src_pos_++];
-                            write_output(value, out_ptr, progress_cb);
+                            write_output(value, io.out);
                             match_remaining_--;
                         }
-                        state_ = state::READ_TOKEN_FLAG;
+                        state_ = size_reached() ? state::DONE : state::READ_TOKEN_FLAG;
                         break;
 
                     case state::DONE:
@@ -514,35 +516,22 @@ namespace crate {
                 }
             }
 
-            if (progress_cb) {
-                progress_cb(total_output_, 0);
+            // An end code before the expected size ends a short stream.
+            if (size_set_ && produced_ < expected_size_) {
+                return crate::make_unexpected(detail::unexpected_end("Explode"));
             }
-            return stream_result::done(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            return io.done();
 
         need_output:
-            return stream_result::need_output(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            return io.need_output();
 
         need_input:
+            // Only the end code ends a stream: input that stops before it is cut short, as
+            // pklib's explode() (CMP_ABORT) and zlib's blast find.
             if (input_finished) {
-                state_ = state::DONE;
-                if (progress_cb) {
-                    progress_cb(total_output_, 0);
-                }
-                return stream_result::done(
-                    static_cast <size_t>(in_ptr - input.data()),
-                    static_cast <size_t>(out_ptr - output.data())
-                );
+                return crate::make_unexpected(detail::unexpected_end("Explode"));
             }
-            return stream_result::need_input(
-                static_cast <size_t>(in_ptr - input.data()),
-                static_cast <size_t>(out_ptr - output.data())
-            );
+            return io.need_input();
         }
     };
 
@@ -558,17 +547,23 @@ namespace crate {
         mutable_byte_span output,
         bool input_finished
     ) {
-        return pimpl_->decompress(
-            input,
-            output,
-            input_finished,
-            [this](size_t written, size_t total) {
-                report_progress(written, total);
-            }
-        );
+        return noted(pimpl_->decompress(input, output, input_finished),
+                     pimpl_->size_set_ ? pimpl_->expected_size_ : 0);
     }
 
     void explode_decompressor::reset() {
         pimpl_->reset_state();
+    }
+
+    void explode_decompressor::set_expected_output_size(size_t size) {
+        pimpl_->size_set_ = true;
+        pimpl_->expected_size_ = size;
+        pimpl_->produced_ = 0;
+    }
+
+    void explode_decompressor::clear_expected_output_size() {
+        pimpl_->size_set_ = false;
+        pimpl_->expected_size_ = 0;
+        pimpl_->produced_ = 0;
     }
 } // namespace crate

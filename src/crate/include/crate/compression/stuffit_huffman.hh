@@ -23,6 +23,9 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     // Huffman tree node
     struct tree_node {
         bool is_leaf = false;
@@ -46,7 +49,9 @@ private:
     // Bit buffer (MSB-first for StuffIt Huffman)
     msb_reader reader_;
 
-    // Tree
+    // Tree. A byte alphabet needs at most 256 leaves and 255 internal nodes, and
+    // larger trees are rejected.
+    static constexpr size_t MAX_TREE_NODES = 511;
     std::vector<tree_node> tree_;
 
     // Tree building state

@@ -4,6 +4,7 @@
 #include <crate/core/system.hh>
 #include <istream>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace crate {
@@ -14,7 +15,8 @@ public:
     // Construct with source stream and decompressor
     // @param source: Input stream containing compressed data
     // @param decompressor: Decompressor instance
-    // @param input_buffer_size: Size of internal compressed data buffer
+    // @param input_buffer_size: Size of internal compressed data buffer; a smaller one
+    //        grows, up to 64 KiB, when the decoder needs more unread input than it holds
     // @param output_buffer_size: Size of internal decompressed data buffer
     // @param expected_output_size: Required for bounded decompressors (0 = unknown)
     decompressing_streambuf(
@@ -31,13 +33,14 @@ public:
     decompressing_streambuf(const decompressing_streambuf&) = delete;
     decompressing_streambuf& operator=(const decompressing_streambuf&) = delete;
 
-    // Movable
+    // Movable. A moved-from buffer is at its end and has no error.
     decompressing_streambuf(decompressing_streambuf&&) noexcept;
     decompressing_streambuf& operator=(decompressing_streambuf&&) noexcept;
 
     // Check if an error occurred during decompression
-    [[nodiscard]] bool has_error() const { return has_error_; }
-    [[nodiscard]] const error& last_error() const { return *last_error_; }
+    [[nodiscard]] bool has_error() const { return last_error_.has_value(); }
+    // The error, or one with error_code::Success when there is none.
+    [[nodiscard]] const error& last_error() const;
 
 protected:
     // Called when input buffer is exhausted
@@ -45,23 +48,23 @@ protected:
 
 private:
     // Read more compressed data from source into input buffer
-    bool fill_input_buffer();
+    void fill_input_buffer();
 
     // Decompress data into output buffer
     bool decompress_to_output();
 
+    // Leaves a moved-from buffer empty, at its end.
+    void clear_after_move() noexcept;
+
     std::istream* source_;
     std::unique_ptr<decompressor> decompressor_;
 
-    byte_vector input_buffer_;
+    detail::input_window input_;
     byte_vector output_buffer_;
 
-    size_t input_pos_ = 0;      // Current position in input buffer
-    size_t input_size_ = 0;     // Valid bytes in input buffer
-
+    bool refill_ = true;
     bool source_exhausted_ = false;
     bool decompression_finished_ = false;
-    bool has_error_ = false;
     std::optional<error> last_error_;
 };
 
@@ -83,12 +86,14 @@ public:
     idecompressing_stream(const idecompressing_stream&) = delete;
     idecompressing_stream& operator=(const idecompressing_stream&) = delete;
 
-    // Movable
+    // Movable. A moved-from stream has no buffer: it reads nothing (badbit) and has no
+    // error.
     idecompressing_stream(idecompressing_stream&&) noexcept;
     idecompressing_stream& operator=(idecompressing_stream&&) noexcept;
 
     // Check if a decompression error occurred
     [[nodiscard]] bool has_decompression_error() const;
+    // The error, or one with error_code::Success when there is none.
     [[nodiscard]] const error& decompression_error() const;
 
 private:

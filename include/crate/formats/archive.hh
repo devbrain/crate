@@ -9,7 +9,37 @@
 #include <concepts>
 
 namespace crate {
-    // File entry information
+    // File entry information.
+    //
+    // name is a relative path with '/' separators, confined to the extraction directory.
+    // datetime is a DOS stamp; formats that store a Unix time are converted to the local
+    // time zone. Times before 1980 list as 1980-01-01 00:00:00 and times after 2107 as
+    // 2107-12-31 23:59:58. A field a reader does not fill keeps its default: a zero stamp,
+    // no attributes, false.
+    //
+    // What each reader fills besides name and uncompressed_size:
+    //
+    //   reader      compressed_size  datetime         attribs               is_directory  is_encrypted  name_is_utf8
+    //   ACE         yes              DOS stamp        yes                   yes           yes           -
+    //   ARC         yes              DOS stamp        -                     no entries    -             -
+    //   ARJ         yes              DOS or Unix      DOS and Windows hosts yes           yes           -
+    //   CAB         - (per folder)   DOS stamp        yes                   no entries    -             yes
+    //   CHM         -                -                -                     not listed    -             -
+    //   floppy      = size           DOS stamp        yes                   not listed    -             -
+    //   HA          yes              Unix             -                     not listed    -             -
+    //   HYP         yes              DOS stamp        yes                   no entries    -             -
+    //   LHA         yes              DOS or Unix      not Amiga hosts [1]   not listed    -             -
+    //   libarchive  = size           Unix             -                     yes           yes           -
+    //   RAR         yes              DOS; RAR5 Unix   RAR 4, DOS hosts      yes           yes           -
+    //   StuffIt     yes              Mac stamp        -                     yes           yes           -
+    //   ZIP         yes              DOS stamp        DOS and NTFS hosts    yes           yes           yes
+    //   ZOO         yes              DOS stamp        -                     no entries    -             -
+    //
+    // "not listed": the format stores directory members, the reader leaves them out and
+    // their paths show only in the members they hold. "no entries": directories appear
+    // only in member paths. attribs sets readonly, hidden, system and archive; exec is not
+    // set by any reader. [1] From the MS-DOS attribute extension, else the header byte,
+    // which levels 2 and 3 reserve (writers store 0x20 there).
     struct CRATE_EXPORT file_entry {
         std::string name;
         u64 uncompressed_size = 0;
@@ -49,7 +79,11 @@ namespace crate {
             // Extract a file to an output stream (default implementation uses extract to memory)
             [[nodiscard]] virtual result_t <size_t> extract_to(const file_entry& entry, output_stream& dest);
 
-            // Extract a file to disk (default implementation using extract to memory)
+            // Extract a file to disk (default implementation using extract_to). The file, and
+            // the directories above it, are created at the first bytes or when the member is
+            // complete: a member that fails before producing bytes leaves no file, and an
+            // existing file as it was. dest is the caller's path: symbolic links in it, at it
+            // or above it are followed.
             virtual void_result_t extract(const file_entry& entry,
                                           const std::filesystem::path& dest);
 
@@ -59,7 +93,15 @@ namespace crate {
             [[nodiscard]] virtual result_t<std::unique_ptr<std::istream>>
             extract_stream(const file_entry& entry);
 
-            // Extract all files (default implementation)
+            // Extract all files (default implementation). Each member goes to dest_dir joined
+            // with its sanitized name; a file whose name has no safe component fails with
+            // InvalidHeader, and such a directory stands for dest_dir. dest_dir is the
+            // caller's and is followed if it is a symbolic link, but nothing below it is,
+            // since the archive chose those names: a link at a member's name, or a file
+            // there with other hard links, is replaced by the member's file (or directory),
+            // and a link standing for a directory on the way to a member fails with
+            // WriteError naming it. Members are written through extract_to, not through
+            // extract(entry, dest).
             virtual void_result_t extract_all(const std::filesystem::path& dest_dir);
 
             // Callback for file-level progress reporting (file N of M)
@@ -76,11 +118,11 @@ namespace crate {
             byte_progress_callback_t byte_progress_cb_;
     };
 
-    /// Concept for types that can be used as archives
+    /// Concept for types that can be used as archives. Every reader models it.
     /// Requires:
-    /// - Static open(ByteSpan) method returning Result<unique_ptr<T>>
-    /// - files() method returning const vector<FileEntry>&
-    /// - extract(FileEntry) method returning Result<ByteVector>
+    /// - static open(byte_span) and open(std::istream&) returning result_t<unique_ptr<T>>
+    /// - files() returning const vector<file_entry>&
+    /// - extract(file_entry) returning result_t<byte_vector>
     template<typename T>
     concept ArchiveLike = requires(T& archive, const T& const_archive, byte_span data,
                                    std::istream& stream, const file_entry& entry)

@@ -20,15 +20,19 @@ public:
 
     // Returns threshold value for decoding (before range narrowing)
     // Returns false if not enough input data
-    // If end_of_stream is true, pads with zeros instead of failing
+    // At end of stream, missing bytes read as zero up to MAX_PADDING
     bool try_threshold_val(const byte*& ptr, const byte* end, u16 total, u16& out, bool end_of_stream = false);
 
     // Update range after decoding a symbol
-    // Returns false if not enough input for renormalization
-    // If end_of_stream is true, pads with zeros instead of failing
+    // Returns false if not enough input for renormalization, or at end of
+    // stream once MAX_PADDING zero bytes are used
     bool try_decode_update(const byte*& ptr, const byte* end, u16 cum_low, u16 cum_high, u16 total, bool end_of_stream = false);
 
 private:
+    // The decoder reads 16 bits ahead and the encoder's flush settles the last
+    // interval in 2, so a valid stream reads at most 14 bits past its end.
+    static constexpr u8 MAX_PADDING = 2;
+
     bool read_bit(const byte*& ptr, const byte* end, u16& out, bool end_of_stream);
     bool renormalize(const byte*& ptr, const byte* end, bool end_of_stream);
 
@@ -37,6 +41,7 @@ private:
     u16 code_ = 0;
     u8 byte_buffer_ = 0;
     u8 bits_remaining_ = 0;
+    u8 padding_ = 0;
     bool bootstrapped_ = false;
 };
 
@@ -45,9 +50,6 @@ private:
 // =============================================================================
 class CRATE_EXPORT ha_binary_tree_table {
 public:
-    ha_binary_tree_table() = default;
-    ha_binary_tree_table(size_t leaf_count, u16 initial_value);
-
     void init(size_t leaf_count, u16 initial_value);
 
     [[nodiscard]] u16 root_sum() const { return storage_[1]; }
@@ -102,8 +104,13 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     void init_state();
-    bool decode_symbol(const byte*& ptr, const byte* end, bool final);
+    // False when the symbol needs more input.
+    result_t<bool> decode_symbol(const byte*& ptr, const byte* end, bool final);
+    bool decode_uniform(const byte*& ptr, const byte* end, u16 range, bool final, u16& value);
 
     // State machine states
     enum class state : u8 {
@@ -168,11 +175,9 @@ private:
 
     // Temporary values during decode
     u16 threshold_ = 0;
-    u16 main_total_ = 0;
     u16 nav_lt_ = 0;
     u16 nav_freq_ = 0;
     size_t code_value_ = 0;
-    u16 raw_length_ = 0;
 };
 
 // =============================================================================
@@ -207,6 +212,9 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     void init_state();
     void build_hash_table();
 

@@ -9,13 +9,12 @@
 namespace crate {
     // Maximum code length for Huffman codes
     constexpr unsigned MAX_CODE_LENGTH = 16;
-    constexpr unsigned HUFFMAN_TABLE_BITS = 10; // Fast lookup table size
+    constexpr unsigned HUFFMAN_TABLE_BITS = 10; // Bits of the lookup table's index; longer codes overflow
 
     // Huffman decode table entry
     struct CRATE_EXPORT huffman_entry {
         u16 symbol = 0; // Decoded symbol
-        u8 length = 0; // Code length
-        u8 flags = 0; // 0 = normal, 1 = needs subtable lookup
+        u8 length = 0; // Code length; 0 sends the lookup to the overflow codes
     };
 
     // Generic Huffman decoder
@@ -42,12 +41,12 @@ namespace crate {
                 if (lengths.size() > MaxSymbols) {
                     return crate::make_unexpected(error{
                         error_code::InvalidHuffmanTable,
-                        "Too many symbols"
+                        "Huffman table has too many symbols"
                     });
                 }
 
                 // Reset state
-                std::fill(table_.begin(), table_.end(), huffman_entry{0, 0, 0});
+                std::fill(table_.begin(), table_.end(), huffman_entry{});
                 overflow_count_ = 0;
                 max_length_ = 0;
 
@@ -57,7 +56,7 @@ namespace crate {
                     if (len > MAX_CODE_LENGTH) {
                         return crate::make_unexpected(error{
                             error_code::InvalidHuffmanTable,
-                            "Code length too large"
+                            "Huffman code is longer than 16 bits"
                         });
                     }
                     if (len > 0) count[len]++;
@@ -101,7 +100,7 @@ namespace crate {
                             u32 idx = c << (TableBits - len);
                             for (u32 i = 0; i < fill && (idx + i) < TABLE_SIZE; i++) {
                                 table_[idx + i] = huffman_entry{
-                                    static_cast <u16>(sym), len, 0
+                                    static_cast <u16>(sym), len
                                 };
                             }
                         } else {
@@ -112,7 +111,7 @@ namespace crate {
                                 u32 ti = idx | (i << len);
                                 if (ti < TABLE_SIZE) {
                                     table_[ti] = huffman_entry{
-                                        static_cast <u16>(sym), len, 0
+                                        static_cast <u16>(sym), len
                                     };
                                 }
                             }
@@ -144,7 +143,9 @@ namespace crate {
         private:
             template<bool Msb, class Reader>
             result_t<bool> try_decode(Reader& reader, u16& out) {
-                if (!max_length_) return crate::make_unexpected(error{error_code::InvalidHuffmanTable});
+                if (!max_length_) {
+                    return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Huffman table holds no codes"});
+                }
                 const auto width = std::min<unsigned>(max_length_, TableBits);
                 unsigned available = width;
                 u32 bits = 0;
@@ -180,7 +181,7 @@ namespace crate {
                     }
                 }
                 if (incomplete) return false;
-                return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Failed to decode symbol"});
+                return crate::make_unexpected(error{error_code::InvalidHuffmanTable, "Huffman code matches no symbol"});
             }
 
             static constexpr u32 reverse_bits(u32 v, unsigned n) {
@@ -206,8 +207,6 @@ namespace crate {
     };
 
     // Specialized decoders for common cases
-    using literal_decoder = huffman_decoder <288>; // Deflate literal/length
-    using distance_decoder = huffman_decoder <32>; // Deflate distance
     using lzx_main_decoder = huffman_decoder <720>; // LZX main tree
     using lzx_length_decoder = huffman_decoder <249>; // LZX length tree
     using lzx_aligned_decoder = huffman_decoder <8>; // LZX aligned offset

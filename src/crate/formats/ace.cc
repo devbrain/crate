@@ -1,8 +1,13 @@
 #include <crate/formats/ace.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/core/dos_attributes.hh>
+#include <crate/core/path.hh>
+#include <crate/formats/member_table.hh>
+#include <algorithm>
 #include <cstring>
 #include <bstream/span_reader.hh>
 #include <crate/core/crc.hh>
+#include <crate/core/growing_output.hh>
 #include <crate/compression/ace_lz.hh>
 
 namespace crate {
@@ -11,7 +16,8 @@ namespace crate {
         constexpr u8 SIGNATURE[7] = {'*', '*', 'A', 'C', 'E', '*', '*'};
         constexpr size_t SIG_OFFSET = 7; // Signature is at offset 7 in main header
 
-        enum header_type : u8 { MAIN_HEADER = 0, FILE_HEADER = 1, RECOVERY_RECORD = 2 };
+        // Block types. Recovery records (2, 4 and 5) and unknown types are skipped.
+        enum header_type : u8 { MAIN_HEADER = 0, FILE_HEADER = 1, FILE_HEADER_64 = 3 };
 
         enum compression : u8 {
             STORED = 0,
@@ -21,43 +27,28 @@ namespace crate {
 
         // Header flags (common)
         constexpr u16 FLAG_ADDSIZE = 0x0001; // ADDSIZE field present
-        constexpr u16 FLAG_COMMENT = 0x0002; // Comment present (main) / passwd (file)
+        constexpr u16 FLAG_COMMENT = 0x0002; // Comment present
 
         // Main header flags
         constexpr u16 FLAG_AV_STRING = 0x1000; // AV string present
         constexpr u16 FLAG_SOLID = 0x8000; // Solid archive
 
-        // File header flags
-        constexpr u16 FLAG_ENCRYPTED = 0x0004; // File is encrypted
-        constexpr u16 FLAG_CONTINUED_PREV = 0x0008; // Continued from previous volume
-        constexpr u16 FLAG_CONTINUED_NEXT = 0x0010; // Continued in next volume
+        // File header flags, as unace defines them
+        constexpr u16 FLAG_64BIT = 0x0004; // Sizes are 64-bit (file headers and ADDSIZE fields)
+        constexpr u16 FLAG_CONTINUED_PREV = 0x1000; // Continued from previous volume
+        constexpr u16 FLAG_CONTINUED_NEXT = 0x2000; // Continued in next volume
+        constexpr u16 FLAG_ENCRYPTED = 0x4000; // File is encrypted with a password
         constexpr u16 FLAG_SOLID_FILE = 0x8000; // Solid file (depends on previous)
 
-        struct main_header {
-            u16 crc = 0;
-            u16 size = 0;
-            u8 type = 0;
-            u16 flags = 0;
-            u8 ver_extract = 0;
-            u8 ver_created = 0;
-            u8 host_created = 0;
-            u8 volume_num = 0;
-            u32 creation_time = 0;
-            std::string av_string;
-            std::string comment;
-        };
-
+        // What extraction needs; the name, stamp and attributes live only in the listing.
         struct file_header {
             u16 flags = 0;
-            u32 pack_size = 0;
-            u32 orig_size = 0;
-            dos_date_time datetime{};
-            u32 attributes = 0;
+            u64 pack_size = 0;
+            u64 orig_size = 0;
             u32 file_crc = 0;
             u8 compression = 0;
-            u8 quality = 0;
             u16 params = 0;
-            std::string name;
+            u64 data_offset = 0; // Where the stored bytes start; the caller's entry does not decide.
         };
 
         // ACE CRC-32: standard polynomial but NO final inversion
@@ -76,45 +67,21 @@ namespace crate {
 
     struct ace_archive::impl {
         byte_vector data_;
-        ace::main_header main_header_;
-        std::vector <ace::file_header> members_;
-        std::vector <file_entry> files_;
+        bool solid_ = false; // The main header's solid flag
+        detail::member_table<ace::file_header> members_;
     };
 
-    ace_archive::ace_archive()
-        : pimpl_(std::make_unique<impl>()) {
-
-    }
-
-    ace_archive::~ace_archive() = default;
-
-    result_t<std::unique_ptr<ace_archive>> ace_archive::open(byte_span data) {
-        return archive_loader::open<ace_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<ace_archive>> ace_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<ace_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<ace_archive>> ace_archive::open(std::istream& stream) {
-        return archive_loader::open<ace_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& ace_archive::files() const {
-        return pimpl_->files_;
-    }
+    CRATE_DEFINE_BUFFERED_ARCHIVE(ace_archive)
 
     result_t <byte_vector> ace_archive::extract(const file_entry& entry) {
-        if (entry.folder_index >= pimpl_->members_.size()) {
-            return crate::make_unexpected(error{error_code::FileNotInArchive});
-        }
-
-        const auto& member = pimpl_->members_[entry.folder_index];
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        const auto& member = **found;
 
         // Check if solid archive - requires sequential decompression
         // For solid archives, we can only extract if this is the first file
         // (or we've extracted all previous files in order)
-        if ((pimpl_->main_header_.flags & ace::FLAG_SOLID) && entry.folder_index > 0) {
+        if (pimpl_->solid_ && entry.folder_index > 0) {
             // Check if this file depends on previous files (SOLID flag per file)
             if (member.flags & ace::FLAG_SOLID_FILE) {
                 return crate::make_unexpected(
@@ -124,7 +91,7 @@ namespace crate {
 
         // Check if file is encrypted
         if (member.flags & ace::FLAG_ENCRYPTED) {
-            return crate::make_unexpected(error{error_code::UnsupportedCompression, "ACE encrypted files not supported"});
+            return crate::make_unexpected(error{error_code::EncryptionError, "ACE encrypted files not supported"});
         }
 
         // Check if file spans volumes
@@ -132,32 +99,36 @@ namespace crate {
             return crate::make_unexpected(error{error_code::UnsupportedCompression, "ACE multi-volume files not supported"});
         }
 
-        if (entry.folder_offset + member.pack_size > pimpl_->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
+        auto compressed = detail::member_payload(pimpl_->data_, member.data_offset, member.pack_size);
+        if (!compressed) return crate::make_unexpected(compressed.error());
+        if (auto size = detail::check_member_size(member.orig_size); !size) {
+            return crate::make_unexpected(size.error());
         }
 
-        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.pack_size);
         byte_vector output;
 
         switch (member.compression) {
-            case ace::STORED:
-                output.assign(compressed.begin(), compressed.end());
+            case ace::STORED: {
+                auto stored = detail::copy_stored(*compressed, member.orig_size, "ACE");
+                if (!stored) return crate::make_unexpected(stored.error());
+                output = std::move(*stored);
                 break;
+            }
 
             case ace::LZ77_V1:
             case ace::LZ77_V2: {
+                // The stream has no end marker, so decoding stops at the declared size.
                 ace_lz_decompressor decompressor;
                 if (member.params > 0) {
-                    size_t dic_bits = 10 + member.params;
+                    // As in unace, the low four bits give the dictionary size.
+                    const unsigned dic_bits = 10 + (member.params & 15u);
                     decompressor.set_dictionary_size(size_t{1} << dic_bits);
                 }
-                memory_input_stream input(compressed);
-                vector_output_stream output_stream(member.orig_size);
-                auto result = decompressor.decompress_stream(input, output_stream, member.orig_size);
+                auto result = detail::decode_member(decompressor, *compressed, static_cast<size_t>(member.orig_size),
+                                                    detail::member_end::must_finish, output);
                 if (!result) {
                     return crate::make_unexpected(result.error());
                 }
-                output = output_stream.take();
                 break;
             }
 
@@ -165,21 +136,11 @@ namespace crate {
                 return crate::make_unexpected(error{error_code::UnsupportedCompression, "Unknown ACE compression method"});
         }
 
-        // Verify ACE CRC-32 (different from standard CRC-32)
-        u32 calc_crc = ace::ace_crc32(output);
-        if (calc_crc != member.file_crc) {
-            return crate::make_unexpected(error{
-                error_code::InvalidChecksum,
-                "CRC-32 mismatch (expected 0x" + std::to_string(member.file_crc) + ", got 0x" +
-                std::to_string(calc_crc) + ", size=" + std::to_string(output.size()) + ")"
-            });
+        // ACE's own CRC-32, which skips the final inversion
+        if (auto sum = detail::check_checksum(ace::ace_crc32(output), member.file_crc, "ACE CRC-32"); !sum) {
+            return crate::make_unexpected(sum.error());
         }
-
-        // Report byte-level progress
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, output.size(), output.size());
-        }
-
+        detail::report_member(byte_progress_cb_, entry, output.size());
         return output;
     }
 
@@ -202,58 +163,76 @@ namespace crate {
         if (!main_result)
             return crate::make_unexpected(main_result.error());
 
-        // The first incomplete or unrecognized trailing block ends the listing.
+        // Every block up to the end of the input must be read: one that cannot be fails
+        // the archive rather than ending the listing early. Trailing bytes too short for a
+        // block's CRC, size, type and flags, and 0x1A or zero padding as XMODEM transfers and
+        // disk copies leave it, end the archive.
         bstream::span_reader input(pimpl_->data_, bstream::endian::little);
         input.skip(pos);
-        while (input.remaining() >= 7) {
+        const auto truncated = [](const char* what) {
+            return crate::make_unexpected(error{error_code::TruncatedArchive, what});
+        };
+        const auto padding = [](byte_span rest) {
+            return (rest.front() == 0 || rest.front() == 0x1A) &&
+                   std::all_of(rest.begin(), rest.end(), [&](byte b) { return b == rest.front(); });
+        };
+        while (input.remaining() >= 7 && !padding(byte_span(pimpl_->data_).subspan(input.tell()))) {
             const auto crc = input.read<u16>();
             const auto size = input.read<u16>();
-            if (size < 3 || size > input.remaining()) break;
+            if (size < 3) return truncated("ACE block too short for its type and flags");
+            if (size > input.remaining()) return truncated("ACE block runs past the end of the archive");
             const auto bytes = input.read_span(size);
-            if (ace::ace_crc16(bytes) != crc) break;
+            if (ace::ace_crc16(bytes) != crc) {
+                return crate::make_unexpected(error{error_code::InvalidChecksum, "ACE block header CRC mismatch"});
+            }
 
             bstream::span_reader block(bytes, bstream::endian::little);
             const auto type = block.read<u8>();
             const auto flags = block.read<u16>();
-            size_t packed = 0;
-            if (type == ace::FILE_HEADER) {
-                if (block.remaining() < 28) break;
+            // As acefile reads them, the flag widens the sizes in every block type.
+            const bool wide = (flags & ace::FLAG_64BIT) != 0;
+            const auto read_size = [&] { return wide ? block.read<u64>() : u64{block.read<u32>()}; };
+            u64 packed = 0;
+            if (type == ace::FILE_HEADER || type == ace::FILE_HEADER_64) {
+                if (block.remaining() < (wide ? 16u : 8u) + 20u) return truncated("ACE file header truncated");
                 ace::file_header member;
+                file_entry entry;
                 member.flags = flags;
-                member.pack_size = block.read<u32>();
-                member.orig_size = block.read<u32>();
-                member.datetime.time = block.read<u16>();
-                member.datetime.date = block.read<u16>();
-                member.attributes = block.read<u32>();
+                member.pack_size = read_size();
+                member.orig_size = read_size();
+                entry.datetime.time = block.read<u16>();
+                entry.datetime.date = block.read<u16>();
+                const auto attributes = block.read<u32>();
                 member.file_crc = block.read<u32>();
                 member.compression = block.read<u8>();
-                member.quality = block.read<u8>();
+                block.skip(1); // Quality
                 member.params = block.read<u16>();
                 block.skip(2); // Reserved
                 const auto length = block.read<u16>();
-                if (length > block.remaining()) break;
-                member.name = block.read_fixed_string(length, false);
+                if (length > block.remaining()) return truncated("ACE file name runs past its header");
+                entry.name = sanitize_path(block.read_fixed_string(length, false));
                 packed = member.pack_size;
 
-                file_entry entry;
-                entry.name = member.name;
                 entry.uncompressed_size = member.orig_size;
                 entry.compressed_size = packed;
-                entry.datetime = member.datetime;
-                entry.folder_index = static_cast<u32>(pimpl_->members_.size());
-                entry.folder_offset = input.tell();
-                pimpl_->files_.push_back(std::move(entry));
-                pimpl_->members_.push_back(std::move(member));
-            } else if (type == ace::RECOVERY_RECORD) {
-                if (flags & ace::FLAG_ADDSIZE) {
-                    if (block.remaining() < 4) break;
-                    packed = block.read<u32>();
-                }
-            } else {
-                break;
+                // Attributes as DOS and Windows define them, whatever the host.
+                entry.attribs = detail::dos_attributes(attributes);
+                entry.is_directory = (attributes & detail::dos_attr::DIRECTORY) != 0;
+                entry.is_encrypted = (member.flags & ace::FLAG_ENCRYPTED) != 0;
+                member.data_offset = input.tell();
+                entry.folder_offset = member.data_offset;
+                pimpl_->members_.add(std::move(member), std::move(entry));
+            } else if (flags & ace::FLAG_ADDSIZE) {
+                if (block.remaining() < (wide ? 8u : 4u)) return truncated("ACE block size field truncated");
+                packed = read_size();
+                // No member here for extract() to report: a size past the end would hide
+                // every member after it.
+                if (packed > input.remaining()) return truncated("ACE block data runs past the end of the archive");
             }
+            // A member whose data runs past the end stays listed for extract() to report;
+            // nothing can follow it.
             if (packed > input.remaining()) break;
-            input.skip(packed);
+            input.skip(static_cast<size_t>(packed));
         }
 
         return {};
@@ -271,29 +250,24 @@ namespace crate {
     void_result_t ace_archive::parse_main_header(size_t& pos) try {
         bstream::span_reader input(pimpl_->data_, bstream::endian::little);
         input.skip(pos);
-        auto& header = pimpl_->main_header_;
-        header.crc = input.read<u16>();
-        header.size = input.read<u16>();
-        auto fields = input.subreader(header.size);
-        header.type = fields.read<u8>();
-        if (header.type != ace::MAIN_HEADER) {
+        input.skip(2); // Header CRC
+        auto fields = input.subreader(input.read<u16>());
+        if (fields.read<u8>() != ace::MAIN_HEADER) {
             return make_unexpected(error{error_code::InvalidSignature, "Expected ACE main header"});
         }
-        header.flags = fields.read<u16>();
-        fields.skip(sizeof(ace::SIGNATURE));
-        header.ver_extract = fields.read<u8>();
-        header.ver_created = fields.read<u8>();
-        header.host_created = fields.read<u8>();
-        header.volume_num = fields.read<u8>();
-        header.creation_time = fields.read<u32>();
-        if (header.flags & (ace::FLAG_AV_STRING | ace::FLAG_COMMENT)) {
+        // Only the solid flag matters to extraction. The signature, versions, host, volume
+        // number, creation time and optional strings must still fit in the header.
+        const auto flags = fields.read<u16>();
+        fields.skip(sizeof(ace::SIGNATURE) + 8);
+        if (flags & (ace::FLAG_AV_STRING | ace::FLAG_COMMENT)) {
             fields.skip(8); // Reserved before optional strings
-            if (header.flags & ace::FLAG_AV_STRING) header.av_string = fields.read_pascal_string();
-            if (header.flags & ace::FLAG_COMMENT) header.comment = fields.read_pascal_string<u16>();
+            if (flags & ace::FLAG_AV_STRING) fields.skip(fields.read<u8>());
+            if (flags & ace::FLAG_COMMENT) fields.skip(fields.read<u16>());
         }
+        pimpl_->solid_ = (flags & ace::FLAG_SOLID) != 0;
         pos = input.tell();
         return {};
     } catch (const bstream::eof_error&) {
-        return make_unexpected(error{error_code::TruncatedArchive});
+        return make_unexpected(error{error_code::TruncatedArchive, "ACE main header is cut short"});
     }
 } // namespace crate

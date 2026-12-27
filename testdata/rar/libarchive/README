@@ -1,0 +1,15 @@
+RAR test inputs from libarchive 3.7.7 (https://github.com/libarchive/libarchive),
+decoded unchanged from libarchive/test/<name>.uu. libarchive and its test data
+are distributed under its two-clause BSD license (libarchive's COPYING).
+
+test_read_format_rar_compress_best.rar          RAR 2.9 members compressed with PPM (-m5)
+test_read_format_rar_ppmd_lzss_conversion.rar   one member that switches between PPM and LZ blocks
+test_read_format_rar_multivolume.part0001-0004  a four-volume set with PPM members
+test_read_format_rar_filter.rar                 one member (bsdcat.exe) whose blocks pass through WinRAR's
+                                                RAR 3.x E8E9 and DELTA filters
+test_read_format_rar_unicode.rar                RAR 2.9 members whose names are stored in RAR's Unicode
+                                                encoding (unrar lb lists them)
+test_read_format_rar5_unicode.rar               RAR5 members with UTF-8 names and modification times
+                                                stored as Windows FILETIME
+test_read_format_rar_noeof.rar                  a RAR 1.5-2.x style archive without an end of archive
+                                                block: one member, test.txt

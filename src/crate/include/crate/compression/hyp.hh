@@ -10,7 +10,7 @@ namespace crate {
 
 // HYP HP Streaming Decompressor
 // Adaptive Huffman with dictionary compression
-class CRATE_EXPORT hp_decompressor {
+class CRATE_EXPORT hp_decompressor : public decompressor {
 public:
     static constexpr size_t STR_IND_BUF_LEN = 8191;
     static constexpr size_t TAB_SIZE = STR_IND_BUF_LEN + 200;
@@ -29,15 +29,18 @@ public:
 
     explicit hp_decompressor(size_t original_size, u8 version = 0x20);
 
-    void reset();
+    void reset() override;
 
     result_t<stream_result> decompress_some(
         byte_span input,
         mutable_byte_span output,
         bool input_finished
-    );
+    ) override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     enum class state {
         BUFFERING_INPUT,      // Collecting input data
         READ_BLOCK_HEADER,    // Read 13-bit teststrings_index
@@ -47,16 +50,10 @@ private:
         DONE
     };
 
-    enum class read_smart_state {
-        INIT,
-        DECODE_LOOP,
-        LSEQUENCE_LOOP,
-        DONE
-    };
-
     void init_state();
 
-    // Bit reading
+    // Bit reading from the buffered input; false when it is used up, which
+    // ends the member because all input is buffered first.
     bool try_read_bit(bool& out);
     bool try_read_bits(u8 count, u16& out);
 
@@ -68,7 +65,6 @@ private:
     void set_vars();
     void init_huff_tables();
     void ninsert();
-    void inc_frequency_ientry(u16 di);
     void inc_posfreq(u16 si);
     void inc_frequency_entry_swap(u16 di, u16 si, u16 bx);
     void inc_frequency(u16 di);
@@ -80,8 +76,10 @@ private:
     void clear_when_full();
 
     // State machine phases
+    // Reads one block's entry count and string table; false when input ends.
     bool process_read_smart();
-    bool process_decode_data(byte*& out_ptr, byte* out_end);
+    // Done when the block or the member is complete; CorruptData for a cycle.
+    result_t<decode_status> process_decode_data(byte*& out_ptr, byte* out_end);
 
     // Input buffer (for collecting compressed data)
     byte_vector input_buffer_;
@@ -110,10 +108,10 @@ private:
     std::vector<u16> str_ind_buf_;
     std::vector<u16> new_index_;
 
-    // Block state
+    // Block state: the block's end in entries, as read, and in bytes
     u16 teststrings_index_ = 255;
+    u16 block_end_bytes_ = 0;
     u16 low_tsi_ = 2 * 255;
-    u16 lastposition_ = BASE_LASTPOSITION;
     u16 huff_max_ = 2;
     u16 maxlocal_ = 0;
     u16 maxlocal255_ = 0;
@@ -125,30 +123,12 @@ private:
 
     // State machine
     state state_ = state::BUFFERING_INPUT;
-    read_smart_state rs_state_ = read_smart_state::INIT;
-
-    // read_smart loop state
-    u16 rs_di_ = 0;
-    u16 rs_symbol_ = 0;
-    u16 rs_pos_ = 0;
 
     // decode_data state
     u16 dd_si_ = 0;
     u16 dd_ax_ = 0;
     std::vector<u16> dd_stack_;
     bool dd_need_next_entry_ = true;
-
-    // tab_decode state
-    u16 td_base_ = 0;
-    u16 td_ax_ = 0;
-    u16 td_si_ = 0;
-    u16 td_dx_ = 0;
-    u16 td_cx_ = 0;
-    bool td_in_progress_ = false;
-
-    // Huffman decode state
-    u16 hd_si_ = 0;
-    bool hd_in_progress_ = false;
 };
 
 } // namespace crate

@@ -1,5 +1,6 @@
 #include <crate/compression/szdd.hh>
 #include "crate/compression/lzss.hh"
+#include <algorithm>
 #include <cstring>
 
 namespace crate {
@@ -21,14 +22,12 @@ namespace crate {
 
         // Parsed header info
         szdd::header header{};
-        size_t total_output = 0;
 
         void reset_state() {
             current_state = state::READ_HEADER;
             header_buf = {};
             header_bytes = 0;
             header = {};
-            total_output = 0;
             lzss.reset();
         }
     };
@@ -37,41 +36,47 @@ namespace crate {
 
     szdd_decompressor::~szdd_decompressor() = default;
 
+    namespace {
+        constexpr size_t STANDARD_HEADER = 14;
+        constexpr size_t QBASIC_HEADER = 11;
+        // Both signatures are decided once eight bytes are available.
+        constexpr size_t SIGNATURE_PROBE = 8;
+
+        // Header length selected by the signature, or zero while the prefix is too short.
+        result_t<size_t> header_length(byte_span data) {
+            if (data.size() >= sizeof(szdd::QBASIC_SIGNATURE) &&
+                std::memcmp(data.data(), szdd::QBASIC_SIGNATURE, sizeof(szdd::QBASIC_SIGNATURE)) == 0) {
+                return QBASIC_HEADER;
+            }
+            if (data.size() < SIGNATURE_PROBE) return size_t{0};
+            if (std::memcmp(data.data(), szdd::SIGNATURE, sizeof(szdd::SIGNATURE)) == 0) return STANDARD_HEADER;
+            return crate::make_unexpected(error{error_code::InvalidSignature, "Not a valid SZDD file"});
+        }
+
+        // Fields of a complete header whose length came from header_length.
+        result_t<szdd::header> read_fields(byte_span data, size_t length) {
+            szdd::header header{};
+            header.is_qbasic = length == QBASIC_HEADER;
+            header.comp_method = header.is_qbasic ? u8{'A'} : data[8];
+            header.missing_char = header.is_qbasic ? '\0' : static_cast<char>(data[9]);
+            header.uncompressed_size = read_u32_le(data.data() + length - 4);
+            if (header.comp_method != 'A') {
+                return crate::make_unexpected(error{
+                    error_code::UnsupportedCompression,
+                    "Only SZDD compression method 'A' is supported"
+                });
+            }
+            return header;
+        }
+    }
+
     result_t<szdd::header> szdd_decompressor::parse_header(byte_span data) {
-        szdd::header header{};
-
-        if (data.size() < 14) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
+        auto length = header_length(data);
+        if (!length) return crate::make_unexpected(length.error());
+        if (!*length || data.size() < *length) {
+            return crate::make_unexpected(error{error_code::TruncatedArchive, "Incomplete SZDD header"});
         }
-
-        // Check for standard SZDD signature
-        if (std::memcmp(data.data(), szdd::SIGNATURE, 8) == 0) {
-            header.is_qbasic = false;
-            header.comp_method = data[8];
-            header.missing_char = static_cast<char>(data[9]);
-            header.uncompressed_size = read_u32_le(data.data() + 10);
-        }
-        // Check for QBasic variant
-        else if (data.size() >= 11 && std::memcmp(data.data(), szdd::QBASIC_SIGNATURE, 7) == 0) {
-            header.is_qbasic = true;
-            header.comp_method = 'A';
-            header.missing_char = '\0';
-            header.uncompressed_size = read_u32_le(data.data() + 7);
-        } else {
-            return crate::make_unexpected(error{
-                error_code::InvalidSignature,
-                "Not a valid SZDD file"
-            });
-        }
-
-        if (header.comp_method != 'A') {
-            return crate::make_unexpected(error{
-                error_code::UnsupportedCompression,
-                "Only SZDD compression method 'A' is supported"
-            });
-        }
-
-        return header;
+        return read_fields(data, *length);
     }
 
     result_t<stream_result> szdd_decompressor::decompress_some(
@@ -85,85 +90,31 @@ namespace crate {
         while (true) {
             switch (pimpl_->current_state) {
                 case impl::state::READ_HEADER: {
-                    // Buffer header bytes until we have enough
-                    constexpr size_t HEADER_SIZE = 14;  // Max header size
-                    size_t need = HEADER_SIZE - pimpl_->header_bytes;
-                    size_t available = input.size() - total_read;
-                    size_t to_copy = std::min(need, available);
-
-                    if (to_copy > 0) {
-                        std::memcpy(pimpl_->header_buf.data() + pimpl_->header_bytes,
-                                   input.data() + total_read, to_copy);
-                        pimpl_->header_bytes += to_copy;
-                        total_read += to_copy;
+                    // Buffer only header bytes so payload bytes stay in the caller's input.
+                    const byte_span buffered{pimpl_->header_buf.data(), pimpl_->header_bytes};
+                    auto length = header_length(buffered);
+                    if (!length) return crate::make_unexpected(length.error());
+                    if (*length && pimpl_->header_bytes == *length) {
+                        auto header = read_fields(buffered, *length);
+                        if (!header) return crate::make_unexpected(header.error());
+                        pimpl_->header = *header;
+                        pimpl_->current_state = impl::state::DECOMPRESS_DATA;
+                        continue;
                     }
-
-                    // Try to parse header once we have enough bytes
-                    if (pimpl_->header_bytes >= 8) {
-                        byte_span header_span{pimpl_->header_buf.data(), pimpl_->header_bytes};
-
-                        // Check if this could be QBasic variant (signature: "SZ " + magic)
-                        bool is_qbasic_sig = std::memcmp(header_span.data(), szdd::QBASIC_SIGNATURE, 7) == 0;
-                        // Check if this could be standard SZDD (signature: "SZDD" + magic)
-                        bool is_standard_sig = std::memcmp(header_span.data(), szdd::SIGNATURE, 8) == 0;
-
-                        if (!is_qbasic_sig && !is_standard_sig) {
-                            // Neither signature matches - invalid file
-                            return crate::make_unexpected(error{
-                                error_code::InvalidSignature,
-                                "Not a valid SZDD file"
-                            });
-                        }
-
-                        // QBasic variant needs 11 bytes total
-                        if (is_qbasic_sig && pimpl_->header_bytes >= 11) {
-                            pimpl_->header.is_qbasic = true;
-                            pimpl_->header.comp_method = 'A';
-                            pimpl_->header.missing_char = '\0';
-                            pimpl_->header.uncompressed_size = read_u32_le(header_span.data() + 7);
-                            pimpl_->current_state = impl::state::DECOMPRESS_DATA;
-                            // "Un-read" extra header bytes we buffered
-                            size_t extra = pimpl_->header_bytes - 11;
-                            total_read -= extra;
-                            continue;
-                        }
-
-                        // Standard SZDD needs 14 bytes total
-                        if (is_standard_sig && pimpl_->header_bytes >= 14) {
-                            pimpl_->header.is_qbasic = false;
-                            pimpl_->header.comp_method = header_span[8];
-                            pimpl_->header.missing_char = static_cast<char>(header_span[9]);
-                            pimpl_->header.uncompressed_size = read_u32_le(header_span.data() + 10);
-
-                            if (pimpl_->header.comp_method != 'A') {
-                                return crate::make_unexpected(error{
-                                    error_code::UnsupportedCompression,
-                                    "Only SZDD compression method 'A' is supported"
-                                });
-                            }
-
-                            pimpl_->current_state = impl::state::DECOMPRESS_DATA;
-                            continue;
-                        }
-
-                        // Valid signature prefix but need more bytes - fall through
-                    }
-
-                    // Need more header bytes - check if truncated
-                    if (input_finished) {
-                        // We need at least 8 bytes to check signatures
-                        if (pimpl_->header_bytes < 8) {
+                    if (total_read == input.size()) {
+                        if (input_finished) {
                             return crate::make_unexpected(error{error_code::TruncatedArchive,
                                 "Incomplete SZDD header"});
                         }
-                        // If we have a valid signature but not enough bytes, it's truncated
-                        // (Invalid signature already handled above)
-                        return crate::make_unexpected(error{error_code::TruncatedArchive,
-                            "Incomplete SZDD header"});
+                        return stream_result::need_input(total_read, total_written);
                     }
-
-                    // Return: need more input
-                    return stream_result::need_input(total_read, total_written);
+                    const size_t target = *length ? *length : SIGNATURE_PROBE;
+                    const size_t to_copy = std::min(target - pimpl_->header_bytes, input.size() - total_read);
+                    std::memcpy(pimpl_->header_buf.data() + pimpl_->header_bytes,
+                                input.data() + total_read, to_copy);
+                    pimpl_->header_bytes += to_copy;
+                    total_read += to_copy;
+                    continue;
                 }
 
                 case impl::state::DECOMPRESS_DATA: {
@@ -181,11 +132,7 @@ namespace crate {
 
                     total_read += result->bytes_read;
                     total_written += result->bytes_written;
-                    pimpl_->total_output += result->bytes_written;
-
-                    if (result->bytes_written > 0) {
-                        report_progress(pimpl_->total_output, pimpl_->header.uncompressed_size);
-                    }
+                    note_output(result->bytes_written, pimpl_->header.uncompressed_size);
 
                     if (result->finished()) {
                         pimpl_->current_state = impl::state::DONE;

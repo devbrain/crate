@@ -1,0 +1,7 @@
+Archives made for Crate's tests by make_level2_256.py (stored members, level 2 headers):
+
+first256.lzh    Two members; the first header is 256 bytes long, so the archive starts
+                with a 0 byte.
+second256.lzh   Three members; the second header is 256 bytes long.
+
+lhasa 0.4.0 lists and extracts both: a.txt (18 bytes), b.txt (46), c.txt (11).

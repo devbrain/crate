@@ -2,37 +2,281 @@
 
 #include <crate/core/decompressor.hh>
 #include <doctest/doctest.h>
-#include <vector>
-#include <random>
+#include <algorithm>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace crate::test {
 
-// Test configuration for streaming decompressor tests
-struct streaming_test_config {
-    std::string name;                           // Test name for reporting
-    std::vector<u8> compressed;                 // Compressed input data
-    std::vector<u8> expected;                   // Expected decompressed output
-    std::vector<size_t> chunk_sizes = {1, 2, 3, 5, 7, 11, 13, 17, 64, 256};
-    std::vector<size_t> output_buffer_sizes = {};  // Empty = use expected.size()
-    bool test_random_chunks = true;
-    int random_trials = 10;
-    unsigned random_seed = 42;
+// The sizes that successive decompress_some calls offer. While nothing is consumed a
+// call offers `first` input bytes when it is set; otherwise input(remaining) is asked,
+// and an empty input function offers all remaining input. output() is asked once per
+// call after input; an empty one offers all the space the destination has. Answers are
+// capped by what remains.
+struct chunk_schedule {
+    std::string name;
+    size_t first = 0;
+    std::function<size_t(size_t remaining)> input;
+    std::function<size_t()> output;
 };
 
-// Result of a streaming test
-struct streaming_test_result {
-    bool success = true;
-    std::string error_message;
-    size_t chunk_size = 0;
-    size_t output_buffer_size = 0;
+// Every call offers `input` bytes and `output` bytes of space (0: all of it).
+inline chunk_schedule fixed_chunks(size_t input, size_t output = 0) {
+    chunk_schedule s;
+    s.name = "fixed input " + std::to_string(input) + ", output " + (output ? std::to_string(output) : "all");
+    s.input = [input](size_t) { return input; };
+    if (output) s.output = [output] { return output; };
+    return s;
+}
+
+// `first` input bytes, then `input` bytes per call.
+inline chunk_schedule two_part_chunks(size_t first, size_t input, size_t output = 0) {
+    auto s = fixed_chunks(input, output);
+    s.first = first;
+    s.name = "first " + std::to_string(first) + ", then " + s.name;
+    return s;
+}
+
+// Sizes 1 + rng() % maximum from minstd_rand(seed): an input size on every call after
+// `first`, then an output size on every call including the first, also after all
+// input is consumed.
+inline chunk_schedule minstd_chunks(unsigned seed, size_t first, size_t input_max, size_t output_max) {
+    chunk_schedule s;
+    s.name = "minstd seed " + std::to_string(seed) + ", first " + std::to_string(first) + ", input <= " +
+             std::to_string(input_max) + ", output <= " + std::to_string(output_max);
+    s.first = first;
+    auto rng = std::make_shared<std::minstd_rand>(seed);
+    s.input = [rng, input_max](size_t) { return 1 + (*rng)() % input_max; };
+    s.output = [rng, output_max] { return 1 + (*rng)() % output_max; };
+    return s;
+}
+
+// Input sizes drawn from a shared generator while input remains, so consecutive trials
+// continue one sequence. Output offers all the space.
+inline chunk_schedule uniform_chunks(std::shared_ptr<std::mt19937> rng, size_t maximum, int trial) {
+    chunk_schedule s;
+    s.name = "random trial " + std::to_string(trial) + ", input 1.." + std::to_string(maximum);
+    std::uniform_int_distribution<size_t> dist(1, maximum);
+    s.input = [rng, dist](size_t remaining) mutable { return remaining ? dist(*rng) : size_t(0); };
+    return s;
+}
+
+// Where output goes: `capacity` bytes, grown by `growth` whenever a call would find it
+// full, up to `limit`; past that a decoder still producing output is reported stalled.
+struct stream_destination {
+    size_t capacity = 0;
+    size_t growth = 0;
+    size_t limit = size_t(1) << 26;  // growth stops here
 };
 
-// Factory function type for creating decompressors
-using decompressor_factory = std::function<std::unique_ptr<decompressor>()>;
+struct stream_outcome {
+    byte_vector output;
+    size_t consumed = 0;
+    size_t calls = 0;
+    size_t reported = 0;  // the sum of the bytes the progress callback received
+    std::optional<size_t> progress_total;
+    std::optional<crate::error> failure;  // empty for a harness diagnosis
+    bool finished = false;
+    std::string error;  // the decoder's error or the harness's diagnosis; empty when finished
 
-// Decompress using streaming with specified chunk sizes
+    [[nodiscard]] std::string describe() const {
+        std::ostringstream text;
+        text << (finished ? "finished" : "unfinished") << " after " << calls << " calls, consumed " << consumed
+             << ", wrote " << output.size();
+        if (!error.empty()) text << ": " << error;
+        return text.str();
+    }
+};
+
+// Calls decompress_some until it reports done, fails, or breaks the streaming contract:
+// reading or writing more than offered, making no progress without finishing, or
+// reporting progress other than each call's output once. Input a call leaves unread is
+// offered again by the next one, and calls continue after all input is consumed until
+// the decoder finishes. The run replaces the decoder's progress callback and clears it
+// at the end.
+inline stream_outcome stream_decode(decompressor& dec, byte_span input, const chunk_schedule& schedule,
+                                    const stream_destination& destination) {
+    stream_outcome r;
+    size_t call_reported = 0;
+    size_t call_reports = 0;
+    dec.set_progress_callback([&](size_t bytes, size_t total) {
+        r.progress_total = total;
+        call_reported += bytes;
+        ++call_reports;
+    });
+    r.output.resize(destination.capacity);
+    size_t written = 0;
+    const size_t output_bound = destination.growth ? std::max(destination.limit, destination.capacity)
+                                                   : destination.capacity;
+    // Every call that neither fails nor finishes reads or writes a byte, so the stall
+    // check ends a run first; this cap is only a backstop against a harness bug.
+    const size_t max_calls = input.size() + output_bound + 2;
+    auto fail = [&](const std::string& why) {
+        std::ostringstream text;
+        text << why << " (" << schedule.name << ", call " << r.calls << ")";
+        r.error = text.str();
+    };
+    for (;;) {
+        if (r.calls == max_calls) {
+            fail("no end after " + std::to_string(max_calls) + " calls");
+            break;
+        }
+        const size_t remaining = input.size() - r.consumed;
+        size_t n = r.consumed == 0 && schedule.first ? schedule.first
+                   : schedule.input                  ? schedule.input(remaining)
+                                                     : remaining;
+        n = std::min(n, remaining);
+        if (written == r.output.size() && destination.growth && r.output.size() < output_bound) {
+            r.output.resize(r.output.size() + std::min(destination.growth, output_bound - r.output.size()));
+        }
+        size_t m = r.output.size() - written;
+        if (schedule.output) {
+            const size_t offered = std::min(schedule.output(), output_bound - written);
+            // A growing destination models a new output buffer on each call,
+            // including when the previous call filled it only partly.
+            if (destination.growth && m < offered) {
+                r.output.resize(written + offered);
+                m = offered;
+            }
+            m = std::min(m, offered);
+        }
+        const bool final = r.consumed + n == input.size();
+        call_reported = 0;
+        call_reports = 0;
+        auto step = dec.decompress_some(input.subspan(r.consumed, n),
+                                        mutable_byte_span(r.output).subspan(written, m), final);
+        ++r.calls;
+        if (!step) {
+            r.failure = step.error();
+            fail("Decompression error: " + std::string(step.error().message()));
+            break;
+        }
+        if (step->bytes_read > n || step->bytes_written > m) {
+            fail("Invalid decoder progress: read " + std::to_string(step->bytes_read) + " of " +
+                 std::to_string(n) + ", wrote " + std::to_string(step->bytes_written) + " of " + std::to_string(m));
+            break;
+        }
+        if (call_reported != step->bytes_written || call_reports != (step->bytes_written ? 1u : 0u)) {
+            fail("Progress reported " + std::to_string(call_reported) + " bytes in " + std::to_string(call_reports) +
+                 " calls for a call that wrote " + std::to_string(step->bytes_written));
+            break;
+        }
+        r.reported += call_reported;
+        r.consumed += step->bytes_read;
+        written += step->bytes_written;
+        if (step->finished()) {
+            r.finished = true;
+            break;
+        }
+        if (!step->progressed()) {
+            fail("Stalled streaming decoder: no progress with " + std::to_string(n) + " input bytes" +
+                 (final ? " (final)" : "") + " and " + std::to_string(m) + " output bytes offered");
+            break;
+        }
+    }
+    dec.set_progress_callback({});
+    if (r.error.empty() && r.reported && r.reported != written) {
+        fail("Progress reported " + std::to_string(r.reported) + " of " + std::to_string(written) + " bytes");
+        r.finished = false;
+    }
+    r.output.resize(written);
+    return r;
+}
+
+// A frame can follow another frame without resetting its decoder. A harness
+// failure must never satisfy a test expecting a particular decoder error.
+inline result_t<stream_outcome> trace_split(decompressor& decoder, byte_span input, size_t first,
+                                            size_t chunk, size_t out) {
+    auto run = stream_decode(decoder, input, two_part_chunks(first, chunk, out), {out, out});
+    if (run.failure) return crate::make_unexpected(*run.failure);
+    REQUIRE_MESSAGE(run.finished, run.describe());
+    return run;
+}
+
+inline result_t<stream_outcome> trace_member(decompressor& decoder, byte_span input, size_t first,
+                                             size_t chunk, size_t out, size_t size = 0) {
+    decoder.reset();
+    if (decoder.requires_output_size()) decoder.set_expected_output_size(size);
+    return trace_split(decoder, input, first, chunk, out);
+}
+
+struct split_options {
+    bool extra_schedule = false; // also try three input bytes and two output bytes
+    size_t unread = 0;
+    std::optional<size_t> progress_total = {};
+    std::optional<size_t> prefix_start = {};
+    bool every_prefix_split = false;
+};
+
+inline void check_every_split(decompressor& decoder, byte_span input, const byte_vector& expected,
+                              split_options options = {}) {
+    REQUIRE(options.unread <= input.size());
+    for (size_t split = 1; split <= input.size(); ++split) {
+        CAPTURE(split);
+        const auto check = [&](size_t chunk, size_t out) {
+            CAPTURE(chunk);
+            auto run = trace_member(decoder, input, split, chunk, out, expected.size());
+            REQUIRE(run);
+            CHECK(run->output == expected);
+            CHECK(run->consumed == input.size() - options.unread);
+            CHECK(run->reported == expected.size());
+            if (options.progress_total) CHECK(run->progress_total.value_or(0) == *options.progress_total);
+        };
+        check(input.size(), 64);
+        check(1, 1);
+        if (options.extra_schedule) check(3, 2);
+    }
+    for (size_t length = options.prefix_start.value_or(input.size()); length < input.size(); ++length) {
+        CAPTURE(length);
+        const auto prefix = input.first(length);
+        const auto whole = trace_member(decoder, prefix, length, length, 64, expected.size());
+        const size_t end = options.every_prefix_split ? length : 2;
+        for (size_t split = 1; split < end; ++split) {
+            CAPTURE(split);
+            const auto pieces = trace_member(decoder, prefix, split, 1, 1, expected.size());
+            REQUIRE(pieces.has_value() == whole.has_value());
+            if (whole) {
+                CHECK(pieces->output == whole->output);
+                CHECK(pieces->consumed == whole->consumed);
+            } else {
+                CHECK(pieces.error().code() == whole.error().code());
+            }
+        }
+    }
+}
+
+// What is wrong with a run that should finish after reading `consumed` input bytes and
+// writing exactly `expected`; empty when nothing is. Every wrapper below decides with it.
+inline std::string stream_failure(const stream_outcome& r, size_t consumed, const byte_vector& expected) {
+    if (!r.finished) return r.describe();
+    if (r.consumed != consumed) {
+        return "consumed " + std::to_string(r.consumed) + " input bytes, expected " + std::to_string(consumed);
+    }
+    if (r.output.size() != expected.size()) {
+        return "wrote " + std::to_string(r.output.size()) + " bytes, expected " + std::to_string(expected.size());
+    }
+    const auto diff = std::mismatch(r.output.begin(), r.output.end(), expected.begin());
+    if (diff.first != r.output.end()) {
+        return "output differs from offset " + std::to_string(diff.first - r.output.begin());
+    }
+    return {};
+}
+
+// One line for a list of failing runs, empty when there are none.
+inline std::string summarize_failures(const std::vector<std::string>& failures, size_t runs) {
+    if (failures.empty()) return {};
+    return std::to_string(failures.size()) + " of " + std::to_string(runs) + " runs failed; first: " + failures.front();
+}
+
+// Decompresses with fixed input chunks into an output buffer that grows by
+// output_buffer_size when full, up to stream_destination's limit. Throws
+// std::runtime_error when stream_decode fails.
 inline byte_vector decompress_chunked(
     decompressor& dec,
     byte_span compressed,
@@ -40,103 +284,67 @@ inline byte_vector decompress_chunked(
     size_t output_buffer_size
 ) {
     if (!input_chunk_size || !output_buffer_size) throw std::invalid_argument("Empty chunk");
-    byte_vector output(output_buffer_size);
-    size_t input_pos = 0;
-    size_t output_pos = 0;
-
-    while (true) {
-        size_t remaining_input = compressed.size() - input_pos;
-        size_t this_chunk = std::min(input_chunk_size, remaining_input);
-        bool is_last = (input_pos + this_chunk >= compressed.size());
-
-        byte_span in_chunk{compressed.data() + input_pos, this_chunk};
-        
-        // Provide remaining output space
-        size_t out_space = output.size() - output_pos;
-        if (out_space == 0) {
-            // Grow output buffer
-            output.resize(output.size() + output_buffer_size);
-            out_space = output.size() - output_pos;
-        }
-        mutable_byte_span out_chunk{output.data() + output_pos, out_space};
-
-        auto result = dec.decompress_some(in_chunk, out_chunk, is_last);
-        if (!result) {
-            throw std::runtime_error(std::string("Decompression error: ") + std::string(result.error().message()));
-        }
-
-        if (result->bytes_read > this_chunk || result->bytes_written > out_space) {
-            throw std::runtime_error("Invalid decoder progress");
-        }
-        input_pos += result->bytes_read;
-        output_pos += result->bytes_written;
-
-        if (result->finished()) {
-            break;
-        }
-
-        if (!result->bytes_read && !result->bytes_written) {
-            throw std::runtime_error("Stalled streaming decoder");
-        }
-    }
-
-    output.resize(output_pos);
-    return output;
+    auto r = stream_decode(dec, compressed, fixed_chunks(input_chunk_size),
+                           {output_buffer_size, output_buffer_size});
+    if (!r.finished) throw std::runtime_error(r.error);
+    return std::move(r.output);
 }
 
-// Exercise bounded decoders using two chunks, then short and irregular ranges.
-// An input byte belongs to the decoder as soon as it reports it consumed.
+// Runs bounded decoders using two chunks, then short and irregular ranges, with output
+// space limited to the expected size, and returns each failing run's schedule and
+// problem. An input byte belongs to the decoder as soon as it reports it consumed.
+inline std::vector<std::string> split_failures(decompressor& decoder, byte_span input, const byte_vector& expected,
+                                               size_t trailing_bytes, size_t* runs = nullptr) {
+    std::vector<std::string> failures;
+    size_t count = 0;
+    auto run = [&](const chunk_schedule& schedule) {
+        decoder.reset();
+        decoder.set_expected_output_size(expected.size());
+        const auto r = stream_decode(decoder, input, schedule, {expected.size()});
+        const auto problem = stream_failure(r, input.size() - trailing_bytes, expected);
+        if (!problem.empty()) failures.push_back(schedule.name + ": " + problem);
+        ++count;
+    };
+    for (size_t split = 1; split < input.size(); ++split) {
+        run(two_part_chunks(split, input.size(), expected.size()));
+    }
+    for (size_t n : {1u, 2u, 3u, 4u, 5u, 7u}) {
+        run(two_part_chunks(n, n, n));
+        run(minstd_chunks(static_cast<unsigned>(n), n, 29, 17));
+    }
+    if (runs) *runs = count;
+    return failures;
+}
+
 inline void check_splits(decompressor& decoder, byte_span input, const byte_vector& expected,
                          size_t trailing_bytes = 0) {
     REQUIRE(trailing_bytes <= input.size());
-    auto run = [&](size_t first, size_t in_limit, size_t out_limit, unsigned seed) {
-        decoder.reset();
-        decoder.set_expected_output_size(expected.size());
-        byte_vector output(expected.size());
-        size_t read = 0, written = 0;
-        std::minstd_rand rng(seed);
-        for (;;) {
-            const auto n = std::min(input.size() - read, read == 0 ? first :
-                (seed ? 1 + rng() % in_limit : in_limit));
-            const auto m = std::min(output.size() - written, seed ? 1 + rng() % out_limit : out_limit);
-            const auto r = decoder.decompress_some(input.subspan(read, n),
-                mutable_byte_span(output).subspan(written, m), read + n == input.size());
-            REQUIRE(r.has_value());
-            REQUIRE(r->bytes_read <= n);
-            REQUIRE(r->bytes_written <= m);
-            read += r->bytes_read;
-            written += r->bytes_written;
-            if (r->finished()) break;
-            REQUIRE((r->bytes_read || r->bytes_written));
-        }
-        CHECK(read == input.size() - trailing_bytes);
-        CHECK(written == expected.size());
-        REQUIRE(output == expected);
-    };
-    for (size_t split = 1; split < input.size(); ++split) {
-        CAPTURE(split);
-        run(split, input.size(), expected.size(), 0);
-    }
-    for (size_t n : {1u, 2u, 3u, 4u, 5u, 7u}) {
-        CAPTURE(n);
-        run(n, n, n, 0);
-        run(n, 29, 17, static_cast<unsigned>(n));
-    }
+    size_t runs = 0;
+    const auto failures = split_failures(decoder, input, expected, trailing_bytes, &runs);
+    CHECK_MESSAGE(failures.empty(), summarize_failures(failures, runs));
 }
 
-// Run systematic streaming tests on a decompressor
-inline void run_streaming_tests(
-    const streaming_test_config& config,
-    decompressor_factory factory
-) {
-    INFO("Test: " << config.name);
-    auto prepare_decompressor = [&](decompressor& dec) {
-        if (dec.requires_output_size()) {
-            dec.set_expected_output_size(config.expected.size());
-        }
-    };
+// Test configuration for streaming decompressor tests
+struct streaming_test_config {
+    std::string name;                           // Test name for reporting
+    std::vector<u8> compressed;                 // Compressed input data
+    std::vector<u8> expected;                   // Expected decompressed output
+    std::vector<size_t> chunk_sizes = {1, 2, 3, 5, 7, 11, 13, 17, 64, 256};
+    std::vector<size_t> output_buffer_sizes = {};  // Growth steps of a growing buffer; empty: none
+    bool test_random_chunks = true;
+    int random_trials = 10;
+    unsigned random_seed = 42;
+};
 
-    // First verify one-shot decompression works
+// Factory function type for creating decompressors
+using decompressor_factory = std::function<std::unique_ptr<decompressor>()>;
+
+// Runs a decoder once, then with fixed and random input chunks and with growing output
+// buffers, and returns each failing run's schedule and problem.
+inline std::vector<std::string> streaming_failures(const streaming_test_config& config,
+                                                   const decompressor_factory& factory, size_t* runs = nullptr) {
+    std::vector<std::string> failures;
+    size_t count = 1;
     {
         auto dec = factory();
         size_t out_size = config.expected.size();
@@ -145,91 +353,59 @@ inline void run_streaming_tests(
         }
         byte_vector output(out_size);
         auto result = dec->decompress(config.compressed, output);
-        REQUIRE_MESSAGE(result.has_value(), "One-shot decompression failed");
-        output.resize(*result);
-        REQUIRE_MESSAGE(output == config.expected, 
-            "One-shot result doesn't match expected (size: " << output.size() 
-            << " vs " << config.expected.size() << ")");
+        if (!result) {
+            failures.push_back("one-shot: " + std::string(result.error().message()));
+        } else {
+            output.resize(*result);
+            if (output != config.expected) {
+                failures.push_back("one-shot: " + std::to_string(output.size()) + " bytes, expected " +
+                                   std::to_string(config.expected.size()) +
+                                   (output.size() == config.expected.size() ? " with different content" : ""));
+            }
+        }
     }
+    auto run = [&](const chunk_schedule& schedule, const stream_destination& destination) {
+        auto dec = factory();
+        if (dec->requires_output_size()) dec->set_expected_output_size(config.expected.size());
+        const auto r = stream_decode(*dec, config.compressed, schedule, destination);
+        const auto problem = stream_failure(r, config.compressed.size(), config.expected);
+        if (!problem.empty()) failures.push_back(schedule.name + ": " + problem);
+        ++count;
+    };
 
-    // Test with various input chunk sizes
+    // Fixed input chunk sizes into one large output buffer
+    const size_t roomy = config.expected.size() + 1024;
     for (size_t chunk_size : config.chunk_sizes) {
         if (chunk_size > config.compressed.size() + 1) continue;
-
-        CAPTURE(chunk_size);
-        auto dec = factory();
-        prepare_decompressor(*dec);
-        
-        size_t out_size = config.expected.size() + 1024;
-        auto result = decompress_chunked(*dec, config.compressed, chunk_size, out_size);
-        
-        CHECK_MESSAGE(result.size() == config.expected.size(),
-            "Chunk size " << chunk_size << ": output size mismatch - got " 
-            << result.size() << ", expected " << config.expected.size());
-        CHECK_MESSAGE(result == config.expected,
-            "Chunk size " << chunk_size << ": output content mismatch");
+        run(fixed_chunks(chunk_size), {roomy, roomy});
     }
 
-    // Test with various output buffer sizes (if specified)
-    if (!config.output_buffer_sizes.empty()) {
-        for (size_t out_buf_size : config.output_buffer_sizes) {
-            CAPTURE(out_buf_size);
-            auto dec = factory();
-            prepare_decompressor(*dec);
-            
-            auto result = decompress_chunked(*dec, config.compressed, 
-                                             config.compressed.size(), out_buf_size);
-            
-            CHECK_MESSAGE(result.size() == config.expected.size(),
-                "Output buffer " << out_buf_size << ": size mismatch");
-            CHECK_MESSAGE(result == config.expected,
-                "Output buffer " << out_buf_size << ": content mismatch");
-        }
+    // Whole input into an output buffer that grows by the given size
+    for (size_t out_buf_size : config.output_buffer_sizes) {
+        run(fixed_chunks(config.compressed.size()), {out_buf_size, out_buf_size});
     }
 
-    // Test with random chunk sizes
+    // Random input chunk sizes, one generator across the trials
     if (config.test_random_chunks) {
-        std::mt19937 rng(config.random_seed);
-        size_t max_chunk = std::max(size_t(1), config.compressed.size() / 2);
-        std::uniform_int_distribution<size_t> dist(1, std::max(size_t(2), max_chunk));
-
+        auto rng = std::make_shared<std::mt19937>(config.random_seed);
+        const size_t max_chunk = std::max(size_t(1), config.compressed.size() / 2);
         for (int trial = 0; trial < config.random_trials; trial++) {
-            CAPTURE(trial);
-            auto dec = factory();
-            prepare_decompressor(*dec);
-            byte_vector output(config.expected.size() + 1024);
-            size_t in_pos = 0;
-            size_t out_pos = 0;
-
-            while (in_pos < config.compressed.size()) {
-                size_t chunk = std::min(dist(rng), config.compressed.size() - in_pos);
-                bool is_last = (in_pos + chunk >= config.compressed.size());
-
-                byte_span in_chunk{config.compressed.data() + in_pos, chunk};
-                mutable_byte_span out_chunk{output.data() + out_pos, 
-                                            output.size() - out_pos};
-
-                auto result = dec->decompress_some(in_chunk, out_chunk, is_last);
-                REQUIRE(result.has_value());
-
-                REQUIRE(result->bytes_read <= chunk);
-                REQUIRE(result->bytes_written <= out_chunk.size());
-                REQUIRE((result->finished() || result->bytes_read || result->bytes_written));
-                in_pos += result->bytes_read;
-                out_pos += result->bytes_written;
-
-                if (result->finished()) break;
-            }
-
-            output.resize(out_pos);
-            CHECK_MESSAGE(output == config.expected,
-                "Random trial " << trial << ": content mismatch");
+            run(uniform_chunks(rng, std::max(size_t(2), max_chunk), trial), {roomy});
         }
     }
+    if (runs) *runs = count;
+    return failures;
+}
+
+inline void run_streaming_tests(const streaming_test_config& config, const decompressor_factory& factory) {
+    INFO("Test: " << config.name);
+    size_t runs = 0;
+    const auto failures = streaming_failures(config, factory, &runs);
+    CHECK_MESSAGE(failures.empty(), summarize_failures(failures, runs));
 }
 
 // Generate test data: all literals (control byte 0xFF)
-inline std::pair<std::vector<u8>, std::vector<u8>> 
+inline std::pair<std::vector<u8>, std::vector<u8>>
 generate_lzss_literals(const std::string& text) {
     std::vector<u8> compressed;
     std::vector<u8> expected(text.begin(), text.end());
@@ -291,6 +467,33 @@ generate_lzss_with_matches(size_t literal_blocks, size_t match_blocks) {
 
     return {compressed, expected};
 }
+
+struct msb_bit_writer {
+    byte_vector bytes;
+    unsigned used = 0; // bits used in the last byte; 0 when it is full
+
+    void put(u32 value, unsigned n) {
+        for (unsigned i = n; i-- > 0;) {
+            if (!used) bytes.push_back(0);
+            if ((value >> i) & 1u) bytes.back() = static_cast<byte>(bytes.back() | (0x80u >> used));
+            used = (used + 1) % 8;
+        }
+    }
+    void align() { used = 0; }
+
+    [[nodiscard]] size_t position() const { return bytes.size() * 8 - (used ? 8 - used : 0); }
+
+    // Little-endian words with the first stream bit at the high end.
+    [[nodiscard]] byte_vector words(size_t width) const {
+        if (width != 1 && width != 2 && width != 4) throw std::invalid_argument("Invalid word size");
+        auto result = bytes;
+        while (result.size() % width) result.push_back(0);
+        for (size_t i = 0; i < result.size(); i += width) {
+            std::reverse(result.data() + i, result.data() + i + width);
+        }
+        return result;
+    }
+};
 
 struct lsb_bit_writer {
     std::vector <u8> data;

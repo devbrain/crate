@@ -1,0 +1,30 @@
+# archive, member, size, CRC-32, expected result (OK or the error code), method,
+# dictionary bits (64 KiB << n), solid (1: continues the member before it)
+lz_kinds.rar	kinds.bin	4230764	7BD2E6C5	OK	lz	6	0
+tables.rar	tables.bin	36941	BA498C30	OK	lz	2	0
+filters_x86.rar	e8.bin	9953	94788A7C	OK	lz	6	0
+filters_x86.rar	itanium.bin	4840	F1B108DA	OK	lz	6	0
+filters_data.rar	delta.bin	4100	6874BF68	OK	lz	6	0
+filters_data.rar	rgb.bin	7241	5F423D7E	OK	lz	6	0
+filters_data.rar	audio.bin	4300	7E453B36	OK	lz	6	0
+filters_order.rar	chain.bin	850	D6D7BF5E	OK	lz	6	0
+filters_order.rar	over.bin	500	9D7E2B33	OK	lz	6	0
+solid.rar	a.txt	3980	243192A9	OK	lz	0	0
+solid.rar	b.txt	664	008C580E	OK	lz	0	1
+solid.rar	s.txt	77	DE63ABBD	OK	stored	0	1
+solid.rar	c.txt	330	48B143E8	OK	lz	0	1
+solid.rar	empty.txt	0	00000000	OK	lz	0	1
+solid.rar	d.txt	50	AE4F44E0	OK	lz	0	1
+fail_distance.rar	a.bin	80	F20EB697	InvalidMatchDistance	lz	6	0
+fail_distance.rar	b.bin	40	46A19746	OK	lz	6	1
+fail_unknown.rar	a.bin	60	02A3ACAA	UnsupportedCompression	lz	6	0
+fail_unknown.rar	b.bin	25	68A3C461	OK	lz	6	1
+fail_record.rar	a.bin	100	57DED3CE	CorruptData	lz	6	0
+fail_record.rar	b.bin	25	5895B2EB	OK	lz	6	1
+fail_pending.rar	a.bin	60	BE59DEF2	CorruptData	lz	6	0
+fail_pending.rar	b.bin	35	BB8336B9	OK	lz	6	1
+fail_short.rar	a.bin	200	E1B335BD	InputBufferUnderflow	lz	6	0
+fail_short.rar	b.bin	60	16919A41	OK	lz	6	1
+fail_past.rar	a.bin	1000	7EEC346B	CorruptData	lz	6	0
+held0.rar	data.bin	4190213	3A906B22	OK	lz	6	0
+held1.rar	data.bin	4190214	DD38D9D9	AllocationLimitExceeded	lz	6	0

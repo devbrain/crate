@@ -29,6 +29,9 @@ public:
     void set_dictionary_size(size_t size);
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     static constexpr size_t MINDICSIZE = 1 << 10;   // 1KB min
     static constexpr size_t MAXDICSIZE = 1 << 22;   // 4MB max
     static constexpr int MAXDICBITS = 22;
@@ -79,8 +82,9 @@ private:
     void init_state();
 
     // Huffman helpers
-    bool try_read_huffman_symbol(const byte*& ptr, const byte* end,
-                                  const huffman_tree& tree, u16& symbol);
+    // False when more input is needed; CorruptData for a code the tree lacks.
+    result_t<bool> try_read_huffman_symbol(const byte*& ptr, const byte* end, bool final,
+                                           const huffman_tree& tree, u16& symbol);
     result_t<bool> build_huffman_tree(std::vector<u8>& widths, int max_width, huffman_tree& tree);
 
     // State machine

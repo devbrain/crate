@@ -1,5 +1,6 @@
 #include "test_streaming.hh"
 #include <crate/compression/lzw.hh>
+#include <crate/compression/stuffit_lzw.hh>
 
 using namespace crate;
 
@@ -99,4 +100,59 @@ TEST_CASE("Crunched ARC carries RLE90 escapes and pending runs across LZW calls"
     input = codes({0x90, 0, 0x90, 0});
     input.insert(input.begin(), 12);
     crate::test::check_splits(decoder, input, {0x90,0x90});
+}
+
+TEST_CASE("StuffIt LZW grows to 14-bit codes and skips the rest of a code group after a clear") {
+    // compress(1) block mode writes codes in groups of eight; a clear ends its group,
+    // and the group's unused codes are filler.
+    crate::test::lsb_bit_writer writer;
+    byte_vector expected;
+    unsigned width = 9;
+    unsigned in_group = 0;
+    auto put = [&](unsigned code) {
+        writer.push_bits(code, width);
+        in_group = (in_group + 1) % 8;
+    };
+    auto clear = [&](unsigned filler) {
+        put(256);
+        while (in_group) put(filler);
+        width = 9;
+    };
+    SUBCASE("Short stream at every split") {
+        for (byte value : byte_vector{'a', 'b', 'c'}) {
+            put(value);
+            expected.push_back(value);
+        }
+        put(257);  // "ab"
+        expected.insert(expected.end(), {'a', 'b'});
+        clear('#');
+        put('x');
+        put(257);  // "x" + first byte of itself
+        put('y');
+        expected.insert(expected.end(), {'x', 'x', 'x', 'y'});
+        lzw_decompressor decoder(lzw_decompressor::format::stuffit);
+        crate::test::check_splits(decoder, writer.finish(), expected);
+    }
+    SUBCASE("Full 14-bit table") {
+        for (unsigned i = 0; i < (1u << 14) + 20; ++i) {
+            if (width < 14 && i + 257 == (1u << width) + 1) ++width;
+            const byte value = static_cast<byte>('a' + i % 23);
+            put(value);
+            expected.push_back(value);
+        }
+        REQUIRE(width == 14);
+        REQUIRE(in_group != 0);
+        clear(0x3fff);
+        put('!');
+        expected.push_back('!');
+        const auto input = writer.finish();
+        stuffit_lzw_decompressor decoder;
+        CHECK_FALSE(decoder.requires_output_size());
+        CHECK(crate::test::decompress_chunked(decoder, input, 3, 5) == expected);
+        decoder.reset();
+        byte_vector output(expected.size() + 64);
+        REQUIRE(decoder.decompress(input, output).value() == expected.size());
+        output.resize(expected.size());
+        CHECK(output == expected);
+    }
 }

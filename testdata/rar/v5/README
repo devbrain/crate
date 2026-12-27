@@ -1,0 +1,138 @@
+Crafted RAR5 fixtures (unpack versions 50 and 70), written by make_v5.py with its own
+encoder from the format's description; its docstring says how. Run `python3 -I make_v5.py`
+to write them again: the output is the same each time.
+
+Each member below gives the size and MD5 of the bytes `unrar x -kb` (unrar 7.00) writes,
+the verdict of `unrar t`, and Crate's result: "same" when Crate extracts those bytes, else
+its error code. Where the data is damaged, the stored CRC32 is that of the bytes the
+specification lets a decoder produce (zero bytes for a refused match, unfiltered bytes for
+a refused filter), so `unrar t` passes where unrar decodes the same; Crate reports the
+error. unrar 7.00 decodes on through damage that is an error in Crate, so after a failed
+member of a solid archive its state can differ from Crate's (cut1.txt).
+
+v70.rar (version 70)
+  frac.txt             700000  47eb91e6fff27a4ede4c792ac2c198eb  OK               Crate: same
+  compat.txt            20000  fa6bb69bcbab0882f79fc3704f22b94a  OK               Crate: same
+  short70.txt            1480  a431ac1112bbbc99da9b3ca4d0c1b939  OK               Crate: same
+
+window5.rar (version 50, 128 KiB dictionary, reach 256 KiB)
+  wrap.txt             600342  3d829998bf8532dd3ab163f0b33b3c7d  OK               Crate: same
+
+filters5.rar
+  filters.bin           18617  9cc67343d466ed1ff2976f45858bd5f4  OK               Crate: same
+
+solid5.rar (solid)
+  a.txt                  5000  6e1a4fe7cbe5d8236ad4b85171be4fa4  OK               Crate: same
+  b.txt                  1682  0b352f2bb54d5368803c871e57a1dc43  OK               Crate: same
+  stored.txt               96  1519e3b4f92b5728276dd6241154733a  OK               Crate: same
+  empty.txt                 0  d41d8cd98f00b204e9800998ecf8427e  OK               Crate: same
+  zero.bin                  0  d41d8cd98f00b204e9800998ecf8427e  OK               Crate: same
+  c.txt                    69  39976b3745d5a129edf805a42e5ab1db  OK               Crate: same
+  d.bin                   600  d997aa252dd09646363ff06ba29196eb  OK               Crate: same
+  e.txt                     5  2ecdde3959051d913f61b14579ea136d  OK               Crate: same
+  f.txt                     5  1d4a9005d8bc937187f4c086ab5137c2  OK               Crate: same
+
+failed5.rar (solid: each failing member is followed by one that uses the state it left)
+  gap0.txt                  5  2ecdde3959051d913f61b14579ea136d  checksum error   Crate: CorruptData
+  gap1.txt                  3  902fbdd2b1df0c4f70b4a5d23525e932  OK               Crate: same
+  tables0.txt               4  3f6f55ba521257932bb08684e0181fa1  checksum error   Crate: CorruptData
+  tables1.txt               3  b508680bae35614a88cafdb489b17aeb  OK               Crate: same
+  baddist0.txt             11  0541835e9437d235f0a4c73bc6304f53  OK               Crate: InvalidMatchDistance
+  baddist1.txt              4  025e4da7edac35ede583f5e8d51aa7ec  OK               Crate: same
+  cut0.txt                  6  137c37992e67cea290d8d3b84add6266  checksum error   Crate: InputBufferUnderflow
+  cut1.txt                  3  a53108f7543b75adbb34afc035d4cdf6  checksum error   Crate: 3 bytes f8354de67d79a99e880000c5f3cae57d
+  after0.txt                8  d9a22d7a8178d5b42a8750123cbfe5b1  OK               Crate: same
+  after1.txt                8  d9a22d7a8178d5b42a8750123cbfe5b1  OK               Crate: same
+
+damaged5.rar (each member alone; Crate's results are rar5.md section 9)
+  far.bin                  10  8bbce4c4ed09fe9b07eefae7a9ecd07f  OK               Crate: InvalidMatchDistance
+  unset.bin                 7  e4696012d975cf5515d6da24ac400e97  OK               Crate: InvalidMatchDistance
+  repeat.bin                2  eb430691fe30d16070b5a144c3d3303c  OK               Crate: InvalidMatchDistance
+  reach.bin            264026  d0ea9b11778c1423880533c0fe1aebb2  OK               Crate: InvalidMatchDistance
+  check.bin                 0  d41d8cd98f00b204e9800998ecf8427e  checksum error   Crate: CorruptData
+  size4.bin                 0  d41d8cd98f00b204e9800998ecf8427e  checksum error   Crate: CorruptData
+  zerotables.bin            1  cfcd208495d565ef66e7dff9f98764da  checksum error   Crate: CorruptData
+  notables.bin              0  d41d8cd98f00b204e9800998ecf8427e  checksum error   Crate: CorruptData
+  zerofirst.bin             0  d41d8cd98f00b204e9800998ecf8427e  checksum error   Crate: CorruptData
+  short.bin                 5  4f09daa9d95bcb166a302407a0e0babe  OK               Crate: CorruptData
+  overrun.bin               7  1e46e1861cfdae9068a5a4114c60ab03  OK               Crate: CorruptData
+  past64k.bin               2  08d6d8834ad9ec87b1dc7ec8148e7a1f  OK               Crate: same
+  past64k1.bin              2  08d6d8834ad9ec87b1dc7ec8148e7a1f  OK               Crate: CorruptData
+  firstrepeat.bin           3  e009658ab3ee347186cc3979a2db0de2  checksum error   Crate: CorruptData
+  oversubscribed.bin        2  e03ce0c395f5aede2ad9458ff2219985  checksum error   Crate: CorruptData
+  undefined.bin             3  967fbf54ceb85f7b23d010c82a715131  OK               Crate: CorruptData
+  type5.bin                 4  17dd6919f5930ea8bd58fecbafd7eb7b  checksum error   Crate: UnsupportedCompression
+  len0.bin                  8  4783e784b4fa2fba9e4d6502dbc64f8f  OK               Crate: CorruptData
+  len4m.bin                 8  4783e784b4fa2fba9e4d6502dbc64f8f  OK               Crate: CorruptData
+  pastend.bin               4  cb08ca4a7bb5f9683c19133a84872ca7  checksum error   Crate: CorruptData
+  reachfilter.bin           0  d41d8cd98f00b204e9800998ecf8427e  checksum error   Crate: CorruptData
+  overlap.bin              10  1bdac651b1f28fad339f5dcee106804d  OK               Crate: CorruptData
+  cut.bin                   6  137c37992e67cea290d8d3b84add6266  checksum error   Crate: InputBufferUnderflow
+
+limits5.rar
+  huge.bin                300  10a87e3b65987d985fca361a7d091584  checksum error   Crate: CorruptData
+  nosize.bin          2093598  8a9287d4bac133249d98a4f0e8431957  OK               Crate: same
+  version2.bin              -  (no output)                       "Unknown method" Crate: UnsupportedVersion
+  dict66g.bin               -  (no output)                       "Unknown method" Crate: UnsupportedVersion
+  method6.bin               8  734ee4ed5be0e6af22716ee09a3b8b0f  OK               Crate: same
+
+bigger5.rar (solid)
+  small.txt                 3  900150983cd24fb0d6963f7d28e17f72  OK               Crate: same
+  bigger.txt                0  d41d8cd98f00b204e9800998ecf8427e  "Not enough memory" Crate: CorruptData
+
+refused5.rar (solid)
+  first.txt                 3  900150983cd24fb0d6963f7d28e17f72  OK               Crate: same
+  refused.bin               -  (no output)                       "Unknown method" Crate: UnsupportedVersion
+  third.txt                 -  (not reached: unrar stops)        -                Crate: InvalidMatchDistance
+  after.txt, copy.txt    Crate extracts AB twice
+  large.bin              Crate reports AllocationLimitExceeded
+  fresh.txt, near.txt    Crate extracts CD twice
+  far.txt                Crate reports InvalidMatchDistance
+  zeros.bin              Crate extracts three zeros
+
+pending5.rar (unrar -mt1; its default mode differs, below)
+  one_block_9000.bin     9000  b3d2867fb6ea5beb15e5f49cd19c19f2  OK               Crate: same
+  sparse_9000.bin      270030  9dc05513a723528ad6fbf4c0cefb8b8a  OK               Crate: same
+  blocks_90x100.bin      9000  b3d2867fb6ea5beb15e5f49cd19c19f2  OK               Crate: same
+  late_9000.bin         74553  c3a166e18f1b0f6ebe8cb133d7119248  OK               Crate: same
+
+Members that differ from plain extraction:
+
+  frac.txt     264 KiB dictionary (exponent 1, fraction 1): reach and window of 270,336
+               bytes; three matches of exactly that distance, the window wrapping twice.
+               Its code tables give codes to distance slots 64-79, which the data never
+               uses.
+  compat.txt   version 70 header with bit 20 (version 50 data, 64 distance slots).
+  wrap.txt     matches of distance 0x40000 across wraps, and distances 0x100, 0x101,
+               0x2000, 0x2001, 0x40000 at the length-bonus thresholds.
+  filters.bin  x86 (E8, and E8/E9) twice, ARM, delta with 3, 32 and 1 channels; the first
+               three are pending at once, with number fields of 2, 3 and 4 bytes; the
+               last ends at the end of the file.
+  b.txt        starts with symbol 257, a history match and a match into a.txt, in a block
+               without tables.
+  zero.bin     size 0, compressed: its data sends the tables c.txt's first block uses.
+  d.bin        x86 filter at file offset 0 of a later solid member; smaller dictionary.
+  e.txt        declares 5 bytes and decodes 9; f.txt copies the 4 past the size.
+  gap0.txt     a check byte mismatch after 5 of 10 bytes; gap1.txt copies them.
+  tables0.txt  its second block's length list starts with a repeat; tables1.txt uses the
+               codes of tables0's first block.
+  baddist0.txt a match before the first byte in the middle; baddist1.txt copies the
+               bytes after it.
+  cut0.txt     data cut 6 bytes short; cut1.txt copies the first 3 bytes it decoded.
+  after0.txt   a bad block header after the last byte, which is not an error.
+  zerofirst.bin a first block of size 0 without tables, then a block with tables and
+               "hello": the first block must send the tables (rar5.md section 4).
+  past64k.bin  65,536 bytes decoded past the size (allowed); past64k1.bin 65,537.
+  huge.bin     1 GiB dictionary, 2^30 - 1 bytes declared, 300 decoded.
+  nosize.bin   unknown size (file flag 0x0008), 1 GiB dictionary. The size field
+               holds 1 GiB + 1 and is ignored.
+  third.txt    the refused member cuts off earlier match sources. Only bytes decoded
+               after the refusal can be copied. The same rule applies after large.bin.
+  pending5.rar 9,000 delta filters of one byte each, each block decoded right after its
+               definition, so at most one filter is pending at once (rar5.md section
+               7.2): in one block (one_block_9000), 30 bytes apart in one block
+               (sparse_9000), in blocks of 100 (blocks_90x100), and the same after 65,553
+               bytes without filters (late_9000). Their results do not depend on the
+               output's pieces (section 8). unrar 7.00's default mode writes 9,500 bytes for
+               blocks_90x100.bin and 75,061 bytes for late_9000.bin, with checksum errors;
+               -mt1 extracts all four as above (section 11).

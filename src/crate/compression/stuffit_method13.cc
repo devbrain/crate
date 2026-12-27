@@ -1,6 +1,7 @@
 #include <crate/compression/stuffit_method13.hh>
 #include <crate/core/decode_cursor.hh>
 #include <algorithm>
+#include <optional>
 
 namespace crate {
 
@@ -288,8 +289,7 @@ stuffit_method13_decompressor::huffman_table::huffman_table() {
 }
 
 void stuffit_method13_decompressor::huffman_table::clear() {
-    tree_.assign(MAX_SYMBOLS * 2, 0);
-    num_symbols_ = 0;
+    tree_.assign(TREE_SLOTS, 0);
     next_free_ = 2;
 }
 
@@ -304,19 +304,19 @@ void stuffit_method13_decompressor::huffman_table::add_code(u32 code, int len, i
         node = static_cast<size_t>(tree_[node + bit]);
     }
     size_t bit = (code >> (len - 1)) & 1;
-    tree_[node + bit] = static_cast<int>(num_symbols_) * 2 + symbol;
+    tree_[node + bit] = static_cast<int>(TREE_SLOTS) + symbol;
 }
 
-void stuffit_method13_decompressor::huffman_table::init_from_lengths(
-    const int* lengths, size_t num_symbols, bool lsb_first) {
+bool stuffit_method13_decompressor::huffman_table::init_from_lengths(
+    const int* lengths, size_t num_symbols) {
 
     clear();
-    num_symbols_ = num_symbols;
 
     // Count codes per length
-    std::array<size_t, 32> bl_count{};
+    std::array<size_t, MAX_CODE_LENGTH + 1> bl_count{};
     size_t max_len = 0;
     for (size_t i = 0; i < num_symbols; i++) {
+        if (lengths[i] > MAX_CODE_LENGTH) return false;
         if (lengths[i] > 0) {
             bl_count[static_cast<size_t>(lengths[i])]++;
             if (static_cast<size_t>(lengths[i]) > max_len) {
@@ -325,12 +325,15 @@ void stuffit_method13_decompressor::huffman_table::init_from_lengths(
         }
     }
 
-    // Generate starting code for each length
-    std::array<u32, 32> next_code{};
-    u32 code = 0;
+    // Generate starting code for each length. Over-subscribed lengths would give
+    // codes that repeat or extend earlier ones, which XADMaster rejects as a prefix
+    // conflict; refusing them keeps the tree a canonical code that fits TREE_SLOTS.
+    std::array<u32, MAX_CODE_LENGTH + 1> next_code{};
+    u64 code = 0;
     for (size_t bits = 1; bits <= max_len; bits++) {
-        code = (code + static_cast<u32>(bl_count[bits - 1])) << 1;
-        next_code[bits] = code;
+        code = (code + bl_count[bits - 1]) << 1;
+        if (code + bl_count[bits] > (u64{1} << bits)) return false;
+        next_code[bits] = static_cast<u32>(code);
     }
 
     // Assign codes to symbols
@@ -338,24 +341,22 @@ void stuffit_method13_decompressor::huffman_table::init_from_lengths(
         int len = lengths[i];
         if (len > 0) {
             u32 c = next_code[static_cast<size_t>(len)]++;
-            // Reverse bits if LSB first
-            if (lsb_first) {
-                u32 rev = 0;
-                for (int b = 0; b < len; b++) {
-                    rev = (rev << 1) | ((c >> b) & 1);
-                }
-                c = rev;
+            // add_code takes the first bit read in bit 0; the stream sends the
+            // canonical code's high bit first.
+            u32 rev = 0;
+            for (int b = 0; b < len; b++) {
+                rev = (rev << 1) | ((c >> b) & 1);
             }
-            add_code(c, len, static_cast<int>(i));
+            add_code(rev, len, static_cast<int>(i));
         }
     }
+    return true;
 }
 
 void stuffit_method13_decompressor::huffman_table::init_from_explicit_codes(
     const int* codes, const int* lengths, size_t num_symbols) {
 
     clear();
-    num_symbols_ = num_symbols;
 
     for (size_t i = 0; i < num_symbols; i++) {
         if (lengths[i] > 0) {
@@ -365,26 +366,27 @@ void stuffit_method13_decompressor::huffman_table::init_from_explicit_codes(
 }
 
 template<typename Reader>
-int stuffit_method13_decompressor::huffman_table::decode(Reader& reader) const {
+result_t<bool> stuffit_method13_decompressor::huffman_table::decode(Reader& reader, int& symbol) const {
     size_t node = 0;
-    for (unsigned depth = 1; depth <= 32 && node < num_symbols_ * 2; ++depth) {
+    for (unsigned depth = 1; depth <= MAX_CODE_LENGTH; ++depth) {
         u32 prefix = 0;
-        if (!reader.try_peek_bits(depth, prefix)) return -1;
+        if (!reader.try_peek_bits(depth, prefix)) return false;
         node = static_cast<size_t>(tree_[node + (prefix >> (depth - 1))]);
-        if (node >= num_symbols_ * 2) {
+        if (node >= TREE_SLOTS) {
             reader.remove_bits(depth);
-            return static_cast<int>(node - num_symbols_ * 2);
+            symbol = static_cast<int>(node - TREE_SLOTS);
+            return true;
         }
-        if (node == 0) return -2;  // Invalid code
+        if (node == 0) break;
     }
-    return -2;
+    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt method 13 Huffman code matches no symbol"});
 }
 
 // ============================================================================
 // Dynamic table parsing - matching original XADMaster algorithm
 // ============================================================================
 
-int stuffit_method13_decompressor::try_parse_dynamic_table(
+result_t<bool> stuffit_method13_decompressor::try_parse_dynamic_table(
     const byte*& ptr, const byte* end,
     huffman_table& table, size_t num_codes) {
 
@@ -399,6 +401,13 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
     }
 
     bit_lookahead br{reader_, ptr, end};
+    // Store the current length for this symbol and move to the next one.
+    auto store_length = [&] {
+        if (dyn_state_.index < dyn_state_.num_codes) {
+            dyn_state_.lengths[dyn_state_.index] = dyn_state_.length;
+        }
+        dyn_state_.index++;
+    };
 
     while (dyn_state_.index < dyn_state_.num_codes) {
         // If we have pending repeats, handle them
@@ -413,7 +422,7 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
         if (dyn_state_.reading_extra) {
             u32 extra;
             if (!reader_.try_read_bits(ptr, end, static_cast<unsigned>(dyn_state_.extra_bits_needed), extra)) {
-                return 0;  // Need more input
+                return false;
             }
 
             // Case 34: conditional advance
@@ -439,20 +448,15 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
             // If we handled the case, continue
             if (dyn_state_.repeat_count > 0) continue;
 
-            // Set current symbol's length (end of loop iteration)
-            if (dyn_state_.index < dyn_state_.num_codes) {
-                dyn_state_.lengths[dyn_state_.index] = dyn_state_.length;
-            }
-            dyn_state_.index++;
+            store_length();
             continue;
         }
 
         // Decode meta symbol
-        int meta = meta_code_.decode(br);
-        if (meta < 0) {
-            if (meta == -1) return 0;  // Need more input
-            return -1;  // Error
-        }
+        int meta = 0;
+        auto decoded = meta_code_.decode(br, meta);
+        if (!decoded) return crate::make_unexpected(decoded.error());
+        if (!*decoded) return false;
 
         switch (meta) {
             case 31:  // Set length to -1 (invalid/unused)
@@ -484,17 +488,14 @@ int stuffit_method13_decompressor::try_parse_dynamic_table(
                 break;
         }
 
-        // Set current symbol's length
-        if (dyn_state_.index < dyn_state_.num_codes) {
-            dyn_state_.lengths[dyn_state_.index] = dyn_state_.length;
-        }
-        dyn_state_.index++;
+        store_length();
     }
 
     // Complete - build the table
-    table.init_from_lengths(dyn_state_.lengths.data(), dyn_state_.num_codes, true);
+    const bool valid = table.init_from_lengths(dyn_state_.lengths.data(), dyn_state_.num_codes);
     dyn_state_.lengths.clear();
-    return 1;  // Done
+    if (!valid) return crate::make_unexpected(error{error_code::CorruptData, "StuffIt method 13 code lengths are invalid"});
+    return true;
 }
 
 // ============================================================================
@@ -524,6 +525,7 @@ void stuffit_method13_decompressor::reset() {
     window_.assign(WINDOW_SIZE, byte{0});
     window_pos_ = 0;
 
+    match_length_bits_ = 0;
     match_length_ = 0;
     match_offset_ = 0;
     match_copied_ = 0;
@@ -531,6 +533,12 @@ void stuffit_method13_decompressor::reset() {
 }
 
 result_t<stream_result> stuffit_method13_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> stuffit_method13_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -538,6 +546,29 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
     detail::decode_cursor io(input, output);
 
     bit_lookahead br{reader_, io.in, io.in_end};
+    auto short_input = [&]() -> result_t<stream_result> {
+        if (input_finished) {
+            return crate::make_unexpected(error{error_code::InputBufferUnderflow, "StuffIt method 13 stream ends early"});
+        }
+        return io.need_input();
+    };
+    // A match cut at final input may start in the bits that pad the last byte of a
+    // stream without an end code. Once the output window is full the caller may have all
+    // it asked for, as The Unarchiver stops at the declared size, so the decoder asks for
+    // room; given room, the match is cut.
+    auto short_match = [&]() -> result_t<stream_result> {
+        if (input_finished && io.out == io.out_end) return io.need_output();
+        return short_input();
+    };
+    // Parses one dynamic table, then moves on to `next`; a result ends the call.
+    auto parse_table = [&](huffman_table& table, size_t num_codes, const char* failure,
+                           state next) -> std::optional<result_t<stream_result>> {
+        auto parsed = try_parse_dynamic_table(io.in, io.in_end, table, num_codes);
+        if (!parsed) return crate::make_unexpected(error{error_code::CorruptData, failure});
+        if (!*parsed) return short_input();
+        state_ = next;
+        return std::nullopt;
+    };
 
     while (state_ != state::DONE) {
         switch (state_) {
@@ -559,17 +590,18 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 } else if (code_type_ >= 1 && code_type_ <= 5) {
                     state_ = state::BUILD_STATIC_TABLES;
                 } else {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid method 13 code type"});
+                    return crate::make_unexpected(error{error_code::CorruptData, "StuffIt method 13 code type is invalid"});
                 }
                 break;
             }
 
             case state::BUILD_STATIC_TABLES: {
+                // The built-in tables are valid prefix codes.
                 size_t table_idx = static_cast<size_t>(code_type_ - 1);
-                first_code_.init_from_lengths(FirstCodeLengths[table_idx], 321, true);
-                second_code_.init_from_lengths(SecondCodeLengths[table_idx], 321, true);
-                offset_code_.init_from_lengths(OffsetCodeLengths[table_idx],
-                                                static_cast<size_t>(OffsetCodeSize[table_idx]), true);
+                (void)first_code_.init_from_lengths(FirstCodeLengths[table_idx], 321);
+                (void)second_code_.init_from_lengths(SecondCodeLengths[table_idx], 321);
+                (void)offset_code_.init_from_lengths(OffsetCodeLengths[table_idx],
+                                                      static_cast<size_t>(OffsetCodeSize[table_idx]));
                 state_ = state::DECODE_SYMBOL;
                 break;
             }
@@ -580,59 +612,42 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 break;
             }
 
-            case state::PARSE_FIRST_CODE: {
-                int result = try_parse_dynamic_table(io.in, io.in_end, first_code_, 321);
-                if (result == 0) {
-                    return io.need_input();
+            case state::PARSE_FIRST_CODE:
+                if (auto stop = parse_table(first_code_, 321, "Failed to parse first code table",
+                                            state::PARSE_SECOND_CODE)) {
+                    return *stop;
                 }
-                if (result < 0) {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse first code table"});
-                }
-                state_ = state::PARSE_SECOND_CODE;
                 break;
-            }
 
-            case state::PARSE_SECOND_CODE: {
+            case state::PARSE_SECOND_CODE:
                 if (reuse_first_as_second_) {
                     second_code_ = first_code_;
                     state_ = state::PARSE_OFFSET_CODE;
-                } else {
-                    int result = try_parse_dynamic_table(io.in, io.in_end, second_code_, 321);
-                    if (result == 0) {
-                        return io.need_input();
-                    }
-                    if (result < 0) {
-                        return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse second code table"});
-                    }
-                    state_ = state::PARSE_OFFSET_CODE;
+                } else if (auto stop = parse_table(second_code_, 321, "Failed to parse second code table",
+                                                   state::PARSE_OFFSET_CODE)) {
+                    return *stop;
                 }
                 break;
-            }
 
-            case state::PARSE_OFFSET_CODE: {
-                int result = try_parse_dynamic_table(io.in, io.in_end, offset_code_, offset_code_size_);
-                if (result == 0) {
-                    return io.need_input();
+            case state::PARSE_OFFSET_CODE:
+                if (auto stop = parse_table(offset_code_, offset_code_size_, "Failed to parse offset code table",
+                                            state::DECODE_SYMBOL)) {
+                    return *stop;
                 }
-                if (result < 0) {
-                    return crate::make_unexpected(error{error_code::CorruptData, "Failed to parse offset code table"});
-                }
-                state_ = state::DECODE_SYMBOL;
                 break;
-            }
 
             case state::DECODE_SYMBOL: {
                 huffman_table& curr_code = use_first_code_ ? first_code_ : second_code_;
-                int sym = curr_code.decode(br);
-                if (sym < 0) {
-                    if (sym == -1) {
-                        if (input_finished) {
-                            state_ = state::DONE;
-                            return io.done();
-                        }
-                        return io.need_input();
+                int sym = 0;
+                auto decoded = curr_code.decode(br, sym);
+                if (!decoded) return crate::make_unexpected(decoded.error());
+                if (!*decoded) {
+                    // At final input a stream may stop without its end code.
+                    if (input_finished) {
+                        state_ = state::DONE;
+                        return io.done();
                     }
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid Huffman code"});
+                    return io.need_input();
                 }
 
                 if (sym < 0x100) {
@@ -644,10 +659,9 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                     if (sym < 0x13e) {
                         match_length_ = static_cast<size_t>(sym) - 0x100 + 3;
                         state_ = state::DECODE_OFFSET;
-                    } else if (sym == 0x13e) {
-                        state_ = state::READ_MATCH_LENGTH_10;
-                    } else if (sym == 0x13f) {
-                        state_ = state::READ_MATCH_LENGTH_15;
+                    } else {
+                        match_length_bits_ = sym == 0x13e ? 10 : 15;
+                        state_ = state::READ_MATCH_LENGTH;
                     }
                 } else {
                     // End of stream (0x140)
@@ -664,20 +678,10 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
                 state_ = state::DECODE_SYMBOL;
                 break;
 
-            case state::READ_MATCH_LENGTH_10: {
+            case state::READ_MATCH_LENGTH: {
                 u32 len;
-                if (!reader_.try_read_bits(io.in, io.in_end, 10, len)) {
-                    return io.need_input();
-                }
-                match_length_ = static_cast<size_t>(len) + 65;
-                state_ = state::DECODE_OFFSET;
-                break;
-            }
-
-            case state::READ_MATCH_LENGTH_15: {
-                u32 len;
-                if (!reader_.try_read_bits(io.in, io.in_end, 15, len)) {
-                    return io.need_input();
+                if (!reader_.try_read_bits(io.in, io.in_end, match_length_bits_, len)) {
+                    return short_match();
                 }
                 match_length_ = static_cast<size_t>(len) + 65;
                 state_ = state::DECODE_OFFSET;
@@ -685,12 +689,11 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
             }
 
             case state::DECODE_OFFSET: {
-                int bit_len = offset_code_.decode(br);
-                if (bit_len < 0) {
-                    if (bit_len == -1) {
-                        return io.need_input();
-                    }
-                    return crate::make_unexpected(error{error_code::CorruptData, "Invalid offset code"});
+                int bit_len = 0;
+                auto decoded = offset_code_.decode(br, bit_len);
+                if (!decoded) return crate::make_unexpected(error{error_code::CorruptData, "StuffIt method 13 offset code is invalid"});
+                if (!*decoded) {
+                    return short_match();
                 }
 
                 if (bit_len == 0) {
@@ -711,7 +714,7 @@ result_t<stream_result> stuffit_method13_decompressor::decompress_some(
             case state::READ_OFFSET_EXTRA: {
                 u32 extra;
                 if (!reader_.try_read_bits(io.in, io.in_end, static_cast<unsigned>(offset_bits_), extra)) {
-                    return io.need_input();
+                    return short_match();
                 }
                 match_offset_ = (1u << offset_bits_) + extra + 1;
                 match_copied_ = 0;

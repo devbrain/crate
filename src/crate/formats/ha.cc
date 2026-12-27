@@ -1,7 +1,10 @@
 #include <crate/formats/ha.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/core/dos_time.hh>
+#include <crate/core/path.hh>
+#include <crate/formats/member_table.hh>
 #include <bstream/span_reader.hh>
-#include <crate/formats/decode_member.hh>
+#include <crate/core/growing_output.hh>
 #include <crate/compression/ha.hh>
 #include <crate/core/crc.hh>
 #include <utility>
@@ -19,93 +22,67 @@ namespace crate {
             SPECIAL = 0x0F // Special entry (symlink, device, etc.)
         };
 
+        // What extraction needs; the path, name and time live only in the listing.
         struct FileHeader {
-            u8 version = 0;
             u8 method = 0;
             u32 compressed_size = 0;
             u32 original_size = 0;
             u32 crc32 = 0;
-            dos_date_time datetime{};
-            std::string path;
-            std::string name;
-
-            [[nodiscard]] std::string full_path() const {
-                if (path.empty()) return name;
-                return path + "/" + name;
-            }
-
-            [[nodiscard]] bool is_directory() const {
-                return method == DIR;
-            }
+            u64 data_offset = 0; // Where the stored bytes start; the caller's entry does not decide.
         };
     }
 
     struct ha_archive::impl {
         byte_vector data_;
-        std::vector <ha::FileHeader> members_;
-        std::vector <file_entry> files_;
+        detail::member_table<ha::FileHeader> members_;
     };
 
-    ha_archive::ha_archive()
-        : pimpl_(std::make_unique <impl>()) {}
-
-    ha_archive::~ha_archive() = default;
-
-    result_t<std::unique_ptr<ha_archive>> ha_archive::open(byte_span data) {
-        return archive_loader::open<ha_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<ha_archive>> ha_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<ha_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<ha_archive>> ha_archive::open(std::istream& stream) {
-        return archive_loader::open<ha_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& ha_archive::files() const { return pimpl_->files_; }
+    CRATE_DEFINE_BUFFERED_ARCHIVE(ha_archive)
 
     result_t <byte_vector> ha_archive::extract(const file_entry& entry) {
-        if (entry.folder_index >= pimpl_->members_.size()) {
-            return crate::make_unexpected(error{error_code::FileNotInArchive});
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        const auto& member = **found;
+        auto compressed = detail::member_payload(pimpl_->data_, member.data_offset, member.compressed_size);
+        if (!compressed) return crate::make_unexpected(compressed.error());
+        if (auto size = detail::check_member_size(member.original_size); !size) {
+            return crate::make_unexpected(size.error());
         }
 
-        const auto& member = pimpl_->members_[entry.folder_index];
-        if (entry.folder_offset + member.compressed_size > pimpl_->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
         byte_vector output;
 
         switch (member.method) {
-            case ha::CPY:
-                output.assign(compressed.begin(), compressed.end());
+            case ha::CPY: {
+                auto stored = detail::copy_stored(*compressed, member.original_size, "HA");
+                if (!stored) return crate::make_unexpected(stored.error());
+                output = std::move(*stored);
                 break;
+            }
 
+            // Directories and special entries (links, devices) hold no data.
             case ha::DIR:
-                // Directory entry, no data
+            case ha::SPECIAL:
+                detail::report_member(byte_progress_cb_, entry, 0);
                 return byte_vector{};
 
+            // As in HA, a member that declares no bytes is not decoded.
             case ha::ASC: {
-                auto result = detail::decode_member(ha_asc_decompressor{},
-                                                     compressed, member.original_size);
+                if (!member.original_size) break;
+                ha_asc_decompressor decoder;
+                auto result = detail::decode_member(decoder, *compressed, member.original_size,
+                                                    detail::member_end::exact, output);
                 if (!result) return crate::make_unexpected(result.error());
-                output = std::move(*result);
                 break;
             }
 
             case ha::HSC: {
-                auto result = detail::decode_member(ha_hsc_decompressor{},
-                                                     compressed, member.original_size);
+                if (!member.original_size) break;
+                ha_hsc_decompressor decoder;
+                auto result = detail::decode_member(decoder, *compressed, member.original_size,
+                                                    detail::member_end::exact, output);
                 if (!result) return crate::make_unexpected(result.error());
-                output = std::move(*result);
                 break;
             }
-
-            case ha::SPECIAL:
-                // Special entry (symlink, etc.), skip
-                return byte_vector{};
 
             default:
                 return crate::make_unexpected(error{
@@ -114,55 +91,45 @@ namespace crate {
                 });
         }
 
-        // Verify CRC-32
-        u32 calc_crc = eval_crc_32(output);
-        if (calc_crc != member.crc32) {
-            return crate::make_unexpected(error{error_code::InvalidChecksum, "CRC-32 mismatch"});
+        if (auto sum = detail::check_checksum(eval_crc_32(output), member.crc32, "HA CRC-32"); !sum) {
+            return crate::make_unexpected(sum.error());
         }
-
-        // Report byte-level progress
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, output.size(), output.size());
-        }
-
+        detail::report_member(byte_progress_cb_, entry, output.size());
         return output;
     }
 
     void_result_t ha_archive::parse() try {
         bstream::span_reader input(pimpl_->data_, bstream::endian::little);
-        if (input.remaining() < 4) return make_unexpected(error{error_code::TruncatedArchive});
-        if (input.read<u8>() != ha::MAGIC[0] || input.read<u8>() != ha::MAGIC[1]) {
+        if (input.remaining() < 2 || input.read<u8>() != ha::MAGIC[0] || input.read<u8>() != ha::MAGIC[1]) {
             return make_unexpected(error{error_code::InvalidSignature, "Not a HA archive"});
+        }
+        if (input.remaining() < 2) {
+            return make_unexpected(error{error_code::TruncatedArchive, "HA archive ends before its member count"});
         }
         const auto file_count = input.read<u16>();
         for (u16 i = 0; i < file_count && input.remaining(); ++i) {
             ha::FileHeader member;
-            const auto type = input.read<u8>();
-            member.version = type >> 4;
-            member.method = type & 0x0f;
+            file_entry entry;
+            member.method = input.read<u8>() & 0x0f; // The high four bits hold the version.
             member.compressed_size = input.read<u32>();
             member.original_size = input.read<u32>();
             member.crc32 = input.read<u32>();
-            member.datetime.date = input.read<u16>();
-            member.datetime.time = input.read<u16>();
-            member.path = input.read_cstring();
-            member.name = input.read_cstring();
+            entry.datetime = detail::unix_to_dos_datetime(input.read<u32>());
+            const auto path = input.read_cstring();
+            const auto name = input.read_cstring();
             input.skip(input.read<u8>()); // Machine-specific data
-
-            if (!member.is_directory() && member.method != ha::SPECIAL) {
-                file_entry entry;
-                entry.name = member.full_path();
-                entry.uncompressed_size = member.original_size;
-                entry.compressed_size = member.compressed_size;
-                entry.datetime = member.datetime;
-                entry.folder_index = static_cast <u32>(pimpl_->members_.size());
-                entry.folder_offset = input.tell();
-
-                pimpl_->files_.push_back(std::move(entry));
-            }
+            member.data_offset = input.tell();
 
             const auto size = member.compressed_size;
-            pimpl_->members_.push_back(std::move(member));
+            if (member.method != ha::DIR && member.method != ha::SPECIAL) {
+                entry.name = sanitize_path(path.empty() ? name : path + "/" + name);
+                entry.uncompressed_size = member.original_size;
+                entry.compressed_size = member.compressed_size;
+                entry.folder_offset = member.data_offset;
+                pimpl_->members_.add(std::move(member), std::move(entry));
+            } else {
+                pimpl_->members_.add(std::move(member));
+            }
             // Keep incomplete payloads visible for extract() to diagnose.
             if (size > input.remaining()) break;
             input.skip(size);
@@ -170,6 +137,6 @@ namespace crate {
 
         return {};
     } catch (const bstream::eof_error&) {
-        return make_unexpected(error{error_code::TruncatedArchive});
+        return make_unexpected(error{error_code::TruncatedArchive, "HA member header is cut short"});
     }
 } // namespace crate

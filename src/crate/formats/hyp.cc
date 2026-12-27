@@ -1,7 +1,10 @@
 #include <crate/formats/hyp.hh>
 #include <crate/core/archive_input.hh>
+#include <crate/core/dos_attributes.hh>
+#include <crate/core/path.hh>
+#include <crate/formats/member_table.hh>
 #include <bstream/span_reader.hh>
-#include <crate/formats/decode_member.hh>
+#include <crate/core/growing_output.hh>
 #include <crate/formats/hyp_internal.hh>
 #include <crate/compression/hyp.hh>
 #include <cstring>
@@ -20,74 +23,54 @@ namespace crate {
             COMPRESSED = COMPRESSED_MAGIC
         };
 
-        struct CRATE_EXPORT file_header {
+        // What extraction needs; the name, stamp and attribute live only in the listing.
+        struct file_header {
             u16 method = 0;
             u8 version = 0;
             u32 compressed_size = 0;
             u32 original_size = 0;
-            dos_date_time datetime{};
             u32 checksum = 0;
-            u8 attribute = 0;
-            std::string name;
+            u64 data_offset = 0; // Where the stored bytes start; the caller's entry does not decide.
         };
     }
 
     struct hyp_archive::impl {
         byte_vector data_;
-        std::vector <hyp::file_header> members_;
-        std::vector <file_entry> files_;
+        detail::member_table<hyp::file_header> members_;
     };
 
-    hyp_archive::hyp_archive()
-        : pimpl_(std::make_unique <impl>()) {
-    }
-
-    hyp_archive::~hyp_archive() = default;
-
-    result_t<std::unique_ptr<hyp_archive>> hyp_archive::open(byte_span data) {
-        return archive_loader::open<hyp_archive>(byte_vector(data.begin(), data.end()));
-    }
-
-    result_t<std::unique_ptr<hyp_archive>> hyp_archive::open(const std::filesystem::path& path) {
-        return archive_loader::open<hyp_archive>(detail::read_file(path));
-    }
-
-    result_t<std::unique_ptr<hyp_archive>> hyp_archive::open(std::istream& stream) {
-        return archive_loader::open<hyp_archive>(read_stream(stream));
-    }
-
-    const std::vector <file_entry>& hyp_archive::files() const { return pimpl_->files_; }
+    CRATE_DEFINE_BUFFERED_ARCHIVE(hyp_archive)
 
     result_t <byte_vector> hyp_archive::extract(const file_entry& entry) {
-        if (entry.folder_index >= pimpl_->members_.size()) {
-            return crate::make_unexpected(error{error_code::FileNotInArchive});
+        auto found = pimpl_->members_.lookup(entry);
+        if (!found) return crate::make_unexpected(found.error());
+        const auto& member = **found;
+        auto compressed = detail::member_payload(pimpl_->data_, member.data_offset, member.compressed_size);
+        if (!compressed) return crate::make_unexpected(compressed.error());
+        if (auto size = detail::check_member_size(member.original_size); !size) {
+            return crate::make_unexpected(size.error());
         }
 
-        const auto& member = pimpl_->members_[entry.folder_index];
-        if (entry.folder_offset + member.compressed_size > pimpl_->data_.size()) {
-            return crate::make_unexpected(error{error_code::TruncatedArchive});
-        }
-
-        byte_span compressed(pimpl_->data_.data() + entry.folder_offset, member.compressed_size);
-
-        // Verify checksum on compressed data
-        u32 calc_checksum = hyp::hyp_checksum(compressed);
-        if (calc_checksum != member.checksum) {
-            return crate::make_unexpected(error{error_code::InvalidChecksum, "HYP checksum mismatch"});
+        // The checksum covers the stored bytes.
+        if (auto sum = detail::check_checksum(hyp::hyp_checksum(*compressed), member.checksum, "HYP checksum"); !sum) {
+            return crate::make_unexpected(sum.error());
         }
 
         byte_vector output;
 
         switch (member.method) {
-            case hyp::STORED:
-                output.assign(compressed.begin(), compressed.end());
+            case hyp::STORED: {
+                auto stored = detail::copy_stored(*compressed, member.original_size, "HYP");
+                if (!stored) return crate::make_unexpected(stored.error());
+                output = std::move(*stored);
                 break;
+            }
 
             case hyp::COMPRESSED: {
-                auto result = detail::decode_member(hp_decompressor{member.original_size, member.version},
-                                                     compressed, member.original_size);
+                hp_decompressor decoder(member.original_size, member.version);
+                auto result = detail::decode_member(decoder, *compressed, member.original_size,
+                                                    detail::member_end::exact, output);
                 if (!result) return crate::make_unexpected(result.error());
-                output = std::move(*result);
                 break;
             }
 
@@ -98,51 +81,51 @@ namespace crate {
                 });
         }
 
-        // Report byte-level progress
-        if (byte_progress_cb_) {
-            byte_progress_cb_(entry, output.size(), output.size());
-        }
-
+        detail::report_member(byte_progress_cb_, entry, output.size());
         return output;
     }
 
     void_result_t hyp_archive::parse() try {
         bstream::span_reader input(pimpl_->data_, bstream::endian::little);
-        while (input.remaining() > 1 + hyp::HEADER_SIZE && input.read<u8>() == hyp::HYP_ID) {
+        while (input.remaining() > 1 + hyp::HEADER_SIZE && *input.current_ptr() == hyp::HYP_ID) {
+            input.skip(1);
             hyp::file_header member;
+            file_entry entry;
             member.method = input.read<u16>();
             member.version = input.read<u8>();
             member.compressed_size = input.read<u32>();
             member.original_size = input.read<u32>();
-            member.datetime.date = input.read<u16>();
-            member.datetime.time = input.read<u16>();
+            // A DOS stamp with the time in the low word.
+            entry.datetime.time = input.read<u16>();
+            entry.datetime.date = input.read<u16>();
             member.checksum = input.read<u32>();
-            member.attribute = input.read<u8>();
-            member.name = input.read_pascal_string();
-
-            file_entry entry;
-            entry.name = member.name;
+            entry.attribs = detail::dos_attributes(input.read<u8>());
+            entry.name = sanitize_path(input.read_pascal_string());
             entry.uncompressed_size = member.original_size;
             entry.compressed_size = member.compressed_size;
-            entry.datetime = member.datetime;
-            entry.folder_index = static_cast <u32>(pimpl_->members_.size());
-            entry.folder_offset = input.tell();
-
-            pimpl_->files_.push_back(std::move(entry));
+            member.data_offset = input.tell();
+            entry.folder_offset = member.data_offset;
             const auto size = member.compressed_size;
-            pimpl_->members_.push_back(std::move(member));
+            pimpl_->members_.add(std::move(member), std::move(entry));
             // Keep incomplete payloads visible for extract() to diagnose.
             if (size > input.remaining()) break;
             input.skip(size);
         }
 
+        // Fewer bytes than a header that start like one are a member header cut short.
+        const auto rest = input.read_span(input.remaining());
+        if (rest.size() >= 3 && rest.size() <= hyp::HEADER_SIZE + 1 && rest[0] == hyp::HYP_ID &&
+            (read_u16_le(&rest[1]) == hyp::STORED_MAGIC || read_u16_le(&rest[1]) == hyp::COMPRESSED_MAGIC)) {
+            return make_unexpected(error{error_code::TruncatedArchive, "HYP member header is cut short"});
+        }
+
         // If no files found, this is not a valid HYP archive
-        if (pimpl_->files_.empty()) {
+        if (pimpl_->members_.files().empty()) {
             return crate::make_unexpected(error{error_code::InvalidSignature, "Not a HYP archive"});
         }
 
         return {};
     } catch (const bstream::eof_error&) {
-        return make_unexpected(error{error_code::TruncatedArchive});
+        return make_unexpected(error{error_code::TruncatedArchive, "HYP member header is cut short"});
     }
 } // namespace crate

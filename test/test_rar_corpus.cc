@@ -1,18 +1,28 @@
+#include "allocation_counter.hh"
+#include "check_error.hh"
 #include "fixture_io.hh"
+#include "listing_fields.hh"
 #include <crate/formats/rar_internal.hh>
 #include <crate/core/crc.hh>
 #include "temp_directory.hh"
 #include <doctest/doctest.h>
 #include <crate/formats/rar.hh>
-#include <crate/compression/rar_ppm.hh>
+#include <crate/compression/ppmd7.hh>
+#include <crate/compression/rar_29_ppm.hh>
+#include <crate/compression/rar_unpack.hh>
 #include <crate/test_config.hh>
 #include "md5_update.hh"
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <algorithm>
 #include <array>
+#include <cstdio>
 #include <map>
+#include <memory>
+#include <random>
 #include <set>
+#include <vector>
 
 using namespace crate;
 
@@ -110,12 +120,7 @@ std::string combined_md5(const std::map<std::string, byte_vector>& files) {
     for (const auto& [name, data] : files) {
         md5_update(ctx, data.data(), data.size());
     }
-    unsigned char digest[MD5_DIGEST_LENGTH];
-    MD5_Final(digest, &ctx);
-    char hex[33];
-    for (int i = 0; i < 16; i++)
-        snprintf(hex + i * 2, 3, "%02x", digest[i]);
-    return hex;
+    return md5_finish_hex(ctx);
 }
 
 // Verify extraction against reference data
@@ -155,203 +160,82 @@ TEST_CASE("RAR corpus opens and matches independent extraction references") {
     for (const std::string_view name : corpus) {
         CAPTURE(name);
         auto archive = rar_archive::open(UNRAR_TEST_DIR / name);
-        REQUIRE(archive);
         const std::string id(name.substr(std::string_view("unrar_test_").size(), 2));
+        if (id == "05" || id == "19") {
+            // Their headers are encrypted, which Crate does not decrypt.
+            ::test::check_error(archive, error_code::EncryptionError);
+            continue;
+        }
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
         if (REFERENCE_DATA.contains(id)) {
-            REQUIRE_FALSE((*archive)->files().empty());
+            if (id == "47") CHECK((*archive)->version() == rar::V4);
+            REQUIRE_FALSE(files.empty());
             verify_extraction(**archive, id);
             ++checked;
-        } else if (id == "36" || id == "39" || id == "41" || id == "43" || id == "46") {
-            CHECK_FALSE((*archive)->files().empty()); // Junction or link only
+        } else if (id == "17" || id == "57" || id == "58") {
+            CHECK((*archive)->version() == (id == "57" ? rar::V4 : rar::V5));
+            CHECK((*archive)->is_multivolume());
+            CHECK((*archive)->volume_count() == 1);
+            REQUIRE(files.size() == 1);
+            CHECK_FALSE((*archive)->all_extractable());
+            ::test::check_error((*archive)->extract(files.front()), error_code::TruncatedArchive);
+        } else if (id == "25" || id == "26" || id == "32" || id == "46") {
+            const std::string target = id == "25" ? "/tmp/1.txt" : id == "26" ? "../2.txt" :
+                                       id == "32" ? "/tmp" : "../ąęćż.jpeg";
+            REQUIRE_FALSE(files.empty());
+            const auto link = (*archive)->extract(files.front());
+            REQUIRE(link);
+            CHECK(*link == byte_vector(target.begin(), target.end()));
+        } else if (id == "36" || id == "39" || id == "41" || id == "43") {
+            REQUIRE_FALSE(files.empty());
+            CHECK(eval_crc_32((*archive)->extract(files.front()).value()) == 1641634066u);
         }
     }
     CHECK(checked == REFERENCE_DATA.size());
 }
 
-TEST_SUITE("RarArchive - Encrypted") {
-
-    TEST_CASE("Test 04 - Password protected (qwerty)") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_04.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        // Check that files are marked as encrypted
-        CHECK((*archive)->has_encrypted_files());
-    }
-
-    TEST_CASE("Test 05 - Encrypted header (qwerty)") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_05.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        // Encrypted header archives may fail to open without password,
-        // or may open but mark files as encrypted
-        if (archive.has_value()) {
-            CHECK((*archive)->has_encrypted_files());
-        } else {
-            CHECK(archive.error().code() != error_code::Success);
+TEST_CASE("RAR5 filters and dictionaries above 1 MiB extract archives written by RAR") {
+    // testdata/rar/filters/make_filters.py; MD5s are of unrar's output.
+    struct member {
+        const char* name;
+        size_t size;
+        const char* md5;
+    };
+    struct row {
+        const char* archive;
+        std::vector<member> members;
+    };
+    const std::vector<row> rows = {
+        {"x86-solid.rar", {{"code1.bin", 80000, "af457c6b11af504d900144a20fce60c4"},
+                           {"code2.bin", 70000, "9feb97fdfd0c47565d639f7f38fbe74e"}}},
+        {"delta.rar", {{"audio.raw", 120000, "299899435ecb81ba329ddb58f491f8c0"}}},
+        {"window.rar", {{"far.bin", 1284505, "7d83b1e481d1b1de848eb86eb4b3d3fd"}}},
+    };
+    for (const auto& r : rows) {
+        const std::string archive_name = r.archive;
+        CAPTURE(archive_name);
+        // Members in order and reversed, which replays a solid predecessor.
+        for (const bool reversed : {false, true}) {
+            CAPTURE(reversed);
+            auto archive = rar_archive::open(UNRAR_TEST_DIR / "filters" / r.archive);
+            REQUIRE(archive);
+            const auto& files = (*archive)->files();
+            REQUIRE(files.size() == r.members.size());
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                CAPTURE(files[i].name);
+                CHECK(files[i].name == r.members[i].name);
+                auto data = (*archive)->extract(files[i]);
+                REQUIRE(data);
+                CHECK(data->size() == r.members[i].size);
+                CHECK(md5_hex(*data) == r.members[i].md5);
+            }
         }
     }
-
-    TEST_CASE("Test 19 - National char password") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_19.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        // Check encryption status (may be header-encrypted with no file list)
-        CHECK((*archive)->has_encrypted_files());
-    }
-
-    TEST_CASE("Test 22 - RAR3 national char password") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_22.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        CHECK((*archive)->has_encrypted_files());
-    }
 }
 
-// Multivolume archive tests (expected to fail without multivolume support)
 TEST_SUITE("RarArchive - Multivolume") {
-
-    TEST_CASE("Test 17 - Multivolume RAR3") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        // Multi-volume detection should be surfaced via API
-        CHECK((*archive)->is_multivolume());
-    }
-
-    TEST_CASE("Test 57 - Multivolume RAR5 with recovery") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_57.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Test 58 - Multivolume RAR5 with recovery (variant)") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_58.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        CHECK(!(*archive)->files().empty());
-    }
-}
-
-// SFX archive tests
-// External symlink tests - these may extract differently due to symlink handling
-TEST_SUITE("RarArchive - External Symlinks") {
-
-    TEST_CASE("Test 25 - Symlink to /tmp/1.txt") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_25.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Test 26 - Symlink to ../2.txt") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_26.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Test 32 - Symlink to /tmp") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_32.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("Test 46 - Symlink outside with national chars") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_46.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-        CHECK(!(*archive)->files().empty());
-    }
-}
-
-// Summary statistics test
-// Multi-volume archive tests
-TEST_SUITE("RarArchive - Multivolume") {
-    // Note: unrar_test_17 is RAR5 format, unrar_test_57 is RAR4 format (despite numbering)
-
-    TEST_CASE("RAR5 multivolume detection") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open single volume first - should detect split files
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        CHECK((*archive)->version() == rar::V5);
-        CHECK((*archive)->is_multivolume());
-    }
-
-    TEST_CASE("RAR5 multivolume open_multivolume") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open with automatic volume loading
-        auto archive = rar_archive::open_multivolume(path);
-        REQUIRE(archive.has_value());
-
-        CHECK((*archive)->version() == rar::V5);
-        CHECK((*archive)->is_multivolume());
-        CHECK((*archive)->volume_count() > 1);
-        CHECK(!(*archive)->files().empty());
-    }
-
-    TEST_CASE("RAR4 multivolume detection") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_57.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open single volume first - should detect split files
-        auto archive = rar_archive::open(path);
-        REQUIRE(archive.has_value());
-
-        // RAR4 multivolume - should be detected
-        CHECK((*archive)->version() == rar::V4);
-        CHECK((*archive)->is_multivolume());
-    }
-
-    TEST_CASE("RAR4 multivolume open_multivolume") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_57.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open with automatic volume loading
-        auto archive = rar_archive::open_multivolume(path);
-        REQUIRE(archive.has_value());
-
-        CHECK((*archive)->version() == rar::V4);
-        CHECK((*archive)->is_multivolume());
-        // part2 is missing from test corpus, so only 1 volume loads
-        CHECK((*archive)->volume_count() >= 1);
-        CHECK(!(*archive)->files().empty());
-    }
-
     TEST_CASE("Custom volume provider") {
         auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
         REQUIRE(std::filesystem::exists(path));
@@ -384,104 +268,322 @@ TEST_SUITE("RarArchive - Multivolume") {
         CHECK((*archive)->files().front().compressed_size == 140912);
         CHECK((*archive)->is_multivolume());
     }
-
-    TEST_CASE("RAR5 multivolume extraction") {
-        auto path = UNRAR_TEST_DIR / "unrar_test_17.part1.rar";
-        REQUIRE(std::filesystem::exists(path));
-
-        // Open with automatic volume loading
-        auto archive = rar_archive::open_multivolume(path);
-        REQUIRE(archive.has_value());
-        REQUIRE((*archive)->volume_count() == 6);
-        REQUIRE((*archive)->files().size() == 1);
-
-        const auto& file = (*archive)->files()[0];
-        // Extract the file
-        auto result = (*archive)->extract(file);
-        REQUIRE(result.has_value());
-
-        CHECK(result->size() == file.uncompressed_size);
-
-        // The file is IMG_0758.jpeg - check JPEG signature
-        if (result->size() >= 2) {
-            CHECK((*result)[0] == 0xFF);  // JPEG SOI marker
-            CHECK((*result)[1] == 0xD8);
-        }
-    }
-
 }
 
-// PPM infrastructure tests
+// The PPMd var.H model and the RAR 2.9 PPM layer
 TEST_SUITE("RarArchive - PPM") {
-    TEST_CASE("PPM SubAllocator basic operations") {
-        crate::rar::ppm::sub_allocator alloc;
+    // testdata/rar/ppm/make_ppm.py: raw PPM blocks (a flags byte, a memory byte with flag
+    // 0x20, the four coder bytes) from libarchive's PPMd var.H encoder.
+    struct ppm_block {
+        const char* name;
+        size_t symbols;
+        crate::u32 crc;
+    };
+    constexpr ppm_block PPM_BLOCKS[] = {
+        {"a.ppm", 60000, 0xFE51C4D7}, {"b.ppm", 20000, 0xA507A102},
+        {"c.ppm", 20000, 0xC4F56799}, {"d.ppm", 10000, 0x8A6867F3}};
 
-        // Start with 1MB
-        alloc.start(1);
-        CHECK(alloc.allocated_memory() == 1 << 20);
-
-        // Allocate some units
-        void* p1 = alloc.alloc_units(1);
-        CHECK(p1 != nullptr);
-
-        void* p2 = alloc.alloc_units(4);
-        CHECK(p2 != nullptr);
-
-        void* ctx = alloc.alloc_context();
-        CHECK(ctx != nullptr);
-
-        // Text area operations
-        CHECK(alloc.text() == alloc.text_start());
-        alloc.advance_text(10);
-        CHECK(alloc.text() == alloc.text_start() + 10);
-        alloc.retreat_text(5);
-        CHECK(alloc.text() == alloc.text_start() + 5);
-
-        // Expand/shrink
-        void* p3 = alloc.expand_units(p1, 1);
-        CHECK(p3 != nullptr);
-
-        void* p4 = alloc.shrink_units(p2, 4, 2);
-        CHECK(p4 == p2);  // Shrink returns same pointer in simplified version
-
-        // Free (no-op in simplified version)
-        alloc.free_units(p1, 1);
-
-        // Stop cleans up
-        alloc.stop();
-        CHECK(alloc.allocated_memory() == 0);
+    // Decodes up to `symbols` model symbols of one raw block into `out`; stops at the
+    // first failure and returns it, or 0.
+    int decode_raw(crate::ppmd7_model& model, const byte_vector& block, size_t symbols, byte_vector& out) {
+        REQUIRE(block.size() >= 5);
+        size_t at = 1;
+        if (block[0] & 0x20) {
+            const unsigned code = block[0] & 0x1F;
+            const unsigned order = code + 1 <= 16 ? code + 1 : 16 + 3 * (code + 1 - 16);
+            REQUIRE(model.allocate((crate::u32{block[1]} + 1) << 20));
+            REQUIRE(model.init(order));
+            at = 2;
+        }
+        crate::ppmd7_byte_source source;
+        source.set(block.data() + at, block.data() + block.size(), nullptr, nullptr);
+        crate::ppmd7_range_decoder coder;
+        REQUIRE(coder.start(source));
+        out.clear();
+        for (size_t i = 0; i < symbols; ++i) {
+            const int symbol = model.decode_symbol(coder);
+            if (symbol < 0) return symbol;
+            out.push_back(static_cast<crate::u8>(symbol));
+        }
+        return 0;
     }
 
-    TEST_CASE("PPM RangeCoder initialization") {
-        // Create test input data (simulates PPM header)
-        std::vector<crate::u8> data = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
-        crate::byte_span span(data.data(), data.size());
-
-        crate::rar::ppm::span_input input(span);
-        crate::rar::ppm::range_coder coder;
-
-        // Initialize reads 4 bytes
-        coder.init(&input);
-
-        // Coder should be initialized
-        CHECK(input.position() == 4);
+    TEST_CASE("PPM models fill their memory, restart and continue across blocks as unrar's do") {
+        // a fills a 1 MiB order-64 model (free blocks split and glued, units taken from
+        // the text area, a restart when an allocation fails); b continues it; c resets to
+        // the same size; d continues an order-2 model in 1 MiB, as a model failure leaves.
+        crate::ppmd7_model model;
+        for (const auto& block : PPM_BLOCKS) {
+            CAPTURE(block.name);
+            if (block.name == std::string("d.ppm")) {
+                REQUIRE(model.allocate(crate::u32{1} << 20));
+                REQUIRE(model.init(2));
+            }
+            byte_vector out;
+            CHECK(decode_raw(model, ::test::read_file(UNRAR_TEST_DIR / "ppm" / block.name), block.symbols, out) == 0);
+            CHECK(out.size() == block.symbols);
+            CHECK(eval_crc_32(out) == block.crc);
+        }
+        CHECK(model.memory_size() == crate::u32{1} << 20);
     }
 
-    TEST_CASE("PPM See2Context operations") {
-        crate::rar::ppm::see2_context ctx;
+    TEST_CASE("PPM models in a larger block kept from before count only their declared size") {
+        // A 2 MiB block, then the 1 MiB models of the test above in it: no new block, and
+        // the models restart where 1 MiB models do, so every CRC is the same.
+        crate::ppmd7_model model;
+        {
+            ::test::allocation_watch watch;
+            REQUIRE(model.allocate(crate::u32{2} << 20));
+#if defined(__linux__)
+            CHECK(watch.largest() >= (size_t{2} << 20));
+#endif
+        }
+        ::test::allocation_watch watch;
+        for (const auto& block : PPM_BLOCKS) {
+            CAPTURE(block.name);
+            if (block.name == std::string("d.ppm")) {
+                REQUIRE(model.allocate(crate::u32{1} << 20));
+                REQUIRE(model.init(2));
+            }
+            const auto data = ::test::read_file(UNRAR_TEST_DIR / "ppm" / block.name);
+            byte_vector out;
+            CHECK(decode_raw(model, data, block.symbols, out) == 0);
+            CHECK(eval_crc_32(out) == block.crc);
+        }
+        CHECK(model.memory_size() == crate::u32{1} << 20);
+        CHECK(watch.largest() < (size_t{1} << 20));
+    }
 
-        // Initialize
-        ctx.init(50);
-        CHECK(ctx.summ != 0);
-        CHECK(ctx.shift == crate::rar::ppm::PERIOD_BITS - 4);
-        CHECK(ctx.count == 4);
+    TEST_CASE("PPM models restart when their text meets the units, as unrar's do") {
+        // e takes units from the text area until the text reaches them at symbol 43,756.
+        // No allocation fails in that step, so only the text test restarts the model
+        // there; a model that wrote on into its units decodes what follows differently.
+        crate::ppmd7_model model;
+        byte_vector out;
+        CHECK(decode_raw(model, ::test::read_file(UNRAR_TEST_DIR / "ppm" / "e.ppm"), 45000, out) == 0);
+        CHECK(out.size() == 45000);
+        CHECK(eval_crc_32(out) == 0x0E85241D);
+    }
 
-        // Get mean
-        unsigned mean = ctx.get_mean();
-        CHECK(mean > 0);
+    TEST_CASE("PPM decoding stops at an escape out of the order-0 context") {
+        // f escapes out of the order-0 context after 12 symbols: PPMd's end marker.
+        crate::ppmd7_model model;
+        byte_vector out;
+        CHECK(decode_raw(model, ::test::read_file(UNRAR_TEST_DIR / "ppm" / "f.ppm"), 64, out) ==
+              crate::ppmd7_model::end_marker);
+        CHECK(out == byte_vector{0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xF0, 0xFF, 0xFF, 0xFF});
+    }
 
-        // Update
-        ctx.update();
+    TEST_CASE("PPM decoding of arbitrary bytes stays inside the model") {
+        // Any byte stream builds a valid model; decoding ends at the first inconsistent
+        // count. Every order code and both small model sizes.
+        std::mt19937 rng(20261220);
+        size_t decoded = 0;
+        for (unsigned round = 0; round < 64; ++round) {
+            CAPTURE(round);
+            byte_vector data(8192);
+            data[0] = static_cast<crate::u8>(0x20 | (round % 32));
+            data[1] = static_cast<crate::u8>(round / 32);
+            for (size_t i = 2; i < data.size(); ++i) {
+                const auto value = rng();
+                // Small values repeat often enough to grow deeper contexts.
+                data[i] = static_cast<crate::u8>((value & 0x300) ? value & 0x0f : value >> 24);
+            }
+            if (round % 32 == 0) continue;  // order 1 is not a model
+            crate::ppmd7_model model;
+            byte_vector out;
+            decode_raw(model, data, size_t{1} << 15, out);
+            decoded += out.size();
+        }
+        CHECK(decoded > 0);
+    }
+
+    TEST_CASE("PPM decoding of corrupted blocks stays inside the model, and a fresh model decodes on") {
+        // Corruption after the model has filled its memory; any outcome but a crash is
+        // acceptable, and the order-2 model made afterwards must decode d exactly.
+        const auto a = ::test::read_file(UNRAR_TEST_DIR / "ppm" / "a.ppm");
+        const auto d = ::test::read_file(UNRAR_TEST_DIR / "ppm" / "d.ppm");
+        crate::ppmd7_model model;
+        size_t failed = 0;
+        for (size_t position = 6; position < a.size(); position += a.size() / 24) {
+            CAPTURE(position);
+            auto corrupted = a;
+            corrupted[position] ^= 0x5A;
+            byte_vector out;
+            decode_raw(model, corrupted, 60000, out);
+            failed += out.size() < 60000 || eval_crc_32(out) != 0xFE51C4D7;
+            REQUIRE(model.allocate(crate::u32{1} << 20));
+            REQUIRE(model.init(2));
+            byte_vector after;
+            CHECK(decode_raw(model, d, 10000, after) == 0);
+            CHECK(eval_crc_32(after) == 0x8A6867F3);
+        }
+        CHECK(failed > 0);
+    }
+
+    TEST_CASE("PPM model memory is the declared size, kept for a reset of the same size") {
+        crate::ppmd7_model model;
+        CHECK_FALSE(model.allocated());
+        REQUIRE(model.allocate(crate::u32{256} << 20));
+        CHECK(model.memory_size() == crate::u32{256} << 20);
+        REQUIRE(model.allocate(crate::u32{1} << 20));
+        CHECK(model.memory_size() == crate::u32{1} << 20);
+        model.release();
+        CHECK_FALSE(model.allocated());
+        CHECK(model.memory_size() == 0);
+    }
+
+    TEST_CASE("PPM models refuse memory sizes and orders outside 7-Zip's ranges") {
+        crate::ppmd7_model model;
+        // No memory yet: no model.
+        CHECK_FALSE(model.init(2));
+        for (const crate::u32 size : {crate::u32{0}, crate::ppmd7_model::min_memory - 1,
+                                      crate::ppmd7_model::max_memory + 1, ~crate::u32{0}}) {
+            CAPTURE(size);
+            CHECK_FALSE(model.allocate(size));
+            CHECK_FALSE(model.allocated());
+        }
+        REQUIRE(model.allocate(crate::ppmd7_model::min_memory));
+        CHECK(model.init(crate::ppmd7_model::min_order));
+        // A refused size leaves the memory as it was.
+        CHECK_FALSE(model.allocate(crate::ppmd7_model::min_memory - 1));
+        CHECK(model.memory_size() == crate::ppmd7_model::min_memory);
+        for (const unsigned order : {0u, 1u, crate::ppmd7_model::max_order + 1, 1000u}) {
+            CAPTURE(order);
+            CHECK_FALSE(model.init(order));
+        }
+        CHECK(model.init(crate::ppmd7_model::max_order));
+        // The smallest model decodes: its order-0 context and 256 states fit.
+        const auto a = ::test::read_file(UNRAR_TEST_DIR / "ppm" / "a.ppm");
+        crate::ppmd7_byte_source source;
+        source.set(a.data() + 2, a.data() + a.size(), nullptr, nullptr);
+        crate::ppmd7_range_decoder coder;
+        REQUIRE(coder.start(source));
+        size_t decoded = 0;
+        while (decoded < 5000 && model.decode_symbol(coder) >= 0) ++decoded;
+        CHECK(decoded > 0);
+    }
+
+    // libarchive's RAR 2.9 archives whose members use PPM, with unrar's CRCs.
+    const auto LIBARCHIVE_RAR = UNRAR_TEST_DIR / "libarchive";
+    constexpr crate::u32 ADDING_TEST_HTML_CRC = 0x5E05A663;  // LibarchiveAddingTest.html, 20111 bytes
+
+    // The first size bytes a fresh RAR 2.9 decoder produces from the packed data of a
+    // member of `declared` bytes.
+    byte_vector decode_packed(byte_span packed, size_t size, size_t declared) {
+        rar_29_decompressor decoder;
+        decoder.set_expected_output_size(declared);
+        byte_vector out(size);
+        size_t read = 0;
+        size_t written = 0;
+        while (written < size) {
+            auto step = decoder.decompress_some(packed.subspan(read), mutable_byte_span(out).subspan(written), true);
+            REQUIRE(step);
+            read += step->bytes_read;
+            written += step->bytes_written;
+            if (step->finished() || !step->progressed()) break;
+        }
+        out.resize(written);
+        return out;
+    }
+
+    // The packed data of a member's part in one volume, opened alone.
+    byte_span packed_part(const byte_vector& volume, const file_entry& entry) {
+        REQUIRE(entry.folder_offset <= volume.size());
+        const auto offset = static_cast<size_t>(entry.folder_offset);
+        const auto size = std::min<size_t>(static_cast<size_t>(entry.compressed_size), volume.size() - offset);
+        return byte_span(volume).subspan(offset, size);
+    }
+
+    TEST_CASE("RAR 2.9 PPM members of libarchive's archives decode with unrar's CRCs") {
+        const std::map<std::string, crate::u32> crcs{
+            {"LibarchiveAddingTest.html", ADDING_TEST_HTML_CRC}, {"testlink", 0x11FCD3F1},
+            {"testdir/test.txt", 0xBEC8A242}, {"testdir/LibarchiveAddingTest.html", ADDING_TEST_HTML_CRC}};
+
+        SUBCASE("compress_best: every member") {
+            auto archive = rar_archive::open(LIBARCHIVE_RAR / "test_read_format_rar_compress_best.rar");
+            REQUIRE(archive);
+            std::set<std::string> seen;
+            for (const auto& file : (*archive)->files()) {
+                CAPTURE(file.name);
+                auto data = (*archive)->extract(file);
+                REQUIRE(data);
+                seen.insert(file.name);
+                if (file.is_directory) continue;
+                REQUIRE(crcs.count(file.name) == 1);
+                CHECK(eval_crc_32(*data) == crcs.at(file.name));
+            }
+            CHECK(seen == std::set<std::string>{"LibarchiveAddingTest.html", "testlink", "testdir/test.txt",
+                                                "testdir/LibarchiveAddingTest.html", "testdir", "testemptydir"});
+        }
+
+        // The 241,647,978-byte member starts with a PPM block holding
+        // LibarchiveAddingTest.html; later blocks switch between PPM and LZ.
+        SUBCASE("ppmd_lzss_conversion: the first PPM block") {
+            const auto volume = ::test::read_file(LIBARCHIVE_RAR / "test_read_format_rar_ppmd_lzss_conversion.rar");
+            auto archive = rar_archive::open(volume);
+            REQUIRE(archive);
+            REQUIRE((*archive)->files().size() == 1);
+            const auto& file = (*archive)->files().front();
+            CHECK(file.uncompressed_size == 241647978);
+            const auto prefix = decode_packed(packed_part(volume, file), 20111, file.uncompressed_size);
+            CHECK(prefix.size() == 20111);
+            CHECK(eval_crc_32(prefix) == ADDING_TEST_HTML_CRC);
+        }
+
+        SUBCASE("multivolume: the members of the last volume and the first PPM block") {
+            auto part = [](unsigned number) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "test_read_format_rar_multivolume.part%04u.rar", number);
+                return LIBARCHIVE_RAR / name;
+            };
+            const auto first = ::test::read_file(part(1));
+            auto archive = rar_archive::open(first, [&](unsigned volume, const std::string&) {
+                return volume < 4 ? ::test::read_file(part(volume + 1)) : byte_vector{};
+            });
+            REQUIRE(archive);
+            REQUIRE((*archive)->volume_count() == 4);
+            size_t checked = 0;
+            for (const auto& file : (*archive)->files()) {
+                CAPTURE(file.name);
+                if (file.is_directory) continue;
+                if (file.name == "ppmd_lzss_conversion_test.txt") {
+                    CHECK(eval_crc_32(decode_packed(packed_part(first, file), 20111, file.uncompressed_size)) == ADDING_TEST_HTML_CRC);
+                    ++checked;
+                    continue;
+                }
+                REQUIRE(crcs.count(file.name) == 1);
+                auto data = (*archive)->extract(file);
+                if (file.name == "LibarchiveAddingTest.html") {
+                    // Its parts end volume 3 and start volume 4; decoded together they
+                    // are the file. Extraction checks the CRC of the first part's
+                    // header, so it fails with InvalidChecksum until it checks the last.
+                    byte_vector packed;
+                    for (unsigned number : {3u, 4u}) {
+                        const auto volume = ::test::read_file(part(number));
+                        auto alone = rar_archive::open(volume);
+                        REQUIRE(alone);
+                        const auto& files = (*alone)->files();
+                        const auto piece = std::find_if(files.begin(), files.end(), [](const file_entry& f) {
+                            return f.name == "LibarchiveAddingTest.html";
+                        });
+                        REQUIRE(piece != files.end());
+                        const auto slice = packed_part(volume, *piece);
+                        packed.insert(packed.end(), slice.begin(), slice.end());
+                    }
+                    CHECK(eval_crc_32(decode_packed(packed, 20111, 20111)) == ADDING_TEST_HTML_CRC);
+                    if (!data) {
+                        CHECK(data.error().code() == error_code::InvalidChecksum);
+                        ++checked;
+                        continue;
+                    }
+                }
+                REQUIRE(data);
+                CHECK(eval_crc_32(*data) == crcs.at(file.name));
+                ++checked;
+            }
+            CHECK(checked == 5);
+        }
     }
 }
 
@@ -500,22 +602,38 @@ TEST_SUITE("RarArchive - Solid") {
             CHECK(std::string(result->begin(), result->end()) == "This is file " + std::to_string(i + 1) + "\n");
         }
 
+        // A damaged block header stops the second file at its start. The third decodes on
+        // from the state the second left (rar5.md section 10), and its match into the bytes
+        // before finds the first file's text: unrar t reports only the second file.
         auto damaged = test::read_file(UNRAR_TEST_DIR / "solid_test.rar");
         damaged.at(files[1].folder_offset + 1) ^= 1; // RAR5 block checksum
         auto retry = rar_archive::open(damaged);
         REQUIRE(retry);
-        CHECK_FALSE((*retry)->extract(files[2]));
-        CHECK_FALSE((*retry)->extract(files[1]));
+        auto third = (*retry)->extract(files[2]);
+        REQUIRE(third);
+        CHECK(std::string(third->begin(), third->end()) == "This is file 3\n");
+        ::test::check_error((*retry)->extract(files[1]), error_code::CorruptData);
         CHECK((*retry)->extract(files[0]));
 
+        // A wrong stored CRC fails its own member only: the later ones, decoded after it
+        // from the same stream, match theirs, as unrar extracts them.
         auto bad_crc = test::read_file(UNRAR_TEST_DIR / "solid_test.rar");
         bad_crc.at(39) ^= 1; // First file's unpacked CRC in this fixture
-        auto invalid = rar_archive::open(bad_crc);
-        REQUIRE(invalid);
-        for (const auto& file : (*invalid)->files()) {
-            auto result = (*invalid)->extract(file);
-            REQUIRE_FALSE(result);
-            CHECK(result.error().code() == error_code::InvalidChecksum);
+        // Its header, at 23, 55 bytes, gets the CRC of the changed bytes, so that only the
+        // file's CRC is wrong.
+        const u32 header_crc = eval_crc_32(byte_span(bad_crc).subspan(27, 51));
+        for (size_t i = 0; i < 4; ++i) bad_crc.at(23 + i) = static_cast<u8>(header_crc >> (8 * i));
+        for (unsigned i : {0u, 1u, 2u}) {
+            CAPTURE(i);
+            auto invalid = rar_archive::open(bad_crc);
+            REQUIRE(invalid);
+            auto result = (*invalid)->extract((*invalid)->files()[i]);
+            if (i == 0) {
+                ::test::check_error(result, error_code::InvalidChecksum);
+            } else {
+                REQUIRE(result);
+                CHECK(std::string(result->begin(), result->end()) == "This is file " + std::to_string(i + 1) + "\n");
+            }
         }
     }
 
@@ -545,8 +663,7 @@ TEST_SUITE("RarArchive - Solid") {
             CHECK(decoded == (target_first ? std::vector<u32>{0, 1, 5} : std::vector<u32>{1, 0, 5}));
             for (auto i : {6u, 8u}) { // Missing and cyclic targets
                 auto result = (*archive)->extract(files[i]);
-                REQUIRE_FALSE(result);
-                CHECK(result.error().code() == error_code::FileNotInArchive);
+                ::test::check_error(result, error_code::FileNotInArchive);
             }
 
             auto national = rar_archive::open(UNRAR_TEST_DIR / "unrar_test_44.rar");
@@ -604,6 +721,9 @@ TEST_CASE("RAR split members keep the first offset and report all available part
         return rar_archive::open_multivolume(UNRAR_TEST_DIR / name).value();
     };
     auto complete = open("unrar_test_17.part1.rar");
+    CHECK(complete->version() == rar::V5);
+    CHECK(complete->is_multivolume());
+    CHECK(complete->volume_count() == 6);
     REQUIRE(complete->files().size() == 1);
     const auto& jpeg = complete->files().front();
     CHECK(jpeg.name == "IMG_0758.jpeg");
@@ -613,11 +733,21 @@ TEST_CASE("RAR split members keep the first offset and report all available part
     CHECK(jpeg.uncompressed_size == 143984);
     CHECK_FALSE(jpeg.is_directory);
     CHECK_FALSE(jpeg.is_encrypted);
-    CHECK(eval_crc_32(complete->extract(jpeg).value()) == 2783234156u);
+    const auto data = complete->extract(jpeg);
+    REQUIRE(data);
+    REQUIRE(data->size() == 143984);
+    CHECK((*data)[0] == 0xff);
+    CHECK((*data)[1] == 0xd8);
+    CHECK(eval_crc_32(*data) == 2783234156u);
 
     // Part 2 is absent in both sets. Never append part 3 across the gap.
+    // RAR 4 stores the DOS stamp of the archiver's zone (CET), RAR5 the Unix time
+    // 2020-01-19 12:01:30 UTC.
+    test::scoped_time_zone zone("UTC0");
     for (bool v4 : {true, false}) {
         auto partial = open(v4 ? "unrar_test_57.part1.rar" : "unrar_test_58.part1.rar");
+        CHECK(partial->version() == (v4 ? rar::V4 : rar::V5));
+        CHECK(partial->is_multivolume());
         REQUIRE(partial->volume_count() == 1);
         REQUIRE(partial->files().size() == 1);
         const auto& file = partial->files().front();
@@ -626,25 +756,1105 @@ TEST_CASE("RAR split members keep the first offset and report all available part
         CHECK(file.uncompressed_size == 13842);
         CHECK(file.folder_offset == (v4 ? 69u : 70u));
         CHECK(file.attribs.archive == v4);
-        CHECK(file.datetime.date == (v4 ? 20531 : 0));
-        CHECK(file.datetime.time == (v4 ? 26671 : 0));
-        CHECK_FALSE(partial->extract(file).has_value());
+        CHECK(file.datetime.date == 20531);
+        CHECK(file.datetime.time == (v4 ? 26671 : 24623));
+        ::test::check_error(partial->extract(file), error_code::TruncatedArchive);
     }
 }
 
 TEST_CASE("RAR5 and Quick Open variable integers share cursor and truncation semantics") {
     auto check = [](const byte_vector& field, u64 expected, size_t consumed) {
-        size_t pos = 0;
-        CHECK(rar::read_vint(field, pos) == expected);
-        CHECK(pos == consumed);
+        bstream::span_reader in(field);
+        CHECK(rar::read_vint(in) == expected);
+        CHECK(in.tell() == consumed);
     };
-    check({}, 0, 0);
+    // A field that the input ends early is not a zero.
+    auto cut = [](const byte_vector& field) {
+        bstream::span_reader in(field);
+        CHECK_THROWS_AS(static_cast<void>(rar::read_vint(in)), bstream::eof_error);
+    };
+    cut({});
+    cut({0xff, 0x81});
+    cut(byte_vector(9, 0x80));
     check({0, 1}, 0, 1);
     check({127}, 127, 1);
     check({0xac, 2}, 300, 2);
-    check({0xff, 0x81}, 0, 2);
+    check(byte_vector(10, 0x80), 0, 10);
     check(byte_vector(11, 0x80), 0, 10);
     auto highest = byte_vector(10, 0x80);
     highest.back() = 1;
     check(highest, u64{1} << 63, 10);
+}
+
+namespace {
+
+// Byte ranges of the RAR5 blocks after the signature: header start to data end.
+struct rar5_block {
+    size_t start, end;
+    unsigned type;
+};
+
+std::vector<rar5_block> rar5_blocks(const crate::byte_vector& data) {
+    auto vint = [&](size_t& p) {
+        crate::u64 value = 0;
+        for (unsigned shift = 0;; shift += 7) {
+            const auto b = data.at(p++);
+            value |= crate::u64{b & 0x7Fu} << shift;
+            if (!(b & 0x80)) return static_cast<size_t>(value);
+        }
+    };
+    std::vector<rar5_block> result;
+    size_t pos = 8;
+    while (pos < data.size()) {
+        size_t p = pos + 4;
+        const auto header = vint(p);
+        const size_t end = p + header;
+        const auto type = static_cast<unsigned>(vint(p));
+        const auto flags = vint(p);
+        if (flags & 1) vint(p);
+        const size_t data_size = (flags & 2) ? vint(p) : 0;
+        result.push_back({pos, end + data_size, type});
+        if (type == 5) break;
+        pos = end + data_size;
+    }
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("RAR5 service blocks keep listings, comments and following members") {
+    // Comment records precede the first file; the expected values include the stored NUL.
+    struct commented {
+        const char* name;
+        std::string comment;
+        size_t members;
+        std::string first;
+        crate::u32 first_crc;
+    };
+    const std::vector<commented> archives = {
+        {"unrar_test_06.rar", std::string("This is comment\n\0", 17), 3, "IMG_0758.jpeg", 2783234156u},
+        {"unrar_test_14.rar", std::string("This is comment of this archive\n\0", 33), 16,
+         // The directory is stored decomposed (NFD), the file name composed.
+         "a\xcc\xa8" "e\xcc\xa8" "c\xcc\x81" "s\xcc\x81" "/a\xc4\x85\xc4\x99\xc4\x87\xc5\x9b\xc5\xbc\xc5\xba\xc5\x82\xc5\x84\xc3\xb3"
+         "\xc4\x84\xc4\x98\xc4\x86\xc5\x9a\xc5\xbb\xc5\xb9\xc5\x81\xc5\x83\xc3\x93.jpeg", 1641634066u},
+        {"unrar_test_20.rar", std::string("\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87\n\0", 10), 1, "IMG_0796.jpeg", 1641634066u},
+        {"unrar_test_35.rar", std::string("\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87\0", 9), 3,
+         "\xc4\x85\xc4\x99\xc4\x87\xc5\x9b/a\xc4\x85\xc4\x99\xc4\x87\xc5\x9b\xc5\xbc\xc5\xba\xc5\x82\xc5\x84\xc3\xb3"
+         "\xc4\x84\xc4\x98\xc4\x86\xc5\x9a\xc5\xbb\xc5\xb9\xc5\x81\xc5\x83\xc3\x93.jpeg", 1641634066u},
+    };
+    for (const auto& a : archives) {
+        CAPTURE(std::string(a.name));
+        auto archive = crate::rar_archive::open(::test::rar_dir() / a.name);
+        REQUIRE(archive.has_value());
+        CHECK((*archive)->has_comment());
+        CHECK((*archive)->comment() == a.comment);
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == a.members);
+        CHECK(files.front().name == a.first);
+        auto first = (*archive)->extract(files.front());
+        REQUIRE(first.has_value());
+        CHECK(crate::eval_crc_32(*first) == a.first_crc);
+    }
+
+    // Quick Open records end every RAR5 fixture that has them; they never become members.
+    const auto original = ::test::read_file(::test::rar_dir() / "unrar_test_33.rar");
+    const auto blocks = rar5_blocks(original);
+    REQUIRE(blocks.size() == 4);
+    CHECK(blocks[1].type == 2);
+    CHECK(blocks[2].type == 3);
+    CHECK(blocks[3].type == 5);
+
+    // Service data followed by a regular file: move the Quick Open block before the file.
+    auto span_of = [&](const rar5_block& b) {
+        return crate::byte_vector(original.begin() + static_cast<std::ptrdiff_t>(b.start),
+                                  original.begin() + static_cast<std::ptrdiff_t>(b.end));
+    };
+    crate::byte_vector reordered(original.begin(), original.begin() + static_cast<std::ptrdiff_t>(blocks[1].start));
+    for (size_t i : {2u, 1u, 3u}) {
+        const auto bytes = span_of(blocks[i]);
+        reordered.insert(reordered.end(), bytes.begin(), bytes.end());
+    }
+    REQUIRE(reordered.size() == original.size());
+    for (const crate::byte_vector* data : std::array<const crate::byte_vector*, 2>{&original, &reordered}) {
+        auto archive = crate::rar_archive::open(crate::byte_span(*data));
+        REQUIRE(archive.has_value());
+        CHECK_FALSE((*archive)->has_comment());
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == 1);
+        CHECK(files.front().name == "IMG_0796.jpeg");
+        auto member = (*archive)->extract(files.front());
+        REQUIRE(member.has_value());
+        CHECK(member->size() == 72846);
+        CHECK(crate::eval_crc_32(*member) == 1641634066u);
+    }
+}
+
+// RAR 2.9 members from testdata/rar/v29/v29_fixtures.py and libarchive, with the CRCs unrar checks.
+TEST_SUITE("RarArchive - RAR 2.9 decoder") {
+    const auto V29 = UNRAR_TEST_DIR / "v29";
+
+    struct member_crc {
+        const char* name;
+        size_t size;
+        crate::u32 crc;
+    };
+
+    // Every member of the archive extracts with the CRC unrar checks.
+    void check_members(const std::filesystem::path& path, std::initializer_list<member_crc> expected) {
+        CAPTURE(path);
+        auto archive = rar_archive::open(path);
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == expected.size());
+        auto want = expected.begin();
+        for (const auto& file : files) {
+            CAPTURE(file.name);
+            CHECK(file.name == want->name);
+            auto data = (*archive)->extract(file);
+            REQUIRE_MESSAGE(data, (data ? std::string() : std::string(data.error().message())));
+            CHECK(data->size() == want->size);
+            CHECK(eval_crc_32(*data) == want->crc);
+            ++want;
+        }
+    }
+
+    TEST_CASE("RAR 2.9 PPM escape codes 1, 4, 5 and 6 to 255 decode as unrar's") {
+        check_members(V29 / "ppm_escapes.rar",
+                      {{"esc2.txt", 72698, 0xA2157FE7}, {"escab.txt", 72698, 0x71D636D9}});
+    }
+
+    TEST_CASE("RAR 2.9 blocks start where the PPM or LZ block before them ends") {
+        // PPM -> LZ -> PPM -> PPM -> LZ -> PPM in one member.
+        check_members(V29 / "ppm_lz.rar", {{"ppm_lz.txt", 20290, 0x3D3BDF48}});
+        // libarchive's member of 241,647,978 bytes, whose blocks switch between PPM and LZ.
+        check_members(UNRAR_TEST_DIR / "libarchive" / "test_read_format_rar_ppmd_lzss_conversion.rar",
+                      {{"ppmd_lzss_conversion_test.txt", 241647978, 0xF72B4477}});
+    }
+
+    TEST_CASE("RAR 3.x filters after LZ symbol 257 and PPM escape code 3 apply as unrar's") {
+        // WinRAR's E8E9 and DELTA filters on an executable.
+        check_members(UNRAR_TEST_DIR / "libarchive" / "test_read_format_rar_filter.rar",
+                      {{"bsdcat.exe", 204288, 0x4DB10349}});
+        // All six standard filters, and the ways definitions are given and reused.
+        check_members(V29 / "filters.rar", {{"filters1.bin", 39618, 0xE33A235D}, {"filters2.bin", 700, 0x03E83093}});
+    }
+
+    TEST_CASE("RAR 3.x filter programs other than the standard ones are unsupported") {
+        auto archive = rar_archive::open(V29 / "filter_unknown.rar");
+        REQUIRE(archive);
+        REQUIRE((*archive)->files().size() == 1);
+        auto data = (*archive)->extract((*archive)->files().front());
+        ::test::check_error(data, error_code::UnsupportedCompression);
+    }
+
+    TEST_CASE("RAR 2.9 solid members after one that keeps its tables decode with them") {
+        check_members(V29 / "solid_lz.rar", {{"a.txt", 3603, 0x30A448EF}, {"b.txt", 423, 0xE2E11496},
+                                             {"c.txt", 350, 0x5800762C}, {"d.txt", 1564, 0x7B525128}});
+        // WinRAR's solid stream in libarchive's test_read_format_rar4_solid_encrypted.rar.
+        check_members(V29 / "rar4_solid.rar", {{"a.txt", 18, 0xEE5A6E55}, {"b.txt", 18, 0xA9FA1485},
+                                               {"c.txt", 18, 0x949A3D35}, {"d.txt", 18, 0x26BAE125}});
+    }
+
+    TEST_CASE("RAR 2.9 PPM end markers end the member and restart the model wherever they come") {
+        // Each end_* member stops at the end marker in another state of the PPM loop;
+        // each after_* member's block continues the order-2 model unrar starts over with.
+        check_members(V29 / "ppm_end.rar",
+                      {{"end_escape.txt", 1540, 0xD0B1C97B}, {"after_escape.txt", 964, 0xCF1FCADF},
+                       {"end_match.txt", 1840, 0x8DA851DF},  {"after_match.txt", 964, 0x4846C0D4},
+                       {"end_run.txt", 2140, 0xA704FD50},    {"after_run.txt", 964, 0xD9F75D35},
+                       {"end_filter.txt", 2440, 0xC17BF8EC}, {"after_filter.txt", 964, 0x49048530},
+                       {"end_symbol.txt", 2740, 0xFD8E6BB6}, {"after_symbol.txt", 964, 0x27659259}});
+    }
+
+    TEST_CASE("RAR 3.x E8 and E8E9 filters past 16 MiB in a file take the whole offset") {
+        // Unlike RAR5's, the offset is not taken modulo 16 MiB.
+        check_members(V29 / "x86_far.rar", {{"far.bin", 16786088, 0xADCA7D7E}});
+    }
+}
+
+// RAR 1.5 members of testdata/rar/v15, written by make_v15.py's own encoder. The sizes and
+// MD5s are those of the bytes `unrar x -kb` writes, except where Crate's rules differ
+// from unrar's (rar15.md, "Errors and limits"): there the comment says why.
+TEST_SUITE("RarArchive - RAR 1.5 decoder") {
+    const auto V15 = UNRAR_TEST_DIR / "v15";
+
+    struct member_result {
+        const char* name;
+        error_code code; // Success: the member extracts to `size` bytes with this MD5
+        size_t size;
+        const char* md5;
+    };
+
+    void check_member(rar_archive& archive, const file_entry& file, const member_result& want) {
+        CAPTURE(file.name);
+        CHECK(file.name == want.name);
+        auto data = archive.extract(file);
+        if (want.code == error_code::Success) {
+            REQUIRE_MESSAGE(data, (data ? std::string() : std::string(data.error().message())));
+            CHECK(data->size() == want.size);
+            CHECK(md5_hex(*data) == want.md5);
+        } else {
+            ::test::check_error(data, want.code);
+        }
+    }
+
+    // Every file member's result, extracted in archive order and then, from a new
+    // archive, in reverse order, where each solid member replays the ones before it.
+    void check_results(const std::filesystem::path& path, std::initializer_list<member_result> expected) {
+        CAPTURE(path);
+        for (const bool reversed : {false, true}) {
+            CAPTURE(reversed);
+            auto archive = rar_archive::open(path);
+            REQUIRE(archive);
+            std::vector<const file_entry*> files;
+            for (const auto& file : (*archive)->files()) {
+                if (!file.is_directory) files.push_back(&file);
+            }
+            REQUIRE(files.size() == expected.size());
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                check_member(**archive, *files[i], expected.begin()[i]);
+            }
+        }
+    }
+
+    TEST_CASE("RAR 1.5 members of every item kind extract as unrar extracts them") {
+        check_results(V15 / "text15.rar", {{"TEXT.TXT", error_code::Success, 9000, "877dd710548bc807408d155b0d0e3526"}});
+        // Every item kind, every rank and length code, both far thresholds, and counts at
+        // the limit in all three counted lists.
+        check_results(V15 / "kinds15.rar",
+                      {{"KINDS.BIN", error_code::Success, 78484, "80056a4f717df4f2cbde450358d89462"}});
+    }
+
+    TEST_CASE("RAR 1.5 solid members continue across stored members, directories and empty members") {
+        check_results(V15 / "solid15.rar",
+                      {{"DIR/A.TXT", error_code::Success, 3000, "6bbd3ffa833012d595155bbc446e13ce"},
+                       {"DIR/B.TXT", error_code::Success, 700, "d54fd061d4bdaf9c235b6ac7f9b440bb"},
+                       {"C.BIN", error_code::Success, 3000, "7dbed09db8244e10925e7806a1556d73"},
+                       {"EMPTY.BIN", error_code::Success, 0, "d41d8cd98f00b204e9800998ecf8427e"},
+                       // Ends on a flag-byte boundary, followed by the code of a flag byte
+                       // whose use would change the flag-list slot E.TXT's first flag byte
+                       // comes from: a decoder that reads on after the last item fails E.
+                       {"D.TXT", error_code::Success, 314, "059d56e6fea35556b54cf33ef6847469"},
+                       {"E.TXT", error_code::Success, 3100, "3de7e934998322d8aab21adaa06a0a96"}});
+        // The RAR 1.4 layout: solid from its archive flag alone, the first compressed
+        // member after a stored one starting from the initial state.
+        check_results(V15 / "solid14.rar", {{"S0.TXT", error_code::Success, 210, "6838b29b51853130615b986ae8c0f144"},
+                                            {"M1.TXT", error_code::Success, 4000, "a536e0155e12a2c2b0dca8462f7cfbbe"},
+                                            {"S2.TXT", error_code::Success, 700, "47bab5a94539c5ecc8a140aa3d8f8d86"},
+                                            {"M3.TXT", error_code::Success, 2000, "06e6b438eee403f4c4bf308ee6e02841"}});
+    }
+
+    TEST_CASE("RAR 1.5 damaged members fail with the error of their damage") {
+        // The stored checksums are those of unrar's output, which `unrar t` passes.
+        check_results(V15 / "damaged15.rar",
+                      {{"DIST0.BIN", error_code::InvalidMatchDistance, 0, ""},
+                       {"DISTFAR.BIN", error_code::InvalidMatchDistance, 0, ""},
+                       {"UNSET.BIN", error_code::InvalidMatchDistance, 0, ""},
+                       {"REPEAT.BIN", error_code::InvalidMatchDistance, 0, ""},
+                       {"FLAG256.BIN", error_code::CorruptData, 0, ""},
+                       // A last match 10 bytes past the size: unrar writes 340 bytes and
+                       // fails the checksum of the 330 the member holds.
+                       {"OVER.BIN", error_code::Success, 330, "f791105c3c8e8128e9667f2604e84b9b"}});
+    }
+
+    TEST_CASE("A RAR 1.5 solid member after a failed one continues from the state the failure left") {
+        // M1's distances reach past the decoded bytes, which gives zero bytes; M2 copies
+        // them and M0's bytes. unrar extracts all three; Crate fails M1 alone.
+        check_results(V15 / "failed15.rar", {{"M0.TXT", error_code::Success, 500, "d153f5bfbbb3f4c1ae56c6b8d4f088ab"},
+                                             {"M1.BIN", error_code::InvalidMatchDistance, 0, ""},
+                                             {"M2.BIN", error_code::Success, 400, "e7005bef9222ddd150d21d11b8e7eda7"}});
+        // M0's data is cut short: it decodes what is left and then zero bits while they
+        // start in the byte after its data, which two items do. M1 copies M0's last 40
+        // bytes, theirs included; no gap is filled up to M0's size. unrar: a checksum
+        // error for M0, M1 OK.
+        check_results(V15 / "cut15.rar", {{"M0.TXT", error_code::InputBufferUnderflow, 0, ""},
+                                          {"M1.TXT", error_code::Success, 770, "2e94df08eb06f5a15e7219b15f5b814e"}});
+        // M0's last match runs 40 bytes past its 820, which stay in the window for M1.
+        // unrar writes 860 bytes for M0 and fails its checksum.
+        check_results(V15 / "overshoot15.rar",
+                      {{"M0.TXT", error_code::Success, 820, "62abf852627ee04fe07ef26f436129ab"},
+                       {"M1.TXT", error_code::Success, 350, "61962af77c73527701bd37b3021f417c"}});
+    }
+
+    TEST_CASE("A RAR 1.5 solid member continues the literal streak of the member before it") {
+        // M0 ends with 40 literals; M1's first flag byte, used up after literals, starts
+        // run mode only with the streak carried over. unrar extracts both.
+        check_results(V15 / "streak15.rar", {{"M0.TXT", error_code::Success, 640, "ca2b49fbae5c904954b1e5c18587a6dd"},
+                                             {"M1.TXT", error_code::Success, 824, "85a0ddd7d6e84177615434bea34d7cdc"}});
+    }
+
+    TEST_CASE("A RAR 1.5 history entry that no match has set makes a match 2 bytes longer") {
+        // M0's match from an unset entry is 12 zero bytes, 2 more than its length code
+        // says; M1 copies across them. unrar extracts both (M0's checksum is of its bytes).
+        check_results(V15 / "unset15.rar", {{"M0.BIN", error_code::InvalidMatchDistance, 0, ""},
+                                            {"M1.TXT", error_code::Success, 460, "cf3380ba8675fdd1fbcf85dd97c85414"}});
+    }
+
+    TEST_CASE("A RAR 1.5 flag byte of rank 256 is eight 0 flag bits and leaves the flag list alone") {
+        // M0's invalid flag byte comes when slot 0 of the flag list holds another value;
+        // M1 copies M0's bytes after it and then reads many flag bytes from the list.
+        check_results(V15 / "badflag15.rar", {{"M0.BIN", error_code::CorruptData, 0, ""},
+                                              {"M1.TXT", error_code::Success, 2380, "5883bc8d9b65fac3365b435e6ae4a25d"}});
+    }
+
+    TEST_CASE("A RAR 1.5 match with a bad distance is zero bytes for its whole length, after 64 KiB and past the first byte too") {
+        // M1's match of distance 0 comes after 70,000 bytes, where the 64 KiB window holds
+        // other bytes; M2 copies the 11 zero bytes and those around them. unrar extracts
+        // all three.
+        check_results(V15 / "zeros15.rar", {{"M0.TXT", error_code::Success, 70000, "78f3863dac0756fd1aecf663097755e8"},
+                                            {"M1.BIN", error_code::InvalidMatchDistance, 0, ""},
+                                            {"M2.TXT", error_code::Success, 360, "41f8224fb402b9b827876025e50ebf80"}});
+        // M1's match starts 40 bytes before the group's first byte and runs 120 bytes:
+        // zeros for all of them, also once its source has passed the first byte. M2
+        // copies them and the bytes around them. unrar extracts all three.
+        check_results(V15 / "cross15.rar", {{"M0.TXT", error_code::Success, 500, "829837752e7727a7d9270379adf15a98"},
+                                            {"M1.BIN", error_code::InvalidMatchDistance, 0, ""},
+                                            {"M2.TXT", error_code::Success, 460, "e0620db11a921e2d3c4804210e351567"}});
+    }
+
+    TEST_CASE("In a RAR 1.4 solid archive a failed member fails the compressed members after it") {
+        // The 16-bit checksum lets wrong bytes through too often to go on: unrar extracts
+        // M2 as in failed15.rar, Crate gives CorruptData.
+        check_results(V15 / "failed14.rar", {{"M0.TXT", error_code::Success, 500, "d153f5bfbbb3f4c1ae56c6b8d4f088ab"},
+                                             {"M1.BIN", error_code::InvalidMatchDistance, 0, ""},
+                                             {"M2.BIN", error_code::CorruptData, 0, ""}});
+        // A member that fails only its checksum fails the later ones too.
+        auto data = ::test::read_file(V15 / "solid14.rar");
+        auto intact = rar_archive::open(byte_span(data));
+        REQUIRE(intact);
+        const auto m1 = (*intact)->files()[1];
+        data[static_cast<size_t>(m1.folder_offset) - 21 - 6 + 8] ^= 1; // M1's stored checksum
+        auto archive = rar_archive::open(byte_span(data));
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
+        test::check_error((*archive)->extract(files[1]), error_code::InvalidChecksum);
+        test::check_error((*archive)->extract(files[3]), error_code::CorruptData);
+        CHECK((*archive)->extract(files[2]).has_value());
+    }
+
+    // A file header of solid15.rar (RAR 1.5-4.x layout) with its unpack version and the
+    // last letter of its name changed, and its header CRC refreshed.
+    byte_vector refused_copy15(const byte_vector& archive, const file_entry& file, size_t name_length, char letter) {
+        const size_t header = static_cast<size_t>(file.folder_offset) - 32 - name_length;
+        byte_vector block(archive.begin() + static_cast<std::ptrdiff_t>(header),
+                          archive.begin() + static_cast<std::ptrdiff_t>(file.folder_offset + file.compressed_size));
+        block[24] = 10;
+        block[32 + name_length - 5] = static_cast<u8>(letter); // the X of ...X.TXT
+        const auto crc = eval_crc_32(byte_span(block).subspan(2, 32 + name_length - 2));
+        block[0] = static_cast<u8>(crc);
+        block[1] = static_cast<u8>(crc >> 8);
+        return block;
+    }
+
+    // `archive` with `block` inserted at offset `at`.
+    byte_vector inserted(const byte_vector& archive, size_t at, const byte_vector& block) {
+        byte_vector data(archive.begin(), archive.begin() + static_cast<std::ptrdiff_t>(at));
+        data.insert(data.end(), block.begin(), block.end());
+        data.insert(data.end(), archive.begin() + static_cast<std::ptrdiff_t>(at), archive.end());
+        return data;
+    }
+
+    TEST_CASE("A RAR 1.5 member refused before decoding is skipped, and no later member copies from before it") {
+        // Refused: version code 0 in the RAR 1.4 layout, unpack version 10 in the RAR
+        // 1.5-4.x layout, or a size above 1 GiB. The state stays as the member before
+        // left it, but its window lacks the refused member's output, so a match that
+        // reaches back past the refused member is InvalidMatchDistance. (unrar stops a
+        // solid group at a member of an unknown method and extracts nothing after it.)
+
+        // RAR 1.4 layout: a refused member counts as a failed one, so M3 fails, whether
+        // the refused member is a copy of M1 inserted before M3 or M1 itself.
+        const auto original = ::test::read_file(V15 / "solid14.rar");
+        auto intact = rar_archive::open(byte_span(original));
+        REQUIRE(intact);
+        const auto& files = (*intact)->files();
+        const size_t m1 = static_cast<size_t>(files[1].folder_offset) - 21 - 6;
+        const size_t m1_end = files[1].folder_offset + files[1].compressed_size;
+        const size_t m3 = static_cast<size_t>(files[3].folder_offset) - 21 - 6;
+        for (const auto refusal : {error_code::UnsupportedVersion, error_code::AllocationLimitExceeded}) {
+            CAPTURE(refusal);
+            byte_vector copy(original.begin() + static_cast<std::ptrdiff_t>(m1),
+                             original.begin() + static_cast<std::ptrdiff_t>(m1_end));
+            if (refusal == error_code::UnsupportedVersion) {
+                copy[18] = 0;
+            } else {
+                const u32 size = (u32{1} << 30) + 1;
+                std::memcpy(copy.data() + 4, &size, 4);
+            }
+            byte_vector without_m1 = original;
+            std::copy(copy.begin(), copy.begin() + 21, without_m1.begin() + static_cast<std::ptrdiff_t>(m1));
+            copy[21 + 1] = 'X'; // MX.TXT
+            const auto with_mx = inserted(original, m3, copy);
+            for (const bool m3_first : {false, true}) {
+                CAPTURE(m3_first);
+                auto archive = rar_archive::open(byte_span(with_mx));
+                REQUIRE(archive);
+                const auto& members = (*archive)->files();
+                REQUIRE(members.size() == 5);
+                CHECK(members[3].name == "MX.TXT");
+                if (m3_first) test::check_error((*archive)->extract(members[4]), error_code::CorruptData);
+                check_member(**archive, members[1], {"M1.TXT", error_code::Success, 4000, "a536e0155e12a2c2b0dca8462f7cfbbe"});
+                test::check_error((*archive)->extract(members[3]), refusal);
+                test::check_error((*archive)->extract(members[4]), error_code::CorruptData);
+            }
+            auto archive = rar_archive::open(byte_span(without_m1));
+            REQUIRE(archive);
+            const auto& members = (*archive)->files();
+            test::check_error((*archive)->extract(members[1]), refusal);
+            test::check_error((*archive)->extract(members[3]), error_code::CorruptData);
+            CHECK((*archive)->extract(members[2]).has_value()); // S2.TXT, stored
+        }
+
+        // RAR 1.5-4.x layout, solid15.rar: DIR, DIR\A.TXT, DIR\B.TXT (stored), C.BIN,
+        // EMPTY.BIN, D.TXT, E.TXT; the compressed ones copy from those before them.
+        const auto solid = ::test::read_file(V15 / "solid15.rar");
+        auto listed = rar_archive::open(byte_span(solid));
+        REQUIRE(listed);
+        const auto& entries = (*listed)->files();
+        const auto& a = entries[1];
+        const auto& e = entries[6];
+        REQUIRE(e.name == "E.TXT");
+        const auto z = refused_copy15(solid, a, 9, 'Z'); // DIR\Z.TXT, refused
+        const size_t a_header = static_cast<size_t>(a.folder_offset) - 32 - 9;
+        const size_t e_header = static_cast<size_t>(e.folder_offset) - 32 - 5;
+        const member_result a_ok{"DIR/A.TXT", error_code::Success, 3000, "6bbd3ffa833012d595155bbc446e13ce"};
+        const member_result c_ok{"C.BIN", error_code::Success, 3000, "7dbed09db8244e10925e7806a1556d73"};
+        const member_result d_ok{"D.TXT", error_code::Success, 314, "059d56e6fea35556b54cf33ef6847469"};
+        const member_result e_ok{"E.TXT", error_code::Success, 3100, "3de7e934998322d8aab21adaa06a0a96"};
+        {
+            // Before E.TXT: E's first match reaches 1414 bytes back, past the refused member.
+            const auto data = inserted(solid, e_header, z);
+            auto archive = rar_archive::open(byte_span(data));
+            REQUIRE(archive);
+            const auto& members = (*archive)->files();
+            REQUIRE(members.size() == 8);
+            CHECK(members[6].name == "DIR/Z.TXT");
+            test::check_error((*archive)->extract(members[6]), error_code::UnsupportedVersion);
+            test::check_error((*archive)->extract(members[7]), error_code::InvalidMatchDistance);
+            check_member(**archive, members[5], d_ok);
+        }
+        {
+            // Before A.TXT, ahead of every decoded byte: nothing reaches past it.
+            const auto data = inserted(solid, a_header, z);
+            auto archive = rar_archive::open(byte_span(data));
+            REQUIRE(archive);
+            const auto& members = (*archive)->files();
+            REQUIRE(members.size() == 8);
+            test::check_error((*archive)->extract(members[1]), error_code::UnsupportedVersion);
+            for (const auto& [k, want] : {std::pair{2u, a_ok}, {4u, c_ok}, {6u, d_ok}, {7u, e_ok}}) {
+                check_member(**archive, members[k], want);
+            }
+        }
+        {
+            // A.TXT itself refused: C, D and E copy from it and fail; the stored and the
+            // empty member extract.
+            byte_vector data = solid;
+            std::copy(z.begin(), z.begin() + 32 + 4, data.begin() + static_cast<std::ptrdiff_t>(a_header));
+            const auto crc = eval_crc_32(byte_span(data).subspan(a_header + 2, 32 + 9 - 2));
+            data[a_header] = static_cast<u8>(crc);
+            data[a_header + 1] = static_cast<u8>(crc >> 8);
+            auto archive = rar_archive::open(byte_span(data));
+            REQUIRE(archive);
+            const auto& members = (*archive)->files();
+            test::check_error((*archive)->extract(members[1]), error_code::UnsupportedVersion);
+            for (const size_t k : {3u, 5u, 6u}) {
+                CAPTURE(members[k].name);
+                test::check_error((*archive)->extract(members[k]), error_code::InvalidMatchDistance);
+            }
+            CHECK((*archive)->extract(members[2]).has_value()); // DIR/B.TXT, stored
+            CHECK((*archive)->extract(members[4]).has_value()); // EMPTY.BIN
+        }
+    }
+
+    TEST_CASE("RAR 1.5 members with a flipped bit fail or extract their own bytes, as do the members after them") {
+        // RAR 1.5-4.x: the CRC32 keeps damaged bytes out of a success, also in a later
+        // solid member that copies from a damaged one.
+        for (const char* name : {"text15.rar", "solid15.rar"}) {
+            CAPTURE(name);
+            const auto original = ::test::read_file(V15 / name);
+            auto intact = rar_archive::open(byte_span(original));
+            REQUIRE(intact);
+            std::vector<byte_vector> expected;
+            for (const auto& file : (*intact)->files()) {
+                auto data = (*intact)->extract(file);
+                REQUIRE(data);
+                expected.push_back(std::move(*data));
+            }
+            const auto& first = (*intact)->files()[name == std::string_view("text15.rar") ? 0 : 1];
+            size_t failed = 0;
+            size_t wrong = 0;
+            std::string first_wrong;
+            for (size_t i = 0; i < first.compressed_size; ++i) {
+                auto data = original;
+                data[static_cast<size_t>(first.folder_offset) + i] ^= static_cast<u8>(1u << (i % 8));
+                auto archive = rar_archive::open(byte_span(data));
+                REQUIRE(archive);
+                const auto& files = (*archive)->files();
+                for (size_t k = 0; k < files.size(); ++k) {
+                    auto member = (*archive)->extract(files[k]);
+                    if (member) {
+                        if (*member != expected[k] && wrong++ == 0) {
+                            first_wrong = "flip at " + std::to_string(i) + ": " + files[k].name;
+                        }
+                    } else if (files[k].folder_offset == first.folder_offset) {
+                        ++failed;
+                    }
+                }
+            }
+            CHECK_MESSAGE(wrong == 0, wrong << " wrong extractions; first: " << first_wrong);
+            // A flip in the last byte's unused bits changes nothing.
+            CHECK(failed + 8 >= first.compressed_size);
+        }
+    }
+}
+
+// RAR 2.0 members of testdata/rar/v20, written by make_v20.py's own encoder. The sizes and
+// MD5s are those of the bytes `unrar x -kb` writes, except where Crate's rules differ
+// from unrar's (rar20.md, "Errors and limits"): there the comment says why.
+TEST_SUITE("RarArchive - RAR 2.0 decoder") {
+    const auto V20 = UNRAR_TEST_DIR / "v20";
+
+    struct result20 {
+        const char* name;
+        error_code code; // Success: the member extracts to `size` bytes with this MD5
+        size_t size;
+        const char* md5;
+    };
+
+    void check20(rar_archive& archive, const file_entry& file, const result20& want) {
+        CAPTURE(file.name);
+        CHECK(file.name == want.name);
+        auto data = archive.extract(file);
+        if (want.code == error_code::Success) {
+            REQUIRE_MESSAGE(data, (data ? std::string() : std::string(data.error().message())));
+            CHECK(data->size() == want.size);
+            CHECK(md5_hex(*data) == want.md5);
+        } else {
+            ::test::check_error(data, want.code);
+        }
+    }
+
+    // Every file member's result, extracted in archive order and then, from a new archive,
+    // in reverse order, where each solid member replays the ones before it.
+    void check_results20(const byte_vector& bytes, const std::vector<result20>& expected) {
+        for (const bool reversed : {false, true}) {
+            CAPTURE(reversed);
+            auto archive = rar_archive::open(byte_span(bytes));
+            REQUIRE(archive);
+            std::vector<const file_entry*> files;
+            for (const auto& file : (*archive)->files()) {
+                if (!file.is_directory) files.push_back(&file);
+            }
+            REQUIRE(files.size() == expected.size());
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                check20(**archive, *files[i], expected[i]);
+            }
+        }
+    }
+
+    void check_results20(const std::filesystem::path& path, const std::vector<result20>& expected) {
+        CAPTURE(path);
+        check_results20(::test::read_file(path), expected);
+    }
+
+    const std::vector<result20> solid20 = {
+        {"DIR/S0.TXT", error_code::Success, 200, "1a011057717021968b496b30d577a65d"},
+        {"DIR/A1.TXT", error_code::Success, 3000, "bcafd421a2200fd0f4f1be2bd92421fc"},
+        {"DIR/S1.TXT", error_code::Success, 300, "54a00ff0d59285153467b70c9d6c6366"},
+        {"A2.TXT", error_code::Success, 2000, "8a8539a471ad82d2bcf7655fa27ed15b"},
+        {"A3.RAW", error_code::Success, 1500, "f5e840a4a5e220196c4937ab8d90f6c4"},
+        {"A4.TXT", error_code::Success, 1900, "a90df98b4227e500dd5e39ec1be94897"},
+        {"E5.BIN", error_code::Success, 0, "d41d8cd98f00b204e9800998ecf8427e"},
+        {"A6.RAW", error_code::Success, 2000, "34d3cf0ac9ea27236fcf65eed8361c65"},
+        {"A7.TXT", error_code::Success, 1000, "02bb0b1466044ab36c870812f7264169"},
+        {"S2.TXT", error_code::Success, 100, "a6afdf8a72411eb377bbb2d4daf8288d"},
+        {"A8.TXT", error_code::Success, 1300, "1591aa293c4b190ccc95c0f46ffa342a"},
+    };
+
+    TEST_CASE("RAR 2.0 acid-70a.rar: all 27 members extract with unrar's CRC32s") {
+        // RAR 2.x wrote it (-m5, dictionary 256 KiB, unpack version 20); three members hold
+        // audio blocks of 2 and 4 channels between LZ blocks (rar20.md section 13.1).
+        struct row {
+            const char* name;
+            size_t size;
+            u32 crc;
+            const char* md5;
+        };
+        const row rows[] = {
+            {"AcidView/AcidAnsi.class", 3544, 0x4B639E08, "fec3690b56ad9797991ff8438a05832e"},
+            {"AcidView/AcidText.class", 1544, 0x84E71EB2, "0dd49e0344b6d33efa868ec91ab48143"},
+            {"AcidView/AcidView", 31, 0x43B89EE9, "a5b1dc7a42ee71e58238e203bc251536"},
+            {"AcidView/AcidView.bat", 321, 0x3F4EA346, "05937d1f124480257a0a6edf8978865e"},
+            {"AcidView/AcidView.class", 6123, 0x936D4409, "819bfa5de7d2550d3da34651dc496213"},
+            {"AcidView/AcidView.faq", 1075, 0x5A2A23DA, "b341443709368453cb6a674a6655eef6"},
+            {"AcidView/AcidView.files", 525, 0x2E7F0831, "4049a70919533bfe07e1a45544faf09b"},
+            {"AcidView/AcidView.fnt", 4096, 0xF4BBD205, "685962e9910af604ed66193e06d98e91"},
+            {"AcidView/AcidView.jpg", 64695, 0x7389F8C3, "8c43393918dece102ec5401d17ea110e"},
+            {"AcidView/AcidView.nfo", 3220, 0x884A2C90, "3cff5528bf6a0597cfcf3100a15ba145"},
+            {"AcidView/AcidXBin.class", 3088, 0x65DD2F1F, "bc019f408da78e65132d8633525d413c"},
+            {"AcidView/AnsiImage.class", 1547, 0xBBE6B048, "c98afffb7233fd472f66abb509a61668"},
+            {"AcidView/AVDialog.class", 968, 0x8D83832A, "9e5d11391ab0b6e9d152311eac2bf2e0"},
+            {"acid-70.xb", 12523, 0x2D2BC393, "316c8c857ddd238bee53711ece9065da"},
+            {"acidapp.exe", 45307, 0xB5385CD3, "c348bb395a3d95075b5b66d89db8f10e"},
+            {"ass-psycho.jpg", 142961, 0x44D9215C, "aa4aa01135067e860b41d1f085c0ed65"},
+            {"axb-acid2.jpg", 153288, 0x1CA9D738, "9527d03fc2c925fcc6318d76f4b04861"},
+            {"blm-altarthirez.jpg", 199124, 0x4041502B, "f6562496787a46960c58af5f6e2e85fb"},
+            {"blp-mystique.jpg", 103168, 0xCBD1E12D, "20bd12928f5b54ae6b7d4243cfef0244"},
+            {"f7_-thedarksociety.jpg", 93183, 0x40FEC4BE, "40d2b9d81da2ecb15c07a899c56e7b0d"},
+            {"file_id.diz", 375, 0x51041370, "b52bf3d3ff4a0e0773ccebcde3922f42"},
+            {"grm-eliah.jpg", 137529, 0xB7B827A1, "0b4b59eb52f02ded00f70a4669f74ee8"},
+            {"grm-locoid4.jpg", 62082, 0x1D2843D7, "e49e7674b73c8bd8b6864c29bd6c168b"},
+            {"grm-lopez1.jpg", 114781, 0xFF647C7C, "22b8288005b808aa56dbe2e89a594df4"},
+            {"jkl-light_shadow.jpg", 95667, 0x84E25696, "386028c4acea51487cbce1ac084df8fd"},
+            {"our-copyright.txt", 1531, 0x146C68D7, "75b683f8bade18df9818192646043ef0"},
+            {"release.nfo", 3005, 0x64C0E7DC, "0198edebcf11c84ad1dc1ee91d3516e4"},
+        };
+        auto archive = rar_archive::open(UNRAR_TEST_DIR / "unarc" / "acid-70a.rar");
+        REQUIRE(archive);
+        const auto& files = (*archive)->files();
+        REQUIRE(files.size() == std::size(rows) + 1);
+        CHECK(files[0].name == "AcidView");
+        CHECK(files[0].is_directory);
+        for (size_t i = 0; i < std::size(rows); ++i) {
+            const auto& file = files[i + 1];
+            CAPTURE(file.name);
+            CHECK(file.name == rows[i].name);
+            CHECK(file.uncompressed_size == rows[i].size);
+            auto data = (*archive)->extract(file);
+            REQUIRE_MESSAGE(data, (data ? std::string() : std::string(data.error().message())));
+            CHECK(data->size() == rows[i].size);
+            CHECK(eval_crc_32(*data) == rows[i].crc);
+            CHECK(md5_hex(*data) == rows[i].md5);
+        }
+    }
+
+    TEST_CASE("RAR 2.0 LZ members of every symbol kind extract as unrar extracts them") {
+        check_results20(V20 / "lz20.rar", {
+            // A table change halfway, coded against the first header's lengths.
+            {"TEXT.TXT", error_code::Success, 20000, "85d098261d2c8449b5c4ebc0d2c9fd17"},
+            {"RECORDS.BIN", error_code::Success, 12000, "1c437d5b77f8026d7beaa7a70a2b863d"},
+            // Every main symbol kind and length value, every distance slot up to 1 MiB, the
+            // length thresholds, a run code cut at the end of a list.
+            {"KINDS.BIN", error_code::Success, 1122555, "eeb607ba42e0a04f6a8aad587fd2a685"},
+            {"ONE.BIN", error_code::Success, 50, "1e2d1a8f03accd4907d668b183c2f9f0"},
+            {"INCOMPLETE.BIN", error_code::Success, 20, "43a73a1047f5eed7c3d95d361f36e41c"},
+            {"EMPTY.BIN", error_code::Success, 0, "d41d8cd98f00b204e9800998ecf8427e"},
+            {"V26.BIN", error_code::Success, 5000, "058a61adb73e67720683d8ff1008bdc0"},
+        });
+    }
+
+    TEST_CASE("RAR 2.0 audio members of 1 to 4 channels extract as unrar extracts them") {
+        check_results20(V20 / "audio20.rar", {
+            {"MONO.RAW", error_code::Success, 6000, "c04e835f16f04c5d177bcc06baafe177"},
+            {"STEREO.RAW", error_code::Success, 8000, "5f18c4d08a0e23d288cd759680d58bf7"},
+            {"THREE.RAW", error_code::Success, 9000, "be578f96f58339b27b4282e82ec27a97"},
+            {"QUAD.RAW", error_code::Success, 16000, "45ba7964d8f8269fa484f4fc2771e078"},
+            // LZ and audio blocks in turn; the current channel kept, then reset.
+            {"MIXED.BIN", error_code::Success, 5803, "99974cd556a8ec4a04623b1917ed9c9d"},
+        });
+    }
+
+    TEST_CASE("RAR 2.0 solid members continue codes, trailing headers and windows across stored members") {
+        check_results20(V20 / "solid20.rar", solid20);
+    }
+
+    TEST_CASE("A RAR 2.0 member is solid by its own header's flag, without the main header's") {
+        // solid20.rar with the main header's solid flag cleared: unrar 7.00 still tests
+        // every member OK.
+        auto data = ::test::read_file(V20 / "solid20.rar");
+        REQUIRE(data[9] == rar::ARCHIVE_HEADER);
+        data[10] &= static_cast<u8>(~rar::v4_archive_solid);
+        const auto crc = eval_crc_32(byte_span(data).subspan(9, 11));
+        data[7] = static_cast<u8>(crc);
+        data[8] = static_cast<u8>(crc >> 8);
+        auto archive = rar_archive::open(byte_span(data));
+        REQUIRE(archive);
+        CHECK_FALSE((*archive)->is_solid());
+        check_results20(data, solid20);
+    }
+
+    TEST_CASE("RAR 2.0 damaged members fail with the error of their damage") {
+        check_results20(V20 / "damaged20.rar", {
+            {"FAR.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"WINDOW.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"UNSET.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"REPEAT.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"REP16.BIN", error_code::CorruptData, 0, ""},
+            {"REP16MID.BIN", error_code::CorruptData, 0, ""},
+            {"UNDEF.BIN", error_code::CorruptData, 0, ""},
+            // unrar decodes with the over-subscribed codes and passes it.
+            {"OVERSUB.BIN", error_code::CorruptData, 0, ""},
+            {"PRECODE.BIN", error_code::CorruptData, 0, ""},
+            // The last match runs 10 bytes past the size: unrar writes 330 bytes and fails
+            // the CRC32 of the 320 the member holds.
+            {"OVER.BIN", error_code::Success, 320, "f194283813032d97d5562d25fb84a666"},
+            {"CUT.BIN", error_code::InputBufferUnderflow, 0, ""},
+        });
+    }
+
+    TEST_CASE("A RAR 2.0 solid member after a failed one continues from the state the failure left") {
+        check_results20(V20 / "failed20.rar", {
+            {"M1.TXT", error_code::InputBufferUnderflow, 0, ""},
+            {"M2.TXT", error_code::Success, 245, "7399bc6f2980a8e3ee825aed40e911e0"},
+            {"M3.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"M4.BIN", error_code::Success, 225, "99253a031db869b56d80e2e4a5f1ead1"},
+            {"M5.TXT", error_code::CorruptData, 0, ""},
+            {"M6.TXT", error_code::Success, 460, "579d8236609c34d8bf96b1b9c40fd411"},
+            {"M7.RAW", error_code::InputBufferUnderflow, 0, ""},
+            {"M8.RAW", error_code::Success, 300, "c26fb49259e229de0b1a40e2a4fa211c"},
+        });
+    }
+
+    TEST_CASE("RAR 2.0 table headers after a member's last symbol take effect as far as they are read") {
+        check_results20(V20 / "trailing20.rar", {
+            {"T1.BIN", error_code::Success, 500, "e1a7f1ab7d5860b6c8f3c4e98fd67268"},
+            {"T2.BIN", error_code::Success, 300, "88f15676ebd3b15ff6fc09b6fa6cf631"},
+            {"T3.BIN", error_code::Success, 150, "84510c583377391fb6d061a6d8b0918f"},
+            {"T4.BIN", error_code::Success, 200, "153b340e926b86177e23194df7496a8f"},
+            {"T5.BIN", error_code::Success, 150, "d6397d9ffd34d35dd4923f4cb9a4064e"},
+            {"T6.BIN", error_code::Success, 80, "edc99f0ae3542f33fe7ae7953c50820c"},
+            {"T7.RAW", error_code::Success, 48, "e78d22e9cf530fb0639e41758451a019"},
+        });
+    }
+
+    TEST_CASE("RAR 2.0 predictor weights stop at -17 and 16, for 1 to 4 channels") {
+        // Each channel moves one weight to each bound and holds it there for three more
+        // adaptations that would move it further; weight 4 is the cross delta's.
+        check_results20(V20 / "weights20.rar", {
+            {"W1.RAW", error_code::Success, 2016, "3178e5148f971a0dfa8d1d1de82b712d"},
+            {"W2.RAW", error_code::Success, 3839, "64a9858ea9fc3e720c191a65c0aef920"},
+            {"W3.RAW", error_code::Success, 7582, "c8ab08150a8aabef14966e1262a8a876"},
+            {"W4.RAW", error_code::Success, 8575, "841337eb515a81f9d33b915014aa9e1c"},
+        });
+    }
+
+    TEST_CASE("RAR 2.0 solid members see the group's window, unset-history lengths, bytes past a size and failed headers") {
+        check_results20(V20 / "rules20.rar", {
+            // D2 declares 64 KiB after D1's 1 MiB and copies from 290,000 back: the window
+            // is that of the group's largest dictionary.
+            {"D1.BIN", error_code::Success, 300000, "0d392014bcacf2fd80ca63e7caa980fe"},
+            {"D2.BIN", error_code::Success, 16, "a923b065d652f05e2c32194022991434"},
+            // U1's match on an unset history entry with length slot 0 is 5 zero bytes
+            // long: U2 copies U1's 13 bytes, "ABC", the zeros and "hello".
+            {"U1.BIN", error_code::InvalidMatchDistance, 0, ""},
+            {"U2.BIN", error_code::Success, 14, "9565606e4f25625863b376ae73eac22e"},
+            // O1's last match ends 8 bytes past its size; O2 copies 6 of those bytes.
+            {"O1.BIN", error_code::Success, 40, "5d2306d2a638d674ecc556eb088e25b4"},
+            {"O2.BIN", error_code::Success, 9, "2d5fd5fe968307253b22633d6858fb84"},
+            // F1's first table header fails, so F2 starts with one of its own.
+            {"F1.BIN", error_code::CorruptData, 0, ""},
+            {"F2.BIN", error_code::Success, 300, "580b4957193e328bebfcbf0bda53b6e6"},
+        });
+    }
+
+    // solid20.rar's A2.TXT header and data, renamed Z2.TXT and refused: unpack version 10
+    // or 29, or a size above 1 GiB; the header CRC refreshed.
+    byte_vector refused_copy20(const byte_vector& archive, const file_entry& file, error_code refusal) {
+        const size_t name_length = file.name.size();
+        const size_t header = static_cast<size_t>(file.folder_offset) - 32 - name_length;
+        byte_vector block(archive.begin() + static_cast<std::ptrdiff_t>(header),
+                          archive.begin() + static_cast<std::ptrdiff_t>(file.folder_offset + file.compressed_size));
+        if (refusal == error_code::UnsupportedVersion) block[24] = 10;
+        if (refusal == error_code::UnsupportedCompression) block[24] = 29;
+        if (refusal == error_code::AllocationLimitExceeded) {
+            const u32 size = (u32{1} << 30) + 1;
+            std::memcpy(block.data() + 11, &size, 4);
+        }
+        block[32] = 'Z';
+        const auto crc = eval_crc_32(byte_span(block).subspan(2, 32 + name_length - 2));
+        block[0] = static_cast<u8>(crc);
+        block[1] = static_cast<u8>(crc >> 8);
+        return block;
+    }
+
+    TEST_CASE("A RAR 2.0 member refused before decoding is skipped, and no later member copies from before it") {
+        // rar20.md section 10.1: a member of another unpack version, or above the member
+        // cap, changes no state, but the window lacks its output, so a match that reaches
+        // back past it is InvalidMatchDistance. (unrar stops a solid group at a member of
+        // an unknown method and extracts nothing after it.)
+        const auto solid = ::test::read_file(V20 / "solid20.rar");
+        auto listed = rar_archive::open(byte_span(solid));
+        REQUIRE(listed);
+        const auto& entries = (*listed)->files();
+        REQUIRE(entries[4].name == "A2.TXT");
+        REQUIRE(entries[5].name == "A3.RAW");
+        const auto a3_header = static_cast<size_t>(entries[5].folder_offset) - 32 - entries[5].name.size();
+        for (const auto refusal : {error_code::UnsupportedVersion, error_code::UnsupportedCompression,
+                                   error_code::AllocationLimitExceeded}) {
+            CAPTURE(refusal);
+            // Before A3.RAW: A3 and A6 are audio and E5 empty, which copy nothing; A4 copies
+            // A1's bytes, from before the refused member; A7 starts a new group.
+            const auto block = refused_copy20(solid, entries[4], refusal);
+            byte_vector data(solid.begin(), solid.begin() + static_cast<std::ptrdiff_t>(a3_header));
+            data.insert(data.end(), block.begin(), block.end());
+            data.insert(data.end(), solid.begin() + static_cast<std::ptrdiff_t>(a3_header), solid.end());
+            auto expected = solid20;
+            expected.insert(expected.begin() + 4, result20{"Z2.TXT", refusal, 0, ""});
+            expected[6] = {"A4.TXT", error_code::InvalidMatchDistance, 0, ""};
+            check_results20(data, expected);
+        }
+    }
+}
+
+namespace {
+
+// Gives the file headers of a RAR 1.5-4.x archive, in order, the unpack versions that are
+// not 0, and refreshes their header CRCs.
+crate::byte_vector with_unpack_versions(crate::byte_vector data, std::initializer_list<crate::u8> versions) {
+    auto version = versions.begin();
+    size_t pos = 7;
+    while (pos + 7 <= data.size() && version != versions.end()) {
+        const unsigned type = data[pos + 2];
+        const unsigned flags = crate::read_u16_le(data.data() + pos + 3);
+        const size_t size = crate::read_u16_le(data.data() + pos + 5);
+        const size_t added = (flags & 0x8000) ? crate::read_u32_le(data.data() + pos + 7) : 0;
+        if (type == crate::rar::FILE_HEADER) {
+            if (*version) data[pos + 24] = *version;
+            const auto crc = crate::eval_crc_32(crate::byte_span(data).subspan(pos + 2, size - 2));
+            data[pos] = static_cast<crate::u8>(crc);
+            data[pos + 1] = static_cast<crate::u8>(crc >> 8);
+            ++version;
+        }
+        pos += size + added;
+    }
+    REQUIRE(version == versions.end());
+    return data;
+}
+
+// A copy of a RAR 1.5-4.x or RAR5 archive with the archive's solid flag set or cleared, and
+// every file header's solid flag kept or cleared; the header CRCs refreshed.
+crate::byte_vector with_solid_flags(crate::byte_vector data, bool archive_flag, bool file_flags) {
+    using crate::u8;
+    const auto set = [&](size_t at, u8 bit, bool on) {
+        REQUIRE(at < data.size());
+        data[at] = static_cast<u8>(on ? data[at] | bit : data[at] & ~bit);
+    };
+    static constexpr u8 rar5[] = {'R', 'a', 'r', '!', 0x1A, 0x07, 0x01, 0x00};
+    if (data.size() > 8 && std::equal(std::begin(rar5), std::end(rar5), data.begin())) {
+        const auto vint = [&](size_t& at) {
+            size_t value = 0;
+            for (unsigned shift = 0;; shift += 7) {
+                REQUIRE(at < data.size());
+                const u8 b = data[at++];
+                value |= size_t{b & 0x7Fu} << shift;
+                if (!(b & 0x80)) return value;
+            }
+        };
+        size_t pos = 8;
+        while (pos + 4 < data.size()) {
+            size_t at = pos + 4;
+            const size_t size = vint(at);
+            const size_t end = at + size;
+            const auto type = vint(at);
+            const auto flags = vint(at);
+            if (flags & 1) vint(at); // extra area size
+            const size_t data_size = (flags & 2) ? vint(at) : 0;
+            if (type == 1) {
+                set(at, 0x04, archive_flag); // archive flags: solid
+            } else if (type == 2) {
+                const auto file = vint(at);
+                vint(at); // unpacked size
+                vint(at); // attributes
+                if (file & 2) at += 4; // modification time
+                if (file & 4) at += 4; // data CRC32
+                if (!file_flags) set(at, 0x40, false); // compression information: solid
+            }
+            const auto crc = crate::eval_crc_32(crate::byte_span(data).subspan(pos + 4, end - pos - 4));
+            for (unsigned k = 0; k < 4; ++k) data[pos + k] = static_cast<u8>(crc >> (8 * k));
+            if (type == 5) break; // end of archive
+            pos = end + data_size;
+        }
+        return data;
+    }
+    size_t pos = 7;
+    while (pos + 7 <= data.size()) {
+        const unsigned type = data[pos + 2];
+        const unsigned flags = crate::read_u16_le(data.data() + pos + 3);
+        const size_t size = crate::read_u16_le(data.data() + pos + 5);
+        const size_t added =
+            (type == crate::rar::FILE_HEADER || (flags & 0x8000)) ? crate::read_u32_le(data.data() + pos + 7) : 0;
+        if (type == crate::rar::ARCHIVE_HEADER) set(pos + 3, 0x08, archive_flag);
+        if (type == crate::rar::FILE_HEADER && !file_flags) set(pos + 3, 0x10, false);
+        const auto crc = crate::eval_crc_32(crate::byte_span(data).subspan(pos + 2, size - 2));
+        data[pos] = static_cast<u8>(crc);
+        data[pos + 1] = static_cast<u8>(crc >> 8);
+        pos += size + added;
+    }
+    return data;
+}
+
+bool mentions(const crate::error& e, std::string_view text) {
+    return e.message().find(text) != std::string_view::npos;
+}
+
+} // namespace
+
+// unrar unpacks a RAR 1.5-4.x member with the algorithm of its unpack version: 13 to 15
+// RAR 1.5, 20 and 26 RAR 2.0, 29 (and 36 before unrar 5) RAR 2.9.
+TEST_SUITE("RarArchive - unpack versions") {
+    TEST_CASE("A RAR 1.5-4.x member decodes only with the algorithm of its unpack version") {
+        // A RAR 2.9 PPM member under each unpack version.
+        const auto original = ::test::read_file(UNRAR_TEST_DIR / "ppm_test.rar");
+        struct row {
+            u8 version;
+            error_code code; // Success: the member extracts
+            const char* text;
+        };
+        const row rows[] = {
+            {29, error_code::Success, ""},
+            {36, error_code::Success, ""},
+            // RAR 2.9 data read as RAR 1.5 soon copies from before the first byte; unrar
+            // reports a checksum error.
+            {13, error_code::InvalidMatchDistance, "RAR 1.5"},
+            {15, error_code::InvalidMatchDistance, "RAR 1.5"},
+            // RAR 2.9 data read as RAR 2.0 does not decode; unrar reports a checksum error.
+            {20, error_code::CorruptData, "RAR 2.0"},
+            {26, error_code::CorruptData, "RAR 2.0"},
+            {10, error_code::UnsupportedVersion, "10"},
+            {16, error_code::UnsupportedVersion, "16"},
+            {30, error_code::UnsupportedVersion, "30"},
+            {50, error_code::UnsupportedVersion, "50"},
+        };
+        for (const auto& r : rows) {
+            CAPTURE(int(r.version));
+            const auto data = with_unpack_versions(original, {r.version});
+            auto archive = rar_archive::open(byte_span(data));
+            REQUIRE(archive);
+            REQUIRE((*archive)->files().size() == 1);
+            auto member = (*archive)->extract((*archive)->files().front());
+            if (r.code == error_code::Success) {
+                REQUIRE(member);
+                CHECK(std::string(member->begin(), member->end()) == "Testing 123\n");
+            } else {
+                ::test::check_error(member, r.code);
+                CHECK(mentions(member.error(), r.text));
+            }
+        }
+
+        // Stored data needs no decoder: unrar extracts it whatever the version says.
+        const auto stored = with_unpack_versions(::test::read_file(UNRAR_TEST_DIR / "crypt" / "rar3_crypt.rar"), {99});
+        auto archive = rar_archive::open(byte_span(stored));
+        REQUIRE(archive);
+        const auto& plain = (*archive)->files().front();
+        REQUIRE(plain.name == "plain.txt");
+        auto member = (*archive)->extract(plain);
+        REQUIRE(member);
+        CHECK(member->size() == plain.uncompressed_size);
+    }
+
+    TEST_CASE("From unpack version 20 on, and in RAR5, a member's own solid flag decides, not the archive's") {
+        // rar-archive.md section 2, observed with unrar 7.00 on the same copies: with the
+        // archive's solid flag cleared and the file flags kept every member extracts; with
+        // the archive's flag set and the file flags cleared the members are decoded as
+        // non-solid, and those that need the state before them fail.
+        struct fixture {
+            std::filesystem::path path;
+            std::set<std::string> need_state; // fail when decoded as non-solid
+        };
+        const fixture fixtures[] = {
+            {UNRAR_TEST_DIR / "v29" / "solid_lz.rar", {"b.txt", "c.txt", "d.txt"}},
+            {UNRAR_TEST_DIR / "v29" / "rar4_solid.rar", {"b.txt", "c.txt", "d.txt"}},
+            {UNRAR_TEST_DIR / "blake2" / "blake2_solid.rar", {"rand.bin"}},
+            {UNRAR_TEST_DIR / "v20" / "solid20.rar", {"A2.TXT", "A3.RAW", "A4.TXT", "A6.RAW", "A8.TXT"}},
+        };
+        for (const auto& [path, need_state] : fixtures) {
+            CAPTURE(path);
+            const auto original = ::test::read_file(path);
+            auto intact = rar_archive::open(byte_span(original));
+            REQUIRE(intact);
+            std::map<std::string, byte_vector> expected;
+            for (const auto& file : (*intact)->files()) {
+                if (file.is_directory) continue;
+                auto data = (*intact)->extract(file);
+                REQUIRE(data);
+                expected[file.name] = *data;
+            }
+            for (const bool archive_flag : {false, true}) {
+                CAPTURE(archive_flag);
+                const auto data = with_solid_flags(original, archive_flag, !archive_flag);
+                for (const bool reversed : {false, true}) {
+                    CAPTURE(reversed);
+                    auto archive = rar_archive::open(byte_span(data));
+                    REQUIRE(archive);
+                    CHECK((*archive)->is_solid() == archive_flag);
+                    const auto& files = (*archive)->files();
+                    for (size_t k = 0; k < files.size(); ++k) {
+                        const auto& file = files[reversed ? files.size() - 1 - k : k];
+                        if (file.is_directory) continue;
+                        CAPTURE(file.name);
+                        auto member = (*archive)->extract(file);
+                        if (archive_flag && need_state.contains(file.name)) {
+                            CHECK_FALSE(member);
+                        } else {
+                            REQUIRE(member);
+                            CHECK(*member == expected[file.name]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_CASE("A solid RAR member needs predecessors that use its algorithm") {
+        // WinRAR's solid RAR 2.9 stream of four members: a.txt starts it.
+        const auto original = ::test::read_file(UNRAR_TEST_DIR / "v29" / "rar4_solid.rar");
+        const crate::u32 crcs[] = {0xEE5A6E55, 0xA9FA1485, 0x949A3D35, 0x26BAE125};
+        for (const bool reversed : {false, true}) {
+            CAPTURE(reversed);
+            // b.txt marked RAR 2.0: a.txt still extracts; b.txt skips a.txt, of another
+            // unpack version, and reads RAR 2.9 data as RAR 2.0; c.txt and d.txt need
+            // b.txt's data, which RAR 2.9 cannot continue.
+            const auto data = with_unpack_versions(original, {0, 20});
+            auto archive = rar_archive::open(byte_span(data));
+            REQUIRE(archive);
+            const auto& files = (*archive)->files();
+            REQUIRE(files.size() == 4);
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                CAPTURE(files[i].name);
+                auto member = (*archive)->extract(files[i]);
+                if (i == 0) {
+                    REQUIRE(member);
+                    CHECK(eval_crc_32(*member) == crcs[0]);
+                    continue;
+                }
+                REQUIRE_FALSE(member);
+                if (i == 1) {
+                    CHECK(member.error().code() == error_code::InputBufferUnderflow);
+                    CHECK(mentions(member.error(), "RAR 2.0"));
+                    continue;
+                }
+                CHECK(member.error().code() == error_code::UnsupportedCompression);
+                CHECK(mentions(member.error(), "b.txt"));
+            }
+        }
+        // The stream's first member marked RAR 2.0: it fails, and none of the others can
+        // follow it.
+        const auto data = with_unpack_versions(original, {20});
+        auto archive = rar_archive::open(byte_span(data));
+        REQUIRE(archive);
+        for (const bool reversed : {false, true}) {
+            CAPTURE(reversed);
+            const auto& files = (*archive)->files();
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                CAPTURE(files[i].name);
+                auto member = (*archive)->extract(files[i]);
+                ::test::check_error(member, (i == 0 ? error_code::CorruptData : error_code::UnsupportedCompression));
+            }
+        }
+        // Unchanged, every member extracts in either order.
+        for (const bool reversed : {false, true}) {
+            auto intact = rar_archive::open(byte_span(original));
+            REQUIRE(intact);
+            const auto& files = (*intact)->files();
+            for (size_t k = 0; k < files.size(); ++k) {
+                const size_t i = reversed ? files.size() - 1 - k : k;
+                auto member = (*intact)->extract(files[i]);
+                REQUIRE(member);
+                CHECK(eval_crc_32(*member) == crcs[i]);
+            }
+        }
+    }
 }

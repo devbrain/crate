@@ -24,11 +24,11 @@ struct bpb {
     u32 sectors_per_fat;
     u32 cluster_count;          // Determines FAT12 vs FAT16
 
-    // Computed offsets (byte positions)
-    u32 fat_offset;             // Byte offset to first FAT
-    u32 root_dir_offset;        // Byte offset to root directory
+    // Computed offsets (byte positions); 255 FATs of 65535 sectors reach past 32 bits
+    u64 fat_offset;             // Byte offset to first FAT
+    u64 root_dir_offset;        // Byte offset to root directory
     u32 root_dir_size;          // Size of root directory in bytes
-    u32 data_offset;            // Byte offset to cluster 2 (first data cluster)
+    u64 data_offset;            // Byte offset to cluster 2 (first data cluster)
     u32 bytes_per_cluster;
 };
 
@@ -38,11 +38,11 @@ CRATE_EXPORT result_t<bpb> parse_bpb(byte_span data);
 
 // Get byte offset for a given cluster number
 // Cluster numbering starts at 2 (0 and 1 are reserved)
-inline u32 cluster_offset(const bpb& b, u32 cluster) {
+inline u64 cluster_offset(const bpb& b, u32 cluster) {
     if (cluster < 2) {
         return b.root_dir_offset;  // Cluster 0 means root directory
     }
-    return b.data_offset + (cluster - 2) * b.bytes_per_cluster;
+    return b.data_offset + static_cast<u64>(cluster - 2) * b.bytes_per_cluster;
 }
 
 } // namespace crate::fs

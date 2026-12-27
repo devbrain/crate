@@ -52,13 +52,33 @@ if(NEUTRINO_CRATE_BUILD_TESTS)
     set(NEUTRINO_CRATE_BUILD_SHARED ON CACHE BOOL "Build shared library for tests" FORCE)
 endif()
 
+# Before 1.0 any minor release may change the ABI, so the shared library's SONAME carries
+# the minor version (libcrate.so.0.1) and the package accepts only its own minor version:
+# a program built against one minor release neither loads nor finds another. From 1.0 the
+# major version alone.
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(CRATE_SOVERSION "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
+    set(CRATE_PACKAGE_COMPATIBILITY SameMinorVersion)
+else()
+    set(CRATE_SOVERSION "${PROJECT_VERSION_MAJOR}")
+    set(CRATE_PACKAGE_COMPATIBILITY SameMajorVersion)
+endif()
+
 # ============================================================================
 # Dependencies
 # ============================================================================
 
 # Fetch failsafe (error handling and expected)
 include(${NEUTRINO_CMAKE_DIR}/deps/failsafe.cmake)
+include(cmake/failsafe_package.cmake)
+# A failsafe built from source here has no install rules: Crate's install provides its
+# package. One from an installed package is found again by crateConfig.cmake.
+set(_crate_had_failsafe OFF)
+if(TARGET neutrino::failsafe OR TARGET failsafe)
+    set(_crate_had_failsafe ON)
+endif()
 neutrino_fetch_failsafe()
+crate_failsafe_origin(${_crate_had_failsafe} _crate_installs_failsafe _crate_failsafe_version)
 
 # Older Neutrino checkouts lack the bstream recipe.
 include("${NEUTRINO_CMAKE_DIR}/deps/bstream.cmake" OPTIONAL)
@@ -67,25 +87,21 @@ if(NOT COMMAND neutrino_fetch_bstream)
 endif()
 neutrino_fetch_bstream()
 
-# Fetch miniz sources (not as a library, we embed it directly)
-# SOURCE_SUBDIR points to non-existent directory to prevent add_subdirectory
-FetchContent_Declare(miniz
-    GIT_REPOSITORY https://github.com/richgel999/miniz.git
-    GIT_TAG 3.1.0
-    GIT_SHALLOW TRUE
-    SOURCE_SUBDIR __no_cmake__
-)
-FetchContent_MakeAvailable(miniz)
+# The bundled codecs are static libraries in every configuration. A shared Crate carries
+# them inside, position-independent and with their symbols hidden (src/crate/CMakeLists.txt),
+# so it loads no codec library, and a process that also loads a system libarchive, zstd,
+# liblzma or brotli keeps each copy to its own callers. BUILD_SHARED_LIBS is set here as a
+# variable of Crate's directory only, which the codec projects' options follow: a parent's
+# value and the cache stay as they are.
+set(_crate_build_shared_libs_defined OFF)
+if(DEFINED BUILD_SHARED_LIBS)
+    set(_crate_build_shared_libs_defined ON)
+    set(_crate_build_shared_libs "${BUILD_SHARED_LIBS}")
+endif()
+set(BUILD_SHARED_LIBS OFF)
 
 # Fetch and build libarchive (optional)
 if(NEUTRINO_CRATE_WITH_LIBARCHIVE)
-    # Configure libarchive to match crate's build mode
-    if(NEUTRINO_CRATE_BUILD_SHARED)
-        set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
-    else()
-        set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    endif()
-
     # Disable all optional dependencies - core only
     set(ENABLE_ZLIB OFF CACHE BOOL "" FORCE)
     set(ENABLE_BZip2 OFF CACHE BOOL "" FORCE)
@@ -143,14 +159,8 @@ if(NEUTRINO_CRATE_WITH_ZSTD)
     set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
     set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
 
-    # Match crate's build mode
-    if(NEUTRINO_CRATE_BUILD_SHARED)
-        set(ZSTD_BUILD_SHARED ON CACHE BOOL "" FORCE)
-        set(ZSTD_BUILD_STATIC OFF CACHE BOOL "" FORCE)
-    else()
-        set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-        set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
-    endif()
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
 
     FetchContent_Declare(zstd
         GIT_REPOSITORY https://github.com/facebook/zstd.git
@@ -160,11 +170,6 @@ if(NEUTRINO_CRATE_WITH_ZSTD)
         PATCH_COMMAND patch --forward -p1 < ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/zstd-cmake-compat.patch || true
     )
     FetchContent_MakeAvailable(zstd)
-    if(MSVC AND TARGET libzstd_shared)
-        # zstd 1.5.6 exposes this directory only to consumers, but its Windows
-        # version resource also includes zstd.h while compiling the DLL itself.
-        target_include_directories(libzstd_shared PRIVATE "${zstd_SOURCE_DIR}/lib")
-    endif()
 endif()
 
 # Fetch and build brotli (optional)
@@ -211,6 +216,12 @@ if(NEUTRINO_CRATE_WITH_XZ)
     FetchContent_MakeAvailable(xz)
 endif()
 
+if(_crate_build_shared_libs_defined)
+    set(BUILD_SHARED_LIBS "${_crate_build_shared_libs}")
+else()
+    unset(BUILD_SHARED_LIBS)
+endif()
+
 # ============================================================================
 # Library Target
 # ============================================================================
@@ -241,12 +252,11 @@ endif()
 # Installation
 # ============================================================================
 
-# Note: When optional deps are enabled via FetchContent (not installed), we can't
-# export the crate target properly. Skip install in this case.
-if(NEUTRINO_CRATE_INSTALL AND NOT NEUTRINO_CRATE_WITH_LIBARCHIVE AND NOT NEUTRINO_CRATE_WITH_ZSTD AND NOT NEUTRINO_CRATE_WITH_BROTLI AND NOT NEUTRINO_CRATE_WITH_BZIP2 AND NOT NEUTRINO_CRATE_WITH_XZ)
+if(NEUTRINO_CRATE_INSTALL)
     include(NeutrinoInstall)
+    include(cmake/codec_package.cmake)
 
-    neutrino_install_headers(crate)
+    crate_install_headers()
 
     # Install generated export header
     install(FILES
@@ -254,9 +264,25 @@ if(NEUTRINO_CRATE_INSTALL AND NOT NEUTRINO_CRATE_WITH_LIBARCHIVE AND NOT NEUTRIN
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/crate
     )
 
+    if(_crate_installs_failsafe)
+        crate_install_failsafe_package(${_crate_failsafe_version})
+    endif()
+
+    crate_skip_codec_installs()
+    crate_install_codec_libraries(crate crateTargets _crate_codec_dependencies)
+    crate_install_codec_licenses()
+
+    # The public headers include failsafe's. A consumer that has failsafe already keeps
+    # it; otherwise the package finds a failsafe compatible with the one Crate was built
+    # against, in the consumer's prefixes or else in Crate's.
     neutrino_install_library(crate
         NAMESPACE neutrino::
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY ${CRATE_PACKAGE_COMPATIBILITY}
+        DEPENDENCIES
+            "if(NOT TARGET neutrino::failsafe)"
+            "    find_dependency(failsafe ${_crate_failsafe_version} CONFIG HINTS \"\${PACKAGE_PREFIX_DIR}\")"
+            "endif()"
+            ${_crate_codec_dependencies}
     )
 endif()
 

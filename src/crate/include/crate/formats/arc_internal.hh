@@ -1,47 +1,26 @@
 #pragma once
 
+#include <crate/compression/rle90.hh>
 #include <crate/core/types.hh>
+#include <algorithm>
 
 namespace crate::arc {
 
-// RLE90 applies to both packed data and the bytes emitted by crunched LZW.
-// A count includes the preceding literal. An initial run repeats zero.
-class rle90 {
-public:
-    unsigned accept(byte value) {
-        constexpr byte dle = 0x90;
-        if (escaped_) {
-            escaped_ = false;
-            if (value) {
-                const unsigned count = value - static_cast<unsigned>(have_value_);
-                have_value_ = true;
-                return count;
-            }
-            value = dle;
-        } else if (value == dle) {
-            escaped_ = true;
-            return 0;
-        }
-        value_ = value;
-        have_value_ = true;
-        return 1;
-    }
+// RLE90 applies to packed data and to the bytes squeezed and crunched data decode to. An
+// escape left at the end of the input stands for nothing.
 
-    [[nodiscard]] byte value() const { return value_; }
+// Appends the bytes `value` stands for, cut at `limit`, the member's declared size.
+inline void append_rle(rle90& decoder, byte value, byte_vector& output, size_t limit) {
+    const size_t count = std::min<size_t>(decoder.accept(value), limit - output.size());
+    output.insert(output.end(), count, decoder.value());
+}
 
-private:
-    bool escaped_ = false;
-    bool have_value_ = false;
-    byte value_ = 0;
-};
-
-inline byte_vector unpack_rle(byte_span input) {
+inline byte_vector unpack_rle(byte_span input, size_t limit) {
     byte_vector output;
-    output.reserve(input.size() * 2);
+    output.reserve(std::min(input.size() * 2, limit));
     rle90 decoder;
-    for (byte value : input) {
-        const auto count = decoder.accept(value);
-        output.insert(output.end(), count, decoder.value());
+    for (size_t i = 0; i < input.size() && output.size() < limit; ++i) {
+        append_rle(decoder, input[i], output, limit);
     }
     return output;
 }

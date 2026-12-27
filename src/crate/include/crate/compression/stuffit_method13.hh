@@ -25,26 +25,41 @@ public:
     void reset() override;
 
 private:
+    // The decoding step; decompress_some notes its output.
+    result_t<stream_result> decode_some(byte_span input, mutable_byte_span output, bool input_finished);
+
     static constexpr size_t WINDOW_SIZE = 65536;
-    static constexpr size_t MAX_SYMBOLS = 1024;
+    // Longer codes cannot be decoded (XADMaster drops such symbols), so a
+    // table that assigns one is rejected.
+    static constexpr int MAX_CODE_LENGTH = 32;
+    static constexpr size_t MAX_TABLE_SYMBOLS = 321;
+    // Child slots, two per internal node. A canonical code of n symbols with no code
+    // longer than MAX_CODE_LENGTH has at most n - 1 + MAX_CODE_LENGTH internal nodes:
+    // each depth has at most one unused slot.
+    static constexpr size_t TREE_SLOTS = 2048;
+    static_assert(TREE_SLOTS >= 2 * (MAX_TABLE_SYMBOLS - 1 + MAX_CODE_LENGTH));
 
     // Huffman table for Method 13
     class huffman_table {
     public:
         huffman_table();
         void clear();
-        void init_from_lengths(const int* lengths, size_t num_symbols, bool lsb_first = true);
+        // False if a length is above MAX_CODE_LENGTH or the lengths over-subscribe the
+        // code space.
+        [[nodiscard]] bool init_from_lengths(const int* lengths, size_t num_symbols);
         void init_from_explicit_codes(const int* codes, const int* lengths, size_t num_symbols);
 
-        // Streaming decode - returns symbol, -1 if need input, -2 on error
+        // Sets `symbol` and returns true, or returns false when the input runs out
+        // first.
         template<typename Reader>
-        int decode(Reader& reader) const;
+        result_t<bool> decode(Reader& reader, int& symbol) const;
 
     private:
         void add_code(u32 code, int len, int symbol);
 
+        // A slot holds 0 when empty, an internal node's first slot below TREE_SLOTS,
+        // or TREE_SLOTS + symbol for a leaf.
         std::vector<int> tree_;
-        size_t num_symbols_ = 0;
         int next_free_ = 2;
     };
 
@@ -60,10 +75,9 @@ private:
         int extra_bits_needed = 0;
     };
 
-    // Try to parse dynamic table
-    // Returns: 1 = complete, 0 = need more input, -1 = error
-    int try_parse_dynamic_table(const byte*& ptr, const byte* end,
-                                 huffman_table& table, size_t num_codes);
+    // True once the table is complete, false when the input runs out first.
+    result_t<bool> try_parse_dynamic_table(const byte*& ptr, const byte* end,
+                                           huffman_table& table, size_t num_codes);
 
     // State machine
     enum class state : u8 {
@@ -75,8 +89,7 @@ private:
         PARSE_OFFSET_CODE,
         DECODE_SYMBOL,
         OUTPUT_LITERAL,
-        READ_MATCH_LENGTH_10,  // 10-bit extended length
-        READ_MATCH_LENGTH_15,  // 15-bit extended length
+        READ_MATCH_LENGTH,  // 10- or 15-bit extended length
         DECODE_OFFSET,
         READ_OFFSET_EXTRA,
         COPY_MATCH,
@@ -111,6 +124,7 @@ private:
     byte literal_ = 0;
 
     // Match state
+    unsigned match_length_bits_ = 0;
     size_t match_length_ = 0;
     size_t match_offset_ = 0;
     size_t match_copied_ = 0;

@@ -4,12 +4,17 @@
 namespace crate {
 
 void stuffit_rle_decompressor::reset() {
-    state_ = state::NORMAL;
-    last_byte_ = 0;
-    repeat_count_ = 0;
+    rle_ = {};
+    pending_ = 0;
 }
 
 result_t<stream_result> stuffit_rle_decompressor::decompress_some(
+    byte_span input, mutable_byte_span output, bool input_finished
+) {
+    return noted(decode_some(input, output, input_finished));
+}
+
+result_t<stream_result> stuffit_rle_decompressor::decode_some(
     byte_span input,
     mutable_byte_span output,
     bool input_finished
@@ -17,82 +22,32 @@ result_t<stream_result> stuffit_rle_decompressor::decompress_some(
     detail::decode_cursor io(input, output);
 
     while (true) {
-        switch (state_) {
-            case state::NORMAL: {
-                if (io.in >= io.in_end) {
-                    if (input_finished) {
-                        return io.done();
-                    }
-                    return io.need_input();
-                }
-
-                byte b = *io.in++;
-
-                if (b == ESCAPE_BYTE) {
-                    state_ = state::ESCAPE_PENDING;
-                } else {
-                    if (io.out >= io.out_end) {
-                        // Put byte back, need output space
-                        io.in--;
-                        return io.need_output();
-                    }
-                    *io.out++ = b;
-                    last_byte_ = b;
-                }
-                break;
+        for (; pending_ > 0; --pending_) {
+            if (io.out >= io.out_end) {
+                return io.need_output();
             }
-
-            case state::ESCAPE_PENDING: {
-                if (io.in >= io.in_end) {
-                    if (input_finished) {
-                        // Truncated escape sequence - treat 0x90 as literal at end
-                        if (io.out >= io.out_end) {
-                            return io.need_output();
-                        }
-                        *io.out++ = ESCAPE_BYTE;
-                        last_byte_ = ESCAPE_BYTE;
-                        state_ = state::NORMAL;
-                        return io.done();
-                    }
-                    return io.need_input();
-                }
-
-                byte count = *io.in++;
-
-                if (count == 0) {
-                    // Literal 0x90
-                    if (io.out >= io.out_end) {
-                        io.in--;  // Put count back
-                        return io.need_output();
-                    }
-                    *io.out++ = ESCAPE_BYTE;
-                    last_byte_ = ESCAPE_BYTE;
-                    state_ = state::NORMAL;
-                } else {
-                    // Repeat last byte (count - 1) more times
-                    // (we already output last_byte_ once before seeing the escape)
-                    repeat_count_ = count - 1;
-                    if (repeat_count_ > 0) {
-                        state_ = state::REPEATING;
-                    } else {
-                        state_ = state::NORMAL;
-                    }
-                }
-                break;
-            }
-
-            case state::REPEATING: {
-                while (repeat_count_ > 0) {
-                    if (io.out >= io.out_end) {
-                        return io.need_output();
-                    }
-                    *io.out++ = last_byte_;
-                    repeat_count_--;
-                }
-                state_ = state::NORMAL;
-                break;
-            }
+            *io.out++ = rle_.value();
         }
+
+        if (io.in >= io.in_end) {
+            if (!input_finished) {
+                return io.need_input();
+            }
+            // An escape always has a count byte; even a literal 0x90 is 0x90 0x00.
+            if (rle_.escaped()) {
+                return crate::make_unexpected(error{error_code::InputBufferUnderflow,
+                                                    "StuffIt RLE stream ends inside an escape"});
+            }
+            return io.done();
+        }
+
+        // A full window may be the declared size, which ends the stream, as in The
+        // Unarchiver: stop before reading any further byte, an escape included.
+        if (io.out >= io.out_end) {
+            return io.need_output();
+        }
+
+        pending_ = rle_.accept(*io.in++);
     }
 }
 

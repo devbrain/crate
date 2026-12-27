@@ -55,21 +55,25 @@ tables, dictionary updates, termination rules and errors.
 
 ## Reader inventory
 
-ACE, CAB, ZIP and ZIP64, CHM, ARJ, ZOO, HA, HYP and LHA use little-endian
-record readers. ACE bounds each block before reading optional strings and
-uses the low half of its unfinalized CRC for file headers. LHA level 1 counts
-extensions in the packed size. Levels 2 and 3 use two-byte and four-byte
-extension lengths respectively. Both use 0xff as a directory separator.
-StuffIt uses big-endian records. A ZIP signature search still scans backwards.
-CHM bounds directory entries to a page and ARJ bounds extensions to a member.
+ACE, ARC, CAB, ZIP and ZIP64, CHM, ARJ, ZOO, HA, HYP, LHA and the KWAJ header
+use little-endian record readers. ARC bounds each header by its method, since
+method 1 leaves out the original size, and reads a squeezed member's node table
+before its codes. ACE bounds each block before reading optional
+strings and uses the low half of its unfinalized CRC for file headers. LHA
+level 1 counts extensions in the packed size. Levels 2 and 3 use two-byte
+and four-byte extension lengths respectively. Both use 0xff as a directory
+separator. StuffIt uses big-endian records. A ZIP signature search still
+scans backwards. CHM bounds directory entries to a page and ARJ bounds
+extensions to a member.
 
 | Shared bit input | Refill and restart policy | Test under `test/` |
 | --- | --- | --- |
 | LZX | Little-endian 16-bit words, MSB first. Align before raw blocks, read three 32-bit offsets separately and copy literal bytes in wire order. | `test_lzx_quantum_streaming.cc`, `test_cab.cc` |
 | ACE | Little-endian 32-bit words, MSB first. Preserve partial words and resume tree runs and delta fields. | `test_ace.cc` |
-| ARJ method 4, LZH, LHA including LH1, LZS and LHark, RAR 1.5, StuffIt Huffman | MSB-first bytes. Resume incomplete fields or tree nodes. Huffman lookahead can use a complete short code already buffered. | `test_arj.cc`, `test_lha.cc`, `test_rar_streaming.cc`, `test_stuffit.cc`, `test_huffman.cc` |
+| ARJ method 4, LZH, LHA including LH1 (also StuffIt method 5), LZS and LHark, StuffIt Huffman | MSB-first bytes. Resume incomplete fields or tree nodes. Huffman lookahead can use a complete short code already buffered. | `test_arj.cc`, `test_lha.cc`, `test_stuffit.cc`, `test_huffman.cc` |
 | RAR 2.9 and RAR 5 | MSB-first bytes. The private RAR adapter tracks logical consumption and permits zero-extended lookahead at final input or a declared block boundary. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
-| MSZIP and StuffIt method 13 | LSB-first bytes. Decoder state handles block alignment, end markers and run counts. | `test_mszip.cc`, `test_stuffit.cc` |
+| StuffIt method 13 | LSB-first bytes. Decoder state handles block alignment, end markers and run counts. | `test_stuffit.cc` |
+| StuffIt method 14 | LSB-first bytes; codes arrive high bit first. A 10-bit lookup when the bits are there, else bit by bit, resuming a partial code; table values, pending meta-table headers and block alignment live in decoder state. | `test_stuffit.cc` |
 | ARC and ZOO LZW | LSB-first bytes. Read complete codes and keep residual bits across width changes and dictionary resets. | `test_lzw_streaming.cc` |
 | KWAJ LZSS | LSB-first bytes. Resume each flag, literal, length and offset separately. | `test_lzss.cc` |
 | Quantum | MSB-first bytes. The codec supplies final zeros and saves a pending renormalization bit. | `test_lzx_quantum_streaming.cc` |
@@ -98,21 +102,28 @@ the original buffer at the logical bit position.
 | DIET | LSB-first little-endian 16-bit words. Discard the initial synthetic bit. The last bit and the next full word must advance together around raw literals. | `test_diet.cc` |
 | Explode | LSB-first rolling byte lookahead begins in the third header byte. Table steps require the next real byte before discarding bits. | `test_explode.cc` |
 | SZDD LZSS | LSB-first flag bytes interleaved with literal or match bytes. The flag index advances per item and unused final flags need no refill. | `test_szdd.cc` |
+| RAR 1.5 | MSB-first bytes in a 64-bit buffer. An item, with the flag byte it may need, takes at most 47 bits, so the decoder starts one only when that many are buffered or the input is final, and never resumes inside an item. Past the end it counts the zero bits it reads, which decide where a damaged member stops. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
+| RAR 2.0 | MSB-first bytes in a 64-bit buffer. An LZ item takes at most 51 bits and an audio item 15, so the decoder starts one only when that many are buffered or the input is final; a table header is read field by field and resumes between them. Past the end it counts the zero bits it reads, which decide where a damaged member stops and whether a member's last bytes hold a trailing table header. | `test_rar_streaming.cc`, `test_rar_corpus.cc` |
 
-External codec libraries keep their own readers. XZ and LZMA-Alone share
-a private liblzma driver with separate initializers. RAR5 headers and Quick
-Open records use the same private variable-integer reader. It advances over
-up to ten available bytes and returns zero on incomplete input. That cursor
-and error convention belongs to the RAR parser. Test bit writers continue to
-encode records independently.
+External codec libraries keep their own readers. DEFLATE, zlib, gzip, MSZIP
+and KWAJ method 4 share Crate's own inflater (`compression/inflate.cc`,
+behind the private `detail::deflate_stream`), which keeps its own LSB-first
+bit buffer so a code can continue across input splits. MSZIP frames continue
+one 32 KiB history across frames, and the inflater checks every distance
+against the output since the last reset. XZ and LZMA-Alone share a private
+liblzma driver with separate initializers. RAR5 headers use a private
+variable-integer reader that advances over up to ten available bytes and
+returns zero on incomplete input. That cursor and error convention belongs
+to the RAR parser. Quick Open records are skipped by their declared size.
+Test bit writers continue to encode records independently.
 
 The public constexpr conversions in `include/crate/core/types.hh` remain available.
 The following files under `src/crate/` still call them directly.
 
 | Files | Reason |
 | --- | --- |
-| `compression/kwaj.cc`, `compression/szdd.cc` | Fixed probes in a buffered header |
-| `formats/arc.cc` | Signature and version-dependent block offsets |
+| `compression/rar_filters.cc` | x86 filter operands inside a decoded block |
+| `compression/szdd.cc` | Fixed probe in a buffered header |
 | `formats/rar.cc` | Fixed fields in several generations of variable-length headers |
 | `formats/zip.cc` | Backwards end-of-directory signature probe |
 | `fs/fat_bpb.cc`, `fs/fat_directory.cc`, `fs/fat_table.cc` | Fixed disk offsets and packed FAT entries |
@@ -161,9 +172,12 @@ leading zero block count means 65,536 codes in ARJ and ZOO and zero in LHA.
 Filling the output exactly at a block boundary can leave another block to
 read. LHark uses a separate decoder.
 
-LZX reads the optional E8 file size even though it does not translate E8
-addresses. Full reset, CHM interval reset and CAB continuation have distinct
-history and header rules. RNC validates the unpacked CRC and skips the
+LZX translates E8 call addresses as libmspack does: in the first 32,768 frames,
+at the call's output position, scanning to 10 bytes before each frame's end.
+CHM content is padded to whole frames, so the last CHM frame is scanned in full
+and an operand that crosses the content's end is decoded from the padding.
+Full reset, CHM interval reset and CAB continuation have distinct history and
+header rules. RNC validates the unpacked CRC and skips the
 packed CRC. LHA consumes the timestamp field without exposing a date.
 
 See [the cleanup verification notes](QUALITY.md) for fixture comparisons,
@@ -219,11 +233,16 @@ cmake --build build-parent --target check_consumer
 build-parent/check_consumer
 ```
 
-The minimal static install check uses a separate, installed failsafe package.
-With a fetched failsafe target the existing static export fails because that
-target is outside the Crate export set. Set `FAILSAFE_PREFIX` to the installation
-prefix of failsafe and its dependencies. The hook imports the package before
-Crate's dependency recipe runs.
+An install includes the failsafe package that Crate fetched, because
+Crate's public headers include failsafe's, so an installed consumer needs only
+Crate's prefix. With the optional codecs on, the default, a shared Crate
+holds them, and a static install also includes their static libraries under
+Crate's names (see the README's Installation section); the consumer
+commands are the same. The check below
+builds against a separate, installed failsafe
+package instead, which Crate's install then leaves out. Set `FAILSAFE_PREFIX` to
+the installation prefix of failsafe and its dependencies. The hook imports the
+package before Crate's dependency recipe runs.
 
 ```bash
 mkdir -p build-static

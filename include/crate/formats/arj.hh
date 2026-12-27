@@ -21,10 +21,6 @@ namespace crate {
             result_t <byte_vector> extract(const file_entry& entry) override;
             result_t <size_t> extract_to(const file_entry& entry, output_stream& dest) override;
 
-            // Accessors
-            // [[nodiscard]] const arj::main_header& main_header() const;
-            // [[nodiscard]] const std::vector <arj::member_header>& members() const;
-
         private:
             arj_archive();
 
@@ -33,8 +29,6 @@ namespace crate {
             result_t <size_t> find_and_parse_main_header(size_t pos);
 
             result_t <size_t> parse_member(size_t pos);
-
-            [[nodiscard]] result_t <size_t> skip_extended_headers(size_t pos) const;
 
             friend struct archive_loader;
             struct impl;

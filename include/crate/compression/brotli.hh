@@ -5,7 +5,8 @@
 namespace crate {
 
 /// Brotli streaming decompressor
-/// Decompresses brotli-compressed data (.br files)
+/// Decompresses brotli-compressed data (.br files). Input that ends before the stream
+/// does fails with InputBufferUnderflow.
 class CRATE_EXPORT brotli_decompressor : public decompressor {
 public:
     brotli_decompressor();

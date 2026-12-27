@@ -1,0 +1,41 @@
+RAR key derivation test archives (RAR 3.x and RAR5 passwords).
+
+Crafted RAR 2.9 archives, written by make_kdf.py (python3 -I make_kdf.py; deterministic).
+rar 7.00 writes only RAR5, so these carry the RAR 3.x derivation: each holds salted.txt (salt
+40..47) and unsalted.txt, 44 bytes each (CRC-32 9c8a6c07 and 3478b2b4), stored and encrypted
+with AES-128 under keys derived as rar-crypto.md section 2 says:
+
+  r3_ascii.rar         "Tr0ub4dor&3 x"
+  r3_latin1.rar        "Mötley Crüe ñ ß é"
+  r3_cjk.rar           "密码パスワード비밀번호"
+  r3_astral.rar        "a" U+1F600 "b" U+1D11E "c", the two astral characters as surrogate pairs
+  r3_long.rar          300 characters, "abcd" U+00E9 "fghij" repeated (the first 127 count)
+  r3_astral_low16.rar  salted.txt only, the astral password hashed one unit per character
+                       (the low 16 bits of each code point), as RAR for Unix does
+
+unrar 7.00 for Linux, `unrar t -p<password>` (LC_ALL=C.UTF-8): All OK for each, except
+r3_astral.rar ("Checksum error in the encrypted file", since unrar for Linux hashes one unit
+per character, rar-crypto.md 2.1). r3_long.rar also passes with the first 127 characters.
+
+RAR5 archives written by rar 7.00 for Linux (LC_ALL=C.UTF-8) from q.txt, the 27 bytes
+"quirk check, stored member" and a newline (CRC-32 3fd40550), and t.txt, 3481 bytes (CRC-32
+d67d5581) written by this Python:
+
+    import random
+    r = random.Random(31)
+    open('r.bin', 'wb').write(bytes(r.randrange(256) for _ in range(3000)))
+    words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta']
+    open('t.txt', 'w').write(' '.join(r.choice(words) for _ in range(600)) + '\n')
+
+    rar a -inul -m3 '-pTr0ub4dor&3 x' v5_ascii.rar q.txt t.txt
+    rar a -inul -m3 '-pMötley Crüe ñ ß é' v5_latin1.rar q.txt t.txt
+    rar a -inul -m3 '-p密码パスワード비밀번호' v5_cjk.rar q.txt t.txt
+    rar a -inul -m3 '-pa😀b𝄞c' v5_astral.rar q.txt t.txt
+    rar a -inul -m3 "-p<the 300-character password above>" v5_long.rar q.txt t.txt
+    rar a -inul -m3 '-hpTr0ub4dor&3 x' v5_hp.rar q.txt t.txt
+    rar a -inul -m3 '-hp密码パスワード비밀번호' v5_hp_cjk.rar q.txt t.txt
+    rar a -inul -m3 -s '-pMötley Crüe ñ ß é' v5_solid.rar q.txt t.txt
+
+`unrar t -p<password>` reports All OK for each; v5_long.rar also with the first 127
+characters of its password. rar 7.00 cannot make an archive with an empty password (-p with
+no value asks for one), so none is here.

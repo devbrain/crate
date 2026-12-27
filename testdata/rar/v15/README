@@ -1,0 +1,90 @@
+RAR 1.5 fixtures (unpack versions 13 to 15), written by make_v15.py with its own encoder
+from the format's description; its docstring says how. Run `python3 -I make_v15.py` to
+write them again: the output is the same each time.
+
+Each member below gives its size and the MD5 of the bytes `unrar x -kb` (unrar 7.00)
+writes, the verdict of `unrar t`, and Crate's result where it differs from extracting
+those bytes. Where the data is damaged, the stored checksum is that of unrar's bytes.
+
+text15.rar (RAR 1.5-4.x layout)
+  TEXT.TXT     9000  877dd710548bc807408d155b0d0e3526  OK
+
+kinds15.rar
+  KINDS.BIN   78484  80056a4f717df4f2cbde450358d89462  OK
+
+solid15.rar (solid)
+  DIR          directory
+  DIR\A.TXT    3000  6bbd3ffa833012d595155bbc446e13ce  OK
+  DIR\B.TXT     700  d54fd061d4bdaf9c235b6ac7f9b440bb  OK  (stored)
+  C.BIN        3000  7dbed09db8244e10925e7806a1556d73  OK
+  EMPTY.BIN       0  d41d8cd98f00b204e9800998ecf8427e  OK  (compressed, no data)
+  D.TXT         314  059d56e6fea35556b54cf33ef6847469  OK  (ends on a flag-byte boundary;
+                     the stray code after it is a flag byte whose use would change
+                     the slot E.TXT's first flag byte comes from)
+  E.TXT        3100  3de7e934998322d8aab21adaa06a0a96  OK
+
+solid14.rar (RAR 1.4 layout, solid)
+  S0.TXT        210  6838b29b51853130615b986ae8c0f144  OK  (stored)
+  M1.TXT       4000  a536e0155e12a2c2b0dca8462f7cfbbe  OK
+  S2.TXT        700  47bab5a94539c5ecc8a140aa3d8f8d86  OK  (stored)
+  M3.TXT       2000  06e6b438eee403f4c4bf308ee6e02841  OK
+
+damaged15.rar
+  DIST0.BIN      64  16dfe5cc0ebf8e04f260a34903e57da3  OK   Crate: InvalidMatchDistance
+  DISTFAR.BIN   620  ee5764d5873384d686ab2c37f7e3b4ab  OK   Crate: InvalidMatchDistance
+  UNSET.BIN     316  64053d2f07fca3e5ac027f7d2d9007c2  OK   Crate: InvalidMatchDistance
+  REPEAT.BIN     60  885818f7bac910213bc011be8b24edbc  OK   Crate: InvalidMatchDistance
+  FLAG256.BIN   320  0e5dfa8fce1c4065f99beae110ac74fb  OK   Crate: CorruptData
+  OVER.BIN      340  f1fcaa5bfba28579d2282e5dd750c5fb  checksum error
+                     Crate: the 330 bytes of the member's size,
+                     f791105c3c8e8128e9667f2604e84b9b, which the checksum is of
+
+failed15.rar (solid)
+  M0.TXT        500  d153f5bfbbb3f4c1ae56c6b8d4f088ab  OK
+  M1.BIN        555  27b02b8d2de4562ea92a32c2e6783665  OK   Crate: InvalidMatchDistance
+  M2.BIN        400  e7005bef9222ddd150d21d11b8e7eda7  OK
+
+failed14.rar (RAR 1.4 layout, solid): the members of failed15.rar
+  M0.TXT        500  d153f5bfbbb3f4c1ae56c6b8d4f088ab  OK
+  M1.BIN        555  27b02b8d2de4562ea92a32c2e6783665  OK   Crate: InvalidMatchDistance
+  M2.BIN        400  e7005bef9222ddd150d21d11b8e7eda7  OK   Crate: CorruptData (an
+                     earlier member of the RAR 1.4 solid group failed)
+
+cut15.rar (solid)
+  M0.TXT       1297  12f5d5895f430441471b784f3a46fe54  checksum error (size 2200)
+                     Crate: InputBufferUnderflow ("RAR 1.5 data ends early"); two
+                     items start in the byte after its data
+  M1.TXT        770  2e94df08eb06f5a15e7219b15f5b814e  OK
+
+overshoot15.rar (solid)
+  M0.TXT        860  67237e46fe19224e767a9b868d110a43  checksum error
+                     Crate: the 820 bytes of the member's size,
+                     62abf852627ee04fe07ef26f436129ab, which the checksum is of
+  M1.TXT        350  61962af77c73527701bd37b3021f417c  OK
+
+streak15.rar (solid): M1 starts run mode with the literal streak M0 left
+  M0.TXT        640  ca2b49fbae5c904954b1e5c18587a6dd  OK
+  M1.TXT        824  85a0ddd7d6e84177615434bea34d7cdc  OK
+
+unset15.rar (solid): a match from a history entry no match has set
+  M0.BIN        324  a48b885d19a3413fac8d476049eb0384  OK   Crate: InvalidMatchDistance
+  M1.TXT        460  cf3380ba8675fdd1fbcf85dd97c85414  OK
+
+badflag15.rar (solid): a flag byte of rank 256 while slot 0 holds another value
+  M0.BIN       1914  fb36dd4a4f3e65558300b0c8384f7eb7  OK   Crate: CorruptData
+  M1.TXT       2380  5883bc8d9b65fac3365b435e6ae4a25d  OK
+
+zeros15.rar (solid): a match of distance 0 after 70,000 bytes
+  M0.TXT      70000  78f3863dac0756fd1aecf663097755e8  OK
+  M1.BIN        317  96a0bb3dc502a8ff92d85cabac2b183b  OK   Crate: InvalidMatchDistance
+  M2.TXT        360  41f8224fb402b9b827876025e50ebf80  OK
+
+cross15.rar (solid): a match from 40 bytes before the first byte, 120 bytes long
+  M0.TXT        500  829837752e7727a7d9270379adf15a98  OK
+  M1.BIN        440  d7f900e03083124259492d48c1abadc3  OK   Crate: InvalidMatchDistance
+  M2.TXT        460  e0620db11a921e2d3c4804210e351567  OK
+
+unrar stops a solid archive at a member whose method it does not know and extracts
+nothing after it, so the tests build the case of a refused member inside a solid group
+(version code 0 in the RAR 1.4 layout, unpack version 10 or a size above 1 GiB) from
+these bytes instead of keeping a fixture of it.

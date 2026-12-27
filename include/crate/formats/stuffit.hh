@@ -14,7 +14,8 @@ namespace crate {
             fixed_huffman = 6, // Fixed Huffman + PackBits
             mw = 8, // MW (not supported)
             lz_huffman = 13, // LZ+Huffman
-            deflate = 14, // Deflate (v5 format)
+            installer = 14, // StuffIt's Installer coder
+            deflate [[deprecated("method 14 is the Installer coder, not Deflate")]] = installer,
             arsenic = 15, // Arsenic (BWT)
         };
 
@@ -30,8 +31,10 @@ namespace crate {
     /// Common on classic Macintosh systems.
     class CRATE_EXPORT stuffit_archive : public archive {
         public:
-            /// Borrows the input bytes for the archive lifetime.
+            /// Copies the input bytes.
             static result_t<std::unique_ptr<stuffit_archive>> open(byte_span data);
+
+            static result_t<std::unique_ptr<stuffit_archive>> open(const std::filesystem::path& path);
 
             /// Owns the bytes read from the current stream position.
             static result_t<std::unique_ptr<stuffit_archive>> open(std::istream& stream);
@@ -48,6 +51,10 @@ namespace crate {
 
         private:
             stuffit_archive();
+
+            void_result_t parse();
+
+            friend struct archive_loader;
             struct impl;
             std::unique_ptr<impl> pimpl_;
     };

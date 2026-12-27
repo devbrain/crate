@@ -20,14 +20,6 @@ namespace crate {
 
             result_t <byte_vector> extract(const file_entry& entry) override;
 
-            void_result_t extract(const file_entry& entry, const std::filesystem::path& dest) override;
-
-            void_result_t extract_all(const std::filesystem::path& dest_dir) override;
-
-            // Accessors
-            //[[nodiscard]] const chm::itsf_header& itsf_header() const { return itsf_; }
-            //[[nodiscard]] const chm::itsp_header& itsp_header() const { return itsp_; }
-
         private:
             chm_archive();
 
@@ -39,9 +31,7 @@ namespace crate {
 
             void_result_t parse_directory();
 
-            void_result_t parse_reset_table();
-
-            void_result_t decompress_content();
+            void_result_t read_compression_records();
 
             friend struct archive_loader;
             struct impl;

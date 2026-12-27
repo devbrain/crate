@@ -38,11 +38,20 @@ namespace crate {
         inline bool is_simple_separator(char c) {
             return c == '/' || c == '\\' || c == '\0';
         }
+
+        /// Check if a component starts with a drive prefix such as "C:".
+        inline bool has_drive_prefix(std::string_view component) {
+            if (component.size() < 2 || component[1] != ':') return false;
+            const char letter = static_cast<char>(component[0] | 0x20);
+            return letter >= 'a' && letter <= 'z';
+        }
     }
 
     /// Sanitize a path from an archive to prevent directory traversal attacks.
     /// This function:
     /// - Removes leading slashes (absolute paths become relative)
+    /// - Removes drive prefixes ("C:") from the first component, which would make the
+    ///   path absolute or drive-relative on Windows
     /// - Removes ".." path components (prevents escaping extraction directory)
     /// - Converts backslashes to forward slashes (Windows to Unix path separators)
     /// - Removes null bytes and overlong UTF-8 slash encodings (bypass prevention)
@@ -64,8 +73,11 @@ namespace crate {
             }
             const size_t start = i++;
             while (i < path.size() && !separator(i)) ++i;
-            const auto component = path.substr(start, i - start);
-            if (component == "." || component == "..") continue;
+            auto component = path.substr(start, i - start);
+            if (result.empty()) {
+                while (detail::has_drive_prefix(component)) component.remove_prefix(2);
+            }
+            if (component.empty() || component == "." || component == "..") continue;
             if (!result.empty()) result += '/';
             result.append(component);
         }

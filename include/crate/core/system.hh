@@ -70,61 +70,26 @@ namespace crate {
     // File input stream
     class CRATE_EXPORT file_input_stream {
         public:
-            static result_t <file_input_stream> open(const std::filesystem::path& path) {
-                std::ifstream file(path, std::ios::binary);
-                if (!file) {
-                    return crate::make_unexpected(error{
-                        error_code::FileNotFound,
-                        "Failed to open: " + path.string()
-                    });
-                }
+            // Opens a regular file or a link to one. Anything else (a directory, FIFO,
+            // socket or device), a missing file and a dangling link fail with FileNotFound.
+            // On POSIX the open never waits on a FIFO or device, even one swapped in under the
+            // name; like any open it waits while another process's lease on the file breaks.
+            static result_t <file_input_stream> open(const std::filesystem::path& path);
 
-                file.seekg(0, std::ios::end);
-                auto pos = file.tellg();
-                if (pos < 0) {
-                    return crate::make_unexpected(error{
-                        error_code::ReadError,
-                        "Failed to determine file size: " + path.string()
-                    });
-                }
-                size_t size = static_cast<size_t>(pos);
-                file.seekg(0, std::ios::beg);
+            file_input_stream(file_input_stream&& other) noexcept;
+            file_input_stream& operator=(file_input_stream&& other) noexcept;
+            ~file_input_stream();
 
-                return file_input_stream(std::move(file), size);
-            }
-
-            result_t <size_t> read(mutable_byte_span buffer) {
-                file_.read(reinterpret_cast <char*>(buffer.data()),
-                           static_cast <std::streamsize>(buffer.size()));
-                if (file_.bad()) {
-                    return crate::make_unexpected(error{error_code::ReadError});
-                }
-                return static_cast <size_t>(file_.gcount());
-            }
-
-            void_result_t seek(size_t pos) {
-                file_.seekg(static_cast <std::streamoff>(pos));
-                if (file_.fail()) {
-                    return crate::make_unexpected(error{error_code::SeekError});
-                }
-                return {};
-            }
-
-            [[nodiscard]] result_t<size_t> tell() const {
-                auto pos = file_.tellg();
-                if (pos < 0) return crate::make_unexpected(error{error_code::SeekError});
-                return static_cast<size_t>(pos);
-            }
-
-            [[nodiscard]] result_t<size_t> size() const { return size_; }
+            result_t <size_t> read(mutable_byte_span buffer);
+            void_result_t seek(size_t pos);
+            [[nodiscard]] result_t<size_t> tell() const;
+            [[nodiscard]] result_t<size_t> size() const;
 
         private:
-            file_input_stream(std::ifstream file, size_t size)
-                : file_(std::move(file)), size_(size) {
-            }
+            struct impl;
+            explicit file_input_stream(std::unique_ptr<impl> file);
 
-            mutable std::ifstream file_;
-            size_t size_;
+            std::unique_ptr<impl> impl_;
     };
 
     // Vector output stream
@@ -148,44 +113,31 @@ namespace crate {
     // File output stream
     class CRATE_EXPORT file_output_stream : public output_stream {
         public:
-            static result_t <file_output_stream> create(const std::filesystem::path& path) {
-                // Create parent directories if needed
-                if (auto parent = path.parent_path(); !parent.empty()) {
-                    std::error_code ec;
-                    std::filesystem::create_directories(parent, ec);
-                    if (ec) return crate::make_unexpected(error{error_code::WriteError, ec.message()});
-                }
+            // Creates or truncates a regular file, making its parent directories. An existing
+            // destination that is not a regular file (a directory, FIFO, socket or device)
+            // fails with WriteError and is not opened. On POSIX the open never waits on a FIFO
+            // or device; like any open it waits while another process's lease on the file breaks.
+            static result_t <file_output_stream> create(const std::filesystem::path& path);
 
-                std::ofstream file(path, std::ios::binary | std::ios::trunc);
-                if (!file) {
-                    return crate::make_unexpected(error{
-                        error_code::WriteError,
-                        "Failed to create: " + path.string()
-                    });
-                }
-                return file_output_stream(std::move(file));
-            }
+            file_output_stream(file_output_stream&& other) noexcept;
+            file_output_stream& operator=(file_output_stream&& other) noexcept;
+            ~file_output_stream() override;
 
-            void_result_t write(byte_span data) override {
-                file_.write(reinterpret_cast <const char*>(data.data()),
-                            static_cast <std::streamsize>(data.size()));
-                if (file_.fail()) {
-                    return crate::make_unexpected(error{error_code::WriteError});
-                }
-                return {};
-            }
+            void_result_t write(byte_span data) override;
 
         private:
-            explicit file_output_stream(std::ofstream file)
-                : file_(std::move(file)) {
-            }
+            struct impl;
+            explicit file_output_stream(std::unique_ptr<impl> file);
 
-            std::ofstream file_;
+            std::unique_ptr<impl> impl_;
     };
+
     // Read an entire std::istream into a byte_vector
     CRATE_EXPORT result_t<byte_vector> read_stream(std::istream& is);
 
-    // std::streambuf backed by a byte_vector (owns the data)
+    // std::streambuf backed by a byte_vector (owns the data). Movable, not copyable, as
+    // std::stringbuf: the moved-to buffer reads on from the same position and the
+    // moved-from one is empty.
     class CRATE_EXPORT byte_vector_istreambuf : public std::streambuf {
     public:
         explicit byte_vector_istreambuf(byte_vector data)
@@ -194,21 +146,39 @@ namespace crate {
             setg(p, p, p + data_.size());
         }
 
+        byte_vector_istreambuf(const byte_vector_istreambuf&) = delete;
+        byte_vector_istreambuf& operator=(const byte_vector_istreambuf&) = delete;
+
+        byte_vector_istreambuf(byte_vector_istreambuf&& other) noexcept
+            : std::streambuf(other) {
+            take(other);
+        }
+
+        byte_vector_istreambuf& operator=(byte_vector_istreambuf&& other) noexcept {
+            if (this != &other) {
+                std::streambuf::operator=(other);
+                take(other);
+            }
+            return *this;
+        }
+
     protected:
         pos_type seekoff(off_type off, std::ios_base::seekdir dir,
                          std::ios_base::openmode /*which*/) override {
-            auto* begin = reinterpret_cast<char*>(data_.data());
-            auto* end = begin + static_cast<std::ptrdiff_t>(data_.size());
-            char* cur;
+            // Positions are checked as integers: a pointer outside the data, even one
+            // never dereferenced, is undefined.
+            const auto size = static_cast<off_type>(data_.size());
+            off_type base = 0;
             switch (dir) {
-                case std::ios_base::beg: cur = begin + off; break;
-                case std::ios_base::cur: cur = gptr() + off; break;
-                case std::ios_base::end: cur = end + off; break;
+                case std::ios_base::beg: base = 0; break;
+                case std::ios_base::cur: base = gptr() - eback(); break;
+                case std::ios_base::end: base = size; break;
                 default: return pos_type(off_type(-1));
             }
-            if (cur < begin || cur > end) return pos_type(off_type(-1));
-            setg(begin, cur, end);
-            return pos_type(cur - begin);
+            if (off < -base || off > size - base) return pos_type(off_type(-1));
+            auto* begin = reinterpret_cast<char*>(data_.data());
+            setg(begin, begin + (base + off), begin + size);
+            return pos_type(base + off);
         }
 
         pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override {
@@ -216,10 +186,23 @@ namespace crate {
         }
 
     private:
+        // The base class copy brought the locale and other's get-area pointers, which
+        // would read the data this buffer now owns; point them at it here instead.
+        void take(byte_vector_istreambuf& other) noexcept {
+            const auto offset = other.gptr() - other.eback();
+            data_ = std::move(other.data_);
+            other.data_.clear();
+            other.setg(nullptr, nullptr, nullptr);
+            auto* p = reinterpret_cast<char*>(data_.data());
+            setg(p, p + offset, p + data_.size());
+        }
+
         byte_vector data_;
     };
 
-    // std::istream that owns a byte_vector
+    // std::istream that owns a byte_vector. Movable: the moved-to stream reads on with
+    // the state and position the moved-from one had, and the moved-from stream has no
+    // buffer, so it reads nothing (badbit) and throws for none of its exception mask.
     class CRATE_EXPORT byte_vector_istream : public std::istream {
     public:
         explicit byte_vector_istream(byte_vector data)
@@ -228,7 +211,29 @@ namespace crate {
             rdbuf(&buf_);
         }
 
+        byte_vector_istream(byte_vector_istream&& other) noexcept
+            : std::istream(std::move(other))
+            , buf_(std::move(other.buf_)) {
+            set_rdbuf(&buf_);
+            detach(other);
+        }
+
+        byte_vector_istream& operator=(byte_vector_istream&& other) noexcept {
+            if (this != &other) {
+                std::istream::operator=(std::move(other));
+                buf_ = std::move(other.buf_);
+                set_rdbuf(&buf_);
+                detach(other);
+            }
+            return *this;
+        }
+
     private:
+        static void detach(byte_vector_istream& moved) noexcept {
+            moved.exceptions(std::ios_base::goodbit);
+            moved.rdbuf(nullptr);
+        }
+
         byte_vector_istreambuf buf_;
     };
 

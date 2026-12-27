@@ -15,7 +15,7 @@ public:
     ~floppy_image() override;
 
     /// Open a floppy disk image
-    /// @param data Raw disk image bytes (must remain valid for archive lifetime)
+    /// @param data Raw disk image bytes, which the image copies
     /// @return Archive instance or error
     static result_t<std::unique_ptr<floppy_image>> open(byte_span data);
 

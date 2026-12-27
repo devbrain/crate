@@ -1,5 +1,6 @@
 #include <crate/fs/fat_directory.hh>
-#include <algorithm>
+#include <crate/core/dos_attributes.hh>
+#include <crate/core/utf16.hh>
 #include <cstring>
 
 namespace crate::fs {
@@ -9,11 +10,6 @@ namespace entry_off {
     constexpr size_t NAME = 0;          // 11 bytes (8.3 format)
     constexpr size_t ATTR = 11;         // 1 byte
     constexpr size_t NT_RES = 12;       // 1 byte (lowercase flags)
-    [[maybe_unused]] constexpr size_t CRT_TIME_TENTH = 13;
-    [[maybe_unused]] constexpr size_t CRT_TIME = 14;     // 2 bytes
-    [[maybe_unused]] constexpr size_t CRT_DATE = 16;     // 2 bytes
-    [[maybe_unused]] constexpr size_t LST_ACC_DATE = 18; // 2 bytes
-    [[maybe_unused]] constexpr size_t FstClusHI = 20;    // 2 bytes (always 0 for FAT12/16)
     constexpr size_t WRT_TIME = 22;     // 2 bytes
     constexpr size_t WRT_DATE = 24;     // 2 bytes
     constexpr size_t FstClusLO = 26;    // 2 bytes
@@ -24,15 +20,31 @@ namespace entry_off {
 namespace lfn_off {
     constexpr size_t ORD = 0;           // 1 byte (sequence)
     constexpr size_t NAME1 = 1;         // 10 bytes (chars 1-5)
-    [[maybe_unused]] constexpr size_t ATTR = 11;         // 1 byte (always 0x0F)
-    [[maybe_unused]] constexpr size_t TYPE = 12;         // 1 byte (always 0)
-    [[maybe_unused]] constexpr size_t CHKSUM = 13;       // 1 byte
+    constexpr size_t CHKSUM = 13;       // 1 byte (checksum of the short name)
     constexpr size_t NAME2 = 14;        // 12 bytes (chars 6-11)
-    [[maybe_unused]] constexpr size_t FstClusLO = 26;    // 2 bytes (always 0)
     constexpr size_t NAME3 = 28;        // 4 bytes (chars 12-13)
 }
 
 constexpr size_t ENTRY_SIZE = 32;
+
+// Windows writes at most 20 long-name entries holding 255 UTF-16 units, and uses the short name
+// when a run of entries goes past that
+constexpr size_t MAX_LFN_PARTS = 20;
+constexpr size_t MAX_LFN_UNITS = 255;
+
+// Flags the long-name part stored first, which holds the end of the name
+constexpr u8 LAST_LONG_ENTRY = 0x40;
+
+namespace {
+    // The checksum every long-name part keeps of the 11 bytes of its short name
+    u8 short_name_checksum(const u8* name) {
+        u8 sum = 0;
+        for (size_t i = 0; i < 11; ++i) {
+            sum = static_cast<u8>(((sum & 1) << 7) + (sum >> 1) + name[i]);
+        }
+        return sum;
+    }
+}
 
 // NT lowercase flags
 constexpr u8 LCASE_BASE = 0x08;     // Filename base in lowercase
@@ -51,11 +63,6 @@ directory_reader::directory_reader(byte_span data, u32 max_entries)
         max_entries_ = static_cast<u32>(data_.size() / ENTRY_SIZE);
     }
     std::memset(current_name_, 0, sizeof(current_name_));
-}
-
-void directory_reader::reset() {
-    pos_ = 0;
-    lfn_parts_.clear();
 }
 
 bool directory_reader::has_more() const {
@@ -78,9 +85,25 @@ directory_reader::entry_type directory_reader::parse_entry(const u8* entry) {
 
     // Check for LFN entry
     if ((attr & dir_attr::LONG_NAME) == dir_attr::LONG_NAME) {
-        // Parse LFN entry
+        // A run starts with its highest part, flagged, counts down to part 1, and carries the
+        // checksum of the short name after it in every part. Anything else breaks the run, and
+        // the short entry then keeps its 8.3 name.
+        const u8 ord = entry[lfn_off::ORD];
+        const u8 checksum = entry[lfn_off::CHKSUM];
+        const bool starts = (ord & LAST_LONG_ENTRY) != 0;
+        const u8 sequence = starts ? static_cast<u8>(ord ^ LAST_LONG_ENTRY) : ord;
+        if (starts) {
+            lfn_parts_.clear();
+            lfn_next_ = sequence;
+            lfn_checksum_ = checksum;
+        }
+        if (sequence == 0 || sequence > MAX_LFN_PARTS || sequence != lfn_next_ ||
+            checksum != lfn_checksum_) {
+            drop_long_name();
+            return entry_type::LongName;
+        }
+
         lfn_part part{};
-        part.sequence = entry[lfn_off::ORD] & 0x1F;
 
         // Read 13 UTF-16LE characters
         const u8* p1 = entry + lfn_off::NAME1;
@@ -100,13 +123,8 @@ directory_reader::entry_type directory_reader::parse_entry(const u8* entry) {
             part.chars[11 + i] = static_cast<char16_t>(read_u16_le(p3 + i * 2));
         }
 
-        // Check if this is the last (first in sequence) LFN entry
-        if (entry[lfn_off::ORD] & 0x40) {
-            // Clear any previous LFN parts
-            lfn_parts_.clear();
-        }
-
         lfn_parts_.push_back(part);
+        --lfn_next_;
         return entry_type::LongName;
     }
 
@@ -131,11 +149,7 @@ directory_reader::entry_type directory_reader::parse_entry(const u8* entry) {
     current_datetime_.date = read_u16_le(entry + entry_off::WRT_DATE);
 
     // Parse attributes
-    current_attribs_ = {};
-    current_attribs_.readonly = (attr & dir_attr::READ_ONLY) != 0;
-    current_attribs_.hidden = (attr & dir_attr::HIDDEN) != 0;
-    current_attribs_.system = (attr & dir_attr::SYSTEM) != 0;
-    current_attribs_.archive = (attr & dir_attr::ARCHIVE) != 0;
+    current_attribs_ = detail::dos_attributes(attr);
 
     current_is_dir_ = (attr & dir_attr::DIRECTORY) != 0;
 
@@ -176,43 +190,34 @@ std::string directory_reader::parse_short_name(const u8* name, u8 lowercase_flag
     return base + "." + ext;
 }
 
+void directory_reader::drop_long_name() {
+    lfn_parts_.clear();
+    lfn_next_ = 0;
+}
+
 std::string directory_reader::build_long_name() const {
-    if (lfn_parts_.empty()) {
+    // The run must have reached part 1 and name this short entry
+    if (lfn_parts_.empty() || lfn_next_ != 0 ||
+        lfn_checksum_ != short_name_checksum(current_name_)) {
         return {};
     }
 
-    // Sort parts by sequence number (they come in reverse order)
-    std::vector<lfn_part> sorted = lfn_parts_;
-    std::sort(sorted.begin(), sorted.end(),
-              [](const lfn_part& a, const lfn_part& b) {
-                  return a.sequence < b.sequence;
-              });
-
-    std::string result;
-    result.reserve(sorted.size() * 13 * 3);  // Worst case UTF-8
-
-    for (const auto& part : sorted) {
-        for (char16_t c : part.chars) {
+    std::u16string units;
+    // The parts are stored last first
+    for (auto part = lfn_parts_.rbegin(); part != lfn_parts_.rend(); ++part) {
+        for (char16_t c : part->chars) {
             if (c == 0 || c == 0xFFFF) {
                 // End of name
-                return result;
+                return detail::utf16_to_utf8(units);
             }
-
-            // Simple UTF-16 to UTF-8 conversion
-            if (c < 0x80) {
-                result += static_cast<char>(c);
-            } else if (c < 0x800) {
-                result += static_cast<char>(0xC0 | (c >> 6));
-                result += static_cast<char>(0x80 | (c & 0x3F));
-            } else {
-                result += static_cast<char>(0xE0 | (c >> 12));
-                result += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-                result += static_cast<char>(0x80 | (c & 0x3F));
+            if (units.size() == MAX_LFN_UNITS) {
+                return {};
             }
+            units.push_back(c);
         }
     }
 
-    return result;
+    return detail::utf16_to_utf8(units);
 }
 
 std::optional<dir_entry> directory_reader::next() {
@@ -236,7 +241,7 @@ std::optional<dir_entry> directory_reader::next() {
             case entry_type::VolumeLabel:
             case entry_type::DotEntry:
                 // Only adjacent long-name fragments belong to the next file.
-                lfn_parts_.clear();
+                drop_long_name();
                 continue;
 
             case entry_type::LongName:
@@ -262,8 +267,9 @@ std::optional<dir_entry> directory_reader::next() {
                 result.attribs = current_attribs_;
 
                 // Clear LFN parts for next entry
-                lfn_parts_.clear();
+                drop_long_name();
 
+                entry_offset_ = offset;
                 return result;
             }
         }
